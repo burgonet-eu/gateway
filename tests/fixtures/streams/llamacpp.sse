@@ -1,0 +1,6 @@
+data: {"index":0,"content":"Héllo","tokens":[9707],"stop":false,"id_slot":0,"tokens_predicted":1,"tokens_evaluated":6}
+
+data: {"index":0,"content":" 👋","tokens":[61804],"stop":false,"id_slot":0,"tokens_predicted":2,"tokens_evaluated":6}
+
+data: {"index":0,"content":"","tokens":[],"id_slot":0,"stop":true,"model":"phi4","tokens_predicted":3,"tokens_evaluated":6,"prompt":"Hi","truncated":false,"stop_type":"eos","stopping_word":"","tokens_cached":8}
+

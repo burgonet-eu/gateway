@@ -5,6 +5,7 @@
 
 mod app;
 mod config;
+mod convert;
 mod db;
 mod groups;
 mod model_access;
@@ -12,6 +13,7 @@ mod parsers;
 mod pii_protection;
 mod rate_limit;
 mod service;
+mod streaming;
 mod token_limit;
 mod tokens;
 
