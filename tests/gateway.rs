@@ -310,9 +310,9 @@ fn upstream_failures() {
     assert_eq!(gateway.chat("/unresolvable", "Hi").status(), 502);
 
     // Uncountable responses are refused, without breaking the gateway.
+    // The status may already have been sent when the body is refused.
     let uncountable = gateway.chat("/stream", "Hi");
-    assert_eq!(uncountable.status(), 500);
-    assert_eq!(uncountable.text().unwrap(), "");
+    assert!(uncountable.status() == 500 || uncountable.text().is_err());
     assert_eq!(gateway.chat("/openai", "Hi").status(), 200);
     assert!(!gateway.log().contains("panicked"));
 }
