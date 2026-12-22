@@ -37,280 +37,176 @@
     </div>
 
     <script type="module">
-        import { getParser } from './parsers.js';
         const chatContainer = document.getElementById('chat-container');
         const inputForm = document.getElementById('input-form');
         const messageInput = document.getElementById('message-input');
+        const modelSelect = document.getElementById('model-select');
+        const sendButton = document.getElementById('send-button');
+        const serverUrl = document.getElementById('server-url');
+        const token = document.getElementById('token');
 
+        // Returns the element of the text, to complete it while it is received.
         function addMessage(role, content) {
             const messageDiv = document.createElement('div');
             messageDiv.className = `message ${role}`;
-            
+
+            const image = role === 'user' ? 'user.png' : 'bot.png';
             const avatar = document.createElement('div');
             avatar.className = 'avatar';
-            avatar.style.backgroundImage = `url(${role === 'user' ? 'user.png' : 'bot.png'})`;
-            avatar.innerHTML = `<img src="${role === 'user' ? 'user.png' : 'bot.png'}" alt="${role} avatar" class="avatar-img">`;
-            
+            avatar.style.backgroundImage = `url(${image})`;
+            const avatarImage = document.createElement('img');
+            avatarImage.src = image;
+            avatarImage.alt = `${role} avatar`;
+            avatarImage.className = 'avatar-img';
+            avatar.append(avatarImage);
+
             const contentDiv = document.createElement('div');
             contentDiv.className = 'content';
             contentDiv.textContent = content;
-            
-            messageDiv.appendChild(avatar);
-            messageDiv.appendChild(contentDiv);
-            chatContainer.appendChild(messageDiv);
+
+            messageDiv.append(avatar, contentDiv);
+            chatContainer.append(messageDiv);
             chatContainer.scrollTop = chatContainer.scrollHeight;
+            return contentDiv;
         }
 
-        let conversationHistory = [];
-        let allConversations = JSON.parse(localStorage.getItem('allConversations') || '[]');
-        let currentConversationId = null;
-        
-        function saveConversation() {
-            // Find the current conversation (last one in array)
-            if (allConversations.length > 0) {
-                const currentConversation = allConversations[allConversations.length - 1];
-                // Update the messages
-                currentConversation.messages = [...conversationHistory];
-                
-                // Update preview with first message content if available
-                if (conversationHistory.length > 0) {
-                    //const firstMessage = conversationHistory[0].content;
-                    const firstMessage = conversationHistory[conversationHistory.length - 1].content;
-                    currentConversation.preview = firstMessage.split(' ').slice(0, 10).join(' ');
-                }
-            } else {
-                // If no conversations exist, create a new one
-                allConversations.push({
-                    id: Date.now(),
-                    timestamp: new Date().toLocaleString(),
-                    messages: [...conversationHistory],
-                    preview: conversationHistory.length > 0 ?
-                        conversationHistory[conversationHistory.length - 1].content.split(' ').slice(0, 10).join(' ') :
-                        'New conversation'
-                });
-            }
-            localStorage.setItem('allConversations', JSON.stringify(allConversations));
+        // Newest first: {id, timestamp, messages: [{role, content}]}
+        let conversations = JSON.parse(localStorage.getItem('allConversations') || '[]')
+            .sort((a, b) => b.id - a.id);
+        let current = null;
+
+        function newConversation() {
+            current = { id: Date.now(), timestamp: new Date().toLocaleString(), messages: [] };
+            conversations.unshift(current);
+        }
+
+        function saveConversations() {
+            localStorage.setItem('allConversations', JSON.stringify(conversations));
             renderConversations();
         }
-        
+
         function renderConversations() {
-            const list = document.getElementById('conversations-list');
-            list.innerHTML = '';
-            
-            // Sort conversations by timestamp (newest first)
-            allConversations.sort((a, b) => b.id - a.id);
-            
-            allConversations.forEach(conv => {
+            const items = conversations.map(conversation => {
+                const timestamp = document.createElement('div');
+                timestamp.className = 'timestamp';
+                timestamp.textContent = conversation.timestamp;
+                const preview = document.createElement('div');
+                preview.className = 'preview';
+                preview.textContent = conversation.messages[0]?.content || 'New conversation';
+
                 const item = document.createElement('div');
                 item.className = 'conversation-item';
-                item.dataset.id = conv.id;
-                
-                // Get first message preview or default text
-                const preview = conv.messages[0]?.content || 'New conversation';
-                
-                item.innerHTML = `
-                    <div class="timestamp">${conv.timestamp}</div>
-                    <div class="preview">${preview}</div>
-                `;
-                
+                item.classList.toggle('active', conversation === current);
+                item.append(timestamp, preview);
                 item.addEventListener('click', () => {
-                    // Clear current chat
-                    chatContainer.innerHTML = '';
-                    
-                    // Load selected conversation
-                    conversationHistory = [...conv.messages];
-                    currentConversationId = conv.id;
-                    conv.messages.forEach(msg => addMessage(msg.role, msg.content));
-                    
-                    // Set active state
-                    document.querySelectorAll('.conversation-item').forEach(el => el.classList.remove('active'));
-                    item.classList.add('active');
-                    
-                    // Scroll to bottom
-                    chatContainer.scrollTop = chatContainer.scrollHeight;
+                    current = conversation;
+                    chatContainer.replaceChildren();
+                    current.messages.forEach(message => addMessage(message.role, message.content));
+                    renderConversations();
                 });
-                
-                list.appendChild(item);
+                return item;
             });
-        }
-        
-        // Initial render
-        renderConversations();
-
-        // Save button functionality
-        document.getElementById('save-button').addEventListener('click', () => {
-            const serverUrl = document.getElementById('server-url').value;
-            const token = document.getElementById('token').value;
-            localStorage.setItem('gatewayUrl', serverUrl);
-            localStorage.setItem('apiToken', token);
-            alert('Settings saved!');
-        });
-
-        // Load saved settings on page load
-        const savedUrl = localStorage.getItem('gatewayUrl');
-        const savedToken = localStorage.getItem('apiToken');
-        if (savedUrl) {
-            document.getElementById('server-url').value = savedUrl;
-        }
-        if (savedToken) {
-            document.getElementById('token').value = savedToken;
+            document.getElementById('conversations-list').replaceChildren(...items);
         }
 
-        // Fetch available models from gateway
-        async function fetchModels() {
-            try {
-                const serverUrl = document.getElementById('server-url').value;
-                const response = await fetch(serverUrl);
-                if (!response.ok) {
-                    throw new Error('Failed to fetch models');
+        async function callGateway(path, options = {}) {
+            const response = await fetch(serverUrl.value.replace(/\/+$/, '') + path, {
+                ...options,
+                headers: {
+                    'Content-Type': 'application/json',
+                    'Authorization': `Bearer ${token.value}`
                 }
-                const models = await response.json();
-                
-                const select = document.getElementById('model-select');
-                select.innerHTML = '';
-                
-                // Create a Set to track unique model names
-                const uniqueModels = new Set();
+            });
+            if (!response.ok) {
+                const body = await response.json().catch(() => null);
+                throw new Error(body?.error?.message || `HTTP status ${response.status}`);
+            }
+            return response;
+        }
 
-                Object.entries(models).forEach(([modelName, modelData]) => {
-                    if (!uniqueModels.has(modelName)) {
-                        uniqueModels.add(modelName);
-                        const option = document.createElement('option');
-                        option.value = modelName;
-                        option.textContent = modelName;
-                        // Store both location and parser in dataset
-                        option.dataset.endpoint = modelData.location;
-                        option.dataset.parser = modelData.parser || 'openai'; // Default to openai if no parser specified
-                        select.appendChild(option);
-                    }
-                });
-
-                // Set default selection to first model
-                if (select.options.length > 0) {
-                    select.selectedIndex = 0;
+        // The models that the user can use
+        async function fetchModels() {
+            const selected = modelSelect.value;
+            try {
+                const { data } = await (await callGateway('/v1/models')).json();
+                modelSelect.replaceChildren(...data.map(({ id }) => new Option(id, id)));
+                if (data.some(({ id }) => id === selected)) {
+                    modelSelect.value = selected;
                 }
             } catch (error) {
                 console.error('Error fetching models:', error);
-                // Fallback to default options if fetch fails
-                const select = document.getElementById('model-select');
-                select.innerHTML = `
-                    <option value="gemma2:2b-instruct-q6_K">Gemma 2B (Q6_K)</option>
-                    <option value="llama2">Llama 2</option>
-                    <option value="mistral">Mistral</option>
-                `;
+                modelSelect.replaceChildren(new Option(`No models: ${error.message}`, ''));
             }
         }
 
-        // Fetch models when page loads
-        fetchModels();
-
-        // New Chat button functionality
-        document.getElementById('new-chat-button').addEventListener('click', () => {
-            // Clear current conversation
-            conversationHistory = [];
-            chatContainer.innerHTML = '';
-            
-            // Create new conversation item
-            const newConversation = {
-                id: Date.now(),
-                timestamp: new Date().toLocaleString(),
-                messages: []
-            };
-            allConversations.push(newConversation);
-            currentConversationId = newConversation.id;
-            localStorage.setItem('allConversations', JSON.stringify(allConversations));
-
-            console.log('New chat started:', newConversation);
-            console.log('All conversations:', allConversations);
-
-            // Update conversations list
-            renderConversations();
-            
-            // Focus on input
-            messageInput.focus();
-        });
+        // Yields the pieces of the answer as they are generated.
+        async function* streamAnswer(model, messages) {
+            const response = await callGateway('/v1/chat/completions', {
+                method: 'POST',
+                body: JSON.stringify({ model, messages, stream: true })
+            });
+            const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+            let buffer = '';
+            while (true) {
+                const { value, done } = await reader.read();
+                if (done) {
+                    return;
+                }
+                buffer += value;
+                const lines = buffer.split('\n');
+                buffer = lines.pop();
+                for (const line of lines) {
+                    if (!line.startsWith('data:') || line.trim() === 'data: [DONE]') {
+                        continue;
+                    }
+                    const event = JSON.parse(line.slice(5));
+                    if (event.error) {
+                        throw new Error(event.error.message);
+                    }
+                    const delta = event.choices?.[0]?.delta;
+                    yield delta?.content || delta?.refusal || '';
+                }
+            }
+        }
 
         async function sendMessage(message) {
-            const userMessage = { role: 'user', content: message };
+            if (!current) {
+                newConversation();
+            }
+            const conversation = current;
+            const history = [...conversation.messages, { role: 'user', content: message }];
             addMessage('user', message);
-            conversationHistory.push(userMessage);
+            const answer = addMessage('assistant', '…');
             messageInput.value = '';
-            
+            sendButton.disabled = true;
+            let text = '';
             try {
-                const modelSelect = document.getElementById('model-select');
-                const selectedOption = modelSelect.options[modelSelect.selectedIndex];
-                const model = selectedOption.value;
-                const serverUrl = document.getElementById('server-url').value;
-                const modelEndpoint = selectedOption.dataset.endpoint;
-                const parser = getParser(selectedOption.dataset.parser);
-                const token = document.getElementById('token').value;
-
-                const response = await fetch(`${serverUrl}${modelEndpoint}`, {
-                    method: 'POST',
-                    headers: {
-                        'Content-Type': 'application/json',
-                        'Authorization': `Bearer ${token}`
-                    },
-                    body: JSON.stringify({
-                        model: model,
-                        messages: parser.formatMessages([{
-                            role: "user",
-                            content: message
-                        }]),
-                        stream: false,
-                        ...parser.parameters
-                    })
-                });
-
-                if (!response.ok) {
-                    const errorData = await response.text();
-                    throw new Error(`HTTP error! status: ${response.status}, body: ${errorData}`);
+                for await (const piece of streamAnswer(modelSelect.value, history)) {
+                    text += piece;
+                    answer.textContent = text || '…';
+                    chatContainer.scrollTop = chatContainer.scrollHeight;
                 }
-
-                const data = await response.json();
-
-                const messages = parser.parseResponse(data);
-                messages.forEach(msg => {
-                    conversationHistory.push(msg);
-                    addMessage(msg.role, msg.content);
-                });
-            
-                // Save the conversation and update preview
-                saveConversation();
-                
-                // If this was the first message, update the preview in the UI
-                const currentConversation = allConversations.find(c => c.id === currentConversationId);
-                const conversationItem = document.querySelector(`.conversation-item[data-id="${currentConversationId}"]`);
-                if (conversationItem) {
-                    const previewDiv = conversationItem.querySelector('.preview');
-                    if (previewDiv && previewDiv.textContent === 'New conversation') {
-                        previewDiv.textContent = message.split(' ').slice(0, 10).join(' ');
-                    }
-                }
+                // A failed exchange is not kept: it would be sent again with the next message.
+                conversation.messages = [...history, { role: 'assistant', content: text }];
+                saveConversations();
             } catch (error) {
-                let errorMessage = 'Sorry, there was an error processing your message.';
-                console.error('Full error:', error);
-                
-                if (error.message.includes('404')) {
-                    errorMessage = 'Server not found. Please make sure it\'s running.';
-                } else if (error.message.includes('CORS') || error.message.includes('status: 0')) {
-                    errorMessage = `Connection issue detected. Please make sure the server is running and accessible.`;
-                } else if (error.message.includes('API Error')) {
-                    errorMessage = `Server error: ${error.message}`;
-                } else if (error.message.includes('Invalid response format')) {
-                    errorMessage = 'Received unexpected response format from server';
-                }
-                addMessage('assistant', errorMessage);
                 console.error('Error:', error);
+                answer.textContent = `${text}\n⚠️ ${error.message}`.trim();
+            } finally {
+                sendButton.disabled = false;
             }
         }
 
-        inputForm.addEventListener('submit', (e) => {
-            e.preventDefault();
+        function submit() {
             const message = messageInput.value.trim();
-            if (message) {
+            if (message && !sendButton.disabled) {
                 sendMessage(message);
             }
+        }
+
+        inputForm.addEventListener('submit', event => {
+            event.preventDefault();
+            submit();
         });
 
         // Auto-resize textarea and handle Enter key
@@ -319,15 +215,30 @@
             messageInput.style.height = `${Math.min(messageInput.scrollHeight, 200)}px`;
         });
 
-        messageInput.addEventListener('keydown', (e) => {
-            if (e.key === 'Enter' && !e.shiftKey) {
-                e.preventDefault();
-                const message = messageInput.value.trim();
-                if (message) {
-                    sendMessage(message);
-                }
+        messageInput.addEventListener('keydown', event => {
+            if (event.key === 'Enter' && !event.shiftKey) {
+                event.preventDefault();
+                submit();
             }
         });
+
+        document.getElementById('new-chat-button').addEventListener('click', () => {
+            chatContainer.replaceChildren();
+            newConversation();
+            saveConversations();
+            messageInput.focus();
+        });
+
+        document.getElementById('save-button').addEventListener('click', () => {
+            localStorage.setItem('gatewayUrl', serverUrl.value);
+            localStorage.setItem('apiToken', token.value);
+            fetchModels();
+        });
+
+        serverUrl.value = localStorage.getItem('gatewayUrl') || serverUrl.value;
+        token.value = localStorage.getItem('apiToken') || token.value;
+        renderConversations();
+        fetchModels();
     </script>
 </body>
 </html>

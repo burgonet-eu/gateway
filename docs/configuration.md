@@ -35,13 +35,71 @@ Tokens and requests are counted by `model_name`, whatever the location: two loca
           minute: 100
 ```
 
-`max_tokens` accepts `minute`, `hour`, `day`, `week` and `month`, `max_requests` accepts `second` and `minute`. Users who are not in a group are not limited by its quotas. Groups are managed in the web UI or with the [admin API](api-reference.md).
+`max_tokens` and `max_cost` accept `minute`, `hour`, `day`, `week` and `month`, `max_requests` accepts `second` and `minute`. Users who are not in a group are not limited by its quotas. Groups are managed in the web UI or with the [admin API](api-reference.md).
+
+A request is refused once the limit is exceeded: the one that exceeds it is answered, as well as those in progress. Interrupted streams are counted too, with an estimate when the provider has not given the usage.
+
+## Prices and budgets
+
+```yaml
+currency: EUR             # a label, there is no conversion
+
+models:
+  - model_name: "gpt-6-luna"
+    # ...
+    prices:               # per million tokens. EXAMPLES: use those of your contract
+      input: 1.00
+      cached_input: 0.10  # same as input by default
+      output: 4.00
+    quotas:
+      - max_cost:
+          day: 2.50
+      - group: "it"
+        max_cost:
+          month: 500
+```
+
+- The cost of a request is computed with the prices at that time: changing them doesn't change the past costs.
+- `max_cost` requires `prices`. Without prices, costs are zero.
+- `cached_input` applies to the tokens read from the cache. Those written to the cache of Anthropic are counted at the price of `input`, although it charges more for them.
+- The prices belong to a location. When `allowed_models` has models with different prices, use one location for each.
+- It is an estimate, to compare with the invoice of the provider: images, tools and discounts are not included.
+
+## Unified API
+
+`POST /v1/chat/completions` and `GET /v1/models` give access to all the models with the [API of OpenAI](api-reference.md#unified-api). There is nothing to configure: the `model` of the request is compared to each `model_name`, and the location found applies all its settings: groups, quotas, blacklist, PII protection, prices.
+
+- `proxy_pass` must be the chat URL of the provider: `/chat/completions` (OpenAI, DeepSeek and compatible), `/v1/messages` (Anthropic), `...:generateContent` (Gemini, the gateway replaces the method for streams), `/api/chat` (Ollama).
+- The locations with the parsers `llamacpp` (`/completion` has no messages) and `echo` are left out. The server of llama.cpp also has a `/v1/chat/completions`: use it with `parser: "openai"`.
+- If several locations have the same `model_name`, the first one that the groups of the user can access is used.
+- The other models of `allowed_models` are only available on the location. Declare them with their own `model_name` to have them here.
+- A location named `/v1/chat/completions` replaces the unified API.
+
+## Fallback
+
+```yaml
+  - model_name: "gpt-6-luna"
+    # ...
+    fallback_models: "claude-haiku-5-5, gemma2:2b-instruct-q6_K"
+    timeout_seconds: 60
+```
+
+When the provider can't be reached, doesn't answer within `timeout_seconds` (default: 600), or answers with a 429 or 5xx, the models of `fallback_models` are tried in turn. They are the `model_name` of other locations.
+
+- **All the checks of the fallback model apply**: disabled groups, quotas, blacklist, PII protection. If it refuses the request, the next one is tried. A model without `pii_protection_url` doesn't check the PII, even if the first model does: configure it on the external providers.
+- When no model can answer, the client receives the error of the last provider tried.
+- The `X-Burgonet-Model` response header names the model that answered. Usage and costs are counted on it.
+- Nothing is tried once the response has started: an interrupted stream stays interrupted.
+- The fallbacks of a fallback are ignored.
+- On a location, whose requests are not converted, only the models with the same format are tried: the same provider, or two providers compatible with OpenAI. The unified API has no such limit.
+
+`timeout_seconds` also limits the silences during a response. Without streaming, a provider is silent until the answer is complete: leave enough time to the models that think.
 
 ## Anthropic
 
 With `parser: "anthropic"`:
 
 - The API key is sent in the `Authorization: Bearer` header, which [replaces `x-api-key`](https://platform.claude.com/docs/en/api/overview). Use a key scoped to one workspace.
-- `anthropic-version: 2026-10-21` is added to the requests that don't have this header.
-- Input tokens are the sum of `input_tokens`, `cache_creation_input_tokens` and `cache_read_input_tokens`. Quotas therefore limit the volume of tokens, not the cost: tokens read from the cache are cheaper.
+- `anthropic-version: 2023-06-01` is added to the requests that don't have this header, and used by the unified API. The [next version](https://platform.claude.com/docs/en/api/versioning), 2026-10-21, refuses `temperature`, `top_p` and `top_k`, which most OpenAI clients send.
+- Input tokens are the sum of `input_tokens`, `cache_creation_input_tokens` and `cache_read_input_tokens`. `max_tokens` therefore limits the volume, whereas `max_cost` takes into account that tokens read from the cache are cheaper.
 - The tokens of all `usage.iterations` are counted: compaction, advisor and refused attempts are missing from the main counts.

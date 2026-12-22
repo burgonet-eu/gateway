@@ -5,7 +5,8 @@
 
 use super::http_util::{json_error, json_response, read_body, static_asset};
 use crate::auth::{Access, AdminAuth, protect};
-use crate::db::{GROUPS, MODEL_USAGE, TOKENS, USAGE};
+use crate::cost::Amount;
+use crate::db::{GROUPS, MODEL_COST, MODEL_USAGE, TOKENS, USAGE};
 use crate::{groups, tokens};
 use anyhow::Result;
 use async_trait::async_trait;
@@ -29,6 +30,7 @@ const MIN_TOKEN_LENGTH: usize = 32;
 pub struct HttpAdminApp {
     pub db: Arc<Database>,
     pub auth: AdminAuth,
+    pub currency: String,
 }
 
 #[derive(Deserialize)]
@@ -68,6 +70,8 @@ struct ModelUsage {
     model: String,
     input_tokens: u64,
     output_tokens: u64,
+    cost: Amount,
+    currency: String,
 }
 
 fn bad_request(message: &str) -> Response<Vec<u8>> {
@@ -281,7 +285,8 @@ impl HttpAdminApp {
     }
 
     fn list_model_usage(&self, prefix: &str, access: &Access) -> Result<Response<Vec<u8>>> {
-        let table = self.db.begin_read()?.open_table(MODEL_USAGE)?;
+        let txn = self.db.begin_read()?;
+        let (table, costs) = (txn.open_table(MODEL_USAGE)?, txn.open_table(MODEL_COST)?);
         let mut usage = Vec::new();
         for entry in table.iter()? {
             let (key, tokens) = entry?;
@@ -299,6 +304,8 @@ impl HttpAdminApp {
                     model: model.to_owned(),
                     input_tokens,
                     output_tokens,
+                    cost: Amount(costs.get(key.value())?.map_or(0, |cost| cost.value())),
+                    currency: self.currency.clone(),
                 });
             }
         }

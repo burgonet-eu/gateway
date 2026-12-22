@@ -1,5 +1,33 @@
 # Changelog
 
+## [0.4.0] - 2026-12-22
+
+⚠️ Upgrade notes
+- **Paths under `/v1/` now belong to the unified API**, except those of your own locations, which take precedence. Every model is available there under its `model_name`, with the checks of its location: nothing to configure. A model whose `allowed_models` doesn't contain `model_name` is left out.
+- **Requests that are not a JSON object are refused with a 400**, even with `allowed_models: "*"`.
+- `anthropic-version: 2023-06-01` is now added to the Anthropic requests that don't have this header, instead of `2026-10-21`, which refuses `temperature`, `top_p` and `top_k`. Send the header to choose another version.
+- The thinking tokens of Gemini are now counted: its usage increases.
+- Providers that stay silent for 10 minutes are given up with a 504. Change it with `timeout_seconds`.
+- More headers of the clients are no longer sent to the providers: `Cookie`, `Proxy-Authorization`, `api-key`, `x-goog-api-key` and `Cf-Access-Jwt-Assertion`.
+- The audit log has one more line format: `User "alice" accessed location ...` is written at the end of the request, with its model, status, tokens, cost and duration, also when the request is refused. Adapt your parsers.
+- The chat page only offers the models of the unified API: the echo service and llama.cpp's `/completion` are no longer listed.
+- The database gets a new table, `model_cost`. Version 0.3 ignores it.
+
+✨ New Features
+- Streaming, on all the locations: responses are forwarded while they are generated. Tokens are counted even if the provider or the client interrupts the stream; they are estimated when the provider has not given them
+- Unified API, compatible with OpenAI: `POST /v1/chat/completions` and `GET /v1/models` give access to all the providers, whose requests, responses, streams and errors are converted
+- `fallback_models`: other models to try when a provider is unreachable, too slow, or answers with a 429 or 5xx. The `X-Burgonet-Model` response header names the model that answered
+- `prices` and `max_cost`: costs and budgets, for each user or shared by a group, in the `currency` of your choice. Costs are shown in `/usage/models` and in the web UI
+- `timeout_seconds`: how long a provider can stay silent
+- Chat page: answers are displayed while they are generated, and the model receives the whole conversation
+
+🐛 Fixes
+- The chat page no longer interprets the HTML of the saved conversations
+- Fields of the requests keep their order when they are converted
+
+🔧 Technical Changes
+- The gateway relays the requests itself instead of using the proxy of Pingora, which can't send a request of more than 64 KB again to another provider
+
 ## [0.3.0] - 2026-12-22
 
 ⚠️ Upgrade notes

@@ -1,5 +1,41 @@
 # API Reference
 
+## Unified API
+
+Served on `host:port` (default: `127.0.0.1:6191`), compatible with the SDKs of OpenAI. Authenticate with `Authorization: Bearer <token of the gateway>`.
+
+| Request | |
+|---------|---|
+| `GET /v1/models` | Models that the user can use |
+| `POST /v1/chat/completions` | [Chat completion](https://platform.openai.com/docs/api-reference/chat/create), streamed with `"stream": true` |
+
+```bash
+curl http://localhost:6191/v1/chat/completions \
+  -H "Authorization: Bearer YOUR_API_KEY" \
+  -d '{"model": "claude-haiku-5-5", "stream": true, "messages": [{"role": "user", "content": "Bonjour"}]}'
+```
+
+Requests are converted for Anthropic, Gemini and Ollama: messages, images, tools, structured outputs and sampling parameters. A parameter without equivalent is refused with a 400 rather than ignored, except `user` and `safety_identifier`, which only identify the end user.
+
+The `X-Burgonet-Model` header of the response names the model that answered, which can be a [fallback](configuration.md#fallback).
+
+Errors have the format of OpenAI, `{"error": {"message", "type", "param", "code"}}`:
+
+| Status | `code` | |
+|--------|--------|---|
+| 400 | `invalid_body`, `missing_required_parameter` | |
+| 401 | `invalid_api_key` | Unknown or expired token |
+| 403 | `model_not_allowed`, `content_not_allowed`, `pii_found` | |
+| 404 | `model_not_found` | Unknown model, or excluded for the groups of the user |
+| 429 | `rate_limit_exceeded` | See the `X-Rate-Limit-*` headers |
+| 429 | `insufficient_quota` | Tokens (`X-Token-Limit-*`) or cost (`X-Cost-Limit-*`) |
+| 413 | `request_too_large` | More than 128 MB |
+| 500, 502, 504 | `provider_unavailable`, `bad_response` | The provider can't be reached, is too slow, or its response can't be read |
+
+Errors of the providers keep their status and message. An error during a stream is sent as a last event, `data: {"error": ...}`, without `data: [DONE]`.
+
+On the other locations, the errors of the gateway have the same statuses with an empty body, except for an excluded group, which is a 401.
+
 ## Admin API
 
 Served on `admin_host:admin_port` (default: `127.0.0.1:6189`). Bodies are in JSON. Errors are returned as `{"error": "message"}`.
@@ -47,7 +83,7 @@ Only the SHA-256 of the tokens is stored: they can't be displayed again after th
 `<period>` is `minutely`, `hourly`, `daily`, `weekly` or `monthly`. Without it, all periods are returned.
 
 - `GET /usage`, `GET /usage/<period>`: tokens used by each user, all models together, e.g. `[{"H:2026122210:alice:in": 3}, {"H:2026122210:alice:out": 5}]`
-- `GET /usage/models`, `GET /usage/<period>/models`: tokens used by each user and group, by model:
+- `GET /usage/models`, `GET /usage/<period>/models`: tokens used by each user and group, and their cost, by model:
 
 ```json
 [{
@@ -57,7 +93,9 @@ Only the SHA-256 of the tokens is stored: they can't be displayed again after th
   "name": "it",
   "model": "gemma2:2b-instruct-q6_K",
   "input_tokens": 3,
-  "output_tokens": 5
+  "output_tokens": 5,
+  "cost": 0.0000485,
+  "currency": "EUR"
 }]
 ```
 

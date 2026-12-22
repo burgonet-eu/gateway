@@ -104,6 +104,7 @@
                     <th>Model</th>
                     <th>Input Tokens</th>
                     <th>Output Tokens</th>
+                    <th>Cost</th>
                 </tr>
             </thead>
             <tbody></tbody>
@@ -144,9 +145,16 @@
                         entry.kind === 'group' ? `Group ${entry.name}` : entry.name,
                         entry.model,
                         entry.input_tokens,
-                        entry.output_tokens
+                        entry.output_tokens,
+                        formatCost(entry)
                     ]);
                 }
+            }
+
+            // The currency is a free label: Intl only accepts ISO codes.
+            function formatCost({ cost, currency }) {
+                const digits = { minimumFractionDigits: 2, maximumFractionDigits: 6 };
+                return `${cost.toLocaleString(undefined, digits)} ${currency}`;
             }
 
             function processUsageData(data) {

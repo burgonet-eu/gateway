@@ -19,22 +19,27 @@ pub enum Refusal {
     Model(String),
 }
 
+pub fn is_model_allowed(conf: &ModelConfig, model: &str) -> bool {
+    let mut allowed = split_list(&conf.allowed_models).peekable();
+    if allowed.peek().is_none() {
+        return model == conf.model_name;
+    }
+    allowed.any(|allowed| allowed == ANY_MODEL || allowed == model)
+}
+
 /// Checks all the models named by the body against `allowed_models`, which
 /// defaults to `model_name`.
 ///
 /// A body without a model is accepted: either the URL of the provider sets it,
 /// or the provider refuses the request.
 pub fn check_requested_models(conf: &ModelConfig, body: &[u8]) -> Result<(), Refusal> {
-    let allowed: Vec<_> = split_list(&conf.allowed_models).collect();
-    if allowed.contains(&ANY_MODEL) || body.is_empty() {
+    let is_any_allowed = split_list(&conf.allowed_models).any(|allowed| allowed == ANY_MODEL);
+    if is_any_allowed || body.is_empty() {
         return Ok(());
     }
     let NamedModels(requested) =
         serde_json::from_slice(body).map_err(|e| Refusal::InvalidBody(e.to_string()))?;
-    let is_allowed = |model: &str| {
-        if allowed.is_empty() { model == conf.model_name } else { allowed.contains(&model) }
-    };
-    match requested.into_iter().find(|model| !is_allowed(model)) {
+    match requested.into_iter().find(|model| !is_model_allowed(conf, model)) {
         Some(model) => Err(Refusal::Model(model)),
         None => Ok(()),
     }

@@ -18,6 +18,9 @@ echo_port: 6193
 
 log_config_file: log4rs.yml
 
+# Label of the prices and costs
+#currency: EUR
+
 trust_header_authentication:
     - Tailscale-User-Login
     - Cf-Access-Authenticated-User-Email
@@ -98,6 +101,22 @@ models:
     parser: "openai"
     proxy_pass: "https://api.openai.com/v1/chat/completions"
     api_key: "$OPENAI_API_KEY"
+    # model_name of the models to try in turn if this one is unreachable, too slow,
+    # or answers with a 429 or 5xx
+    #fallback_models: "claude-haiku-5-5, gemma2:2b-instruct-q6_K"
+    # How long the provider can stay silent
+    #timeout_seconds: 600
+    # Per million tokens. EXAMPLES: use the prices of your contract.
+    #prices:
+    #  input: 1.00
+    #  cached_input: 0.10      # same as input by default
+    #  output: 4.00
+    #quotas:
+    #  - max_cost:             # requires prices
+    #      day: 2.50
+    #  - group: "it"
+    #    max_cost:
+    #      month: 500
 
   - location: "/api.deepseek.com/chat/completions"
     model_name: "deepseek-chat"

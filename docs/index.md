@@ -14,6 +14,9 @@ providing centralized control over model access, usage tracking, and security po
 - 🔑 **Token Management**: Generate and delete API tokens, stored hashed, with an optional expiry
 - 🎯 **Quota Management**: Set token and request quotas per model, for each user or shared by a group
 - 🧭 **Model Control**: Restrict the models that requests can name
+- 🔀 **Unified API**: All the providers behind one OpenAI-compatible API, with streaming
+- 🛟 **Fallback**: Other models answer when a provider is down or overloaded
+- 💶 **Budgets**: Set the prices of the models, and limit what users and groups spend
 - 📊 **Usage Monitoring**: Real-time usage tracking and analytics
 - 🤖 **Provider Management**: Configure multiple LLM providers (OpenAI, Claude, DeepSeek, Ollama, etc.)
 - ⏱️ **Rate Limiting**: Built-in rate limiting with configurable thresholds

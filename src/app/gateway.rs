@@ -3,49 +3,40 @@
 // This software is provided under the Commons Clause License Condition v1.0.
 // See the LICENSE file for full license details.
 
+//! Requests of the users: who sends them, which model answers them, and what is
+//! checked before they leave.
+use super::reply::{Api, Failure, Refusal, insert_cors_headers, send};
+use super::upstream::{self, Response};
+use super::{hooks, relay};
 use crate::auth::is_trusted_peer;
 use crate::config::{ModelConfig, ServerConf, split_list};
+use crate::convert::request_to_provider;
+use crate::cost::Amount;
 use crate::groups::Consumer;
-use crate::model_access::{Refusal, check_requested_models};
-use crate::parsers::parse;
+use crate::model_access::{check_requested_models, is_model_allowed};
 use crate::pii_protection::check_pii_protection;
-use crate::rate_limit::{LimitExceeded, check_rate_limits};
-use crate::token_limit::{add_usage, check_token_limits};
+use crate::rate_limit::check_rate_limits;
+use crate::streaming::{Provider, Tally, TextFilter, estimate_input_tokens, request_usage};
+use crate::token_limit::{add_usage, check_usage_limits};
 use crate::tokens;
+use anyhow::{Context, anyhow};
 use async_trait::async_trait;
 use bytes::Bytes;
-use flate2::read::GzDecoder;
-use http::{Method, Uri, header};
-use log::{debug, error, info, warn};
+use http::{Method, header};
+use log::{error, info, warn};
+use pingora::connectors::http::Connector;
 use pingora::http::ResponseHeader;
 use pingora::prelude::*;
 use redb::Database;
-use std::collections::HashMap;
-use std::io::Read;
+use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::Instant;
+use url::Url;
 use uuid::Uuid;
 
-/// Version of the Anthropic API used by requests that don't specify one.
-const ANTHROPIC_VERSION: &str = "2026-10-21";
-
-const CORS_HEADERS: [(&str, &str); 4] = [
-    ("Access-Control-Allow-Origin", "*"),
-    ("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS"),
-    ("Access-Control-Allow-Headers", "Content-Type, Authorization, Accept"),
-    ("Access-Control-Expose-Headers", "Content-Length, Content-Range"),
-];
-
-fn insert_cors_headers(response: &mut ResponseHeader) -> Result<()> {
-    for (name, value) in CORS_HEADERS {
-        response.insert_header(name, value)?;
-    }
-    Ok(())
-}
-
-fn internal_error(e: impl std::fmt::Display) -> Box<Error> {
-    error!("{e:#}");
-    Error::explain(HTTPStatus(500), "Internal server error")
-}
+/// Same as the largest limit of the providers.
+const MAX_REQUEST_BYTES: usize = 128 * 1024 * 1024;
 
 fn find_blacklisted_word<'a>(text: &[u8], words: &'a str) -> Option<&'a str> {
     let text = String::from_utf8_lossy(text).to_lowercase();
@@ -57,32 +48,97 @@ fn is_in_disabled_group(consumer: &Consumer, model: &ModelConfig) -> bool {
         .any(|disabled| consumer.groups.iter().any(|group| group == disabled))
 }
 
+/// `None` for the echo service, whose responses have no usage.
+fn provider(model: &ModelConfig) -> anyhow::Result<Option<Provider>> {
+    if model.parser == "echo" {
+        return Ok(None);
+    }
+    let provider = Provider::from_parser(&model.parser).ok_or_else(|| {
+        anyhow!("Location {}: missing or unknown parser {:?}", model.location, model.parser)
+    })?;
+    Ok(Some(provider))
+}
+
+/// Whether the unified API gives access to a model. The /completion endpoint of
+/// llama.cpp has no messages.
+fn is_unified(model: &ModelConfig) -> bool {
+    Provider::from_parser(&model.parser).is_some_and(|p| p != Provider::LlamaCpp)
+        && is_model_allowed(model, &model.model_name)
+}
+
+/// Whether two locations understand the same requests. The streaming mode of
+/// Gemini is in the URL.
+fn have_same_format(a: &ModelConfig, b: &ModelConfig) -> bool {
+    let format = |model: &ModelConfig| {
+        let provider = Provider::from_parser(&model.parser)?;
+        let provider = if provider.speaks_openai() { Provider::OpenAi } else { provider };
+        let streams =
+            provider == Provider::Gemini && model.proxy_pass.contains(":streamGenerateContent");
+        Some((provider, streams))
+    };
+    format(a).is_some() && format(a) == format(b)
+}
+
+/// Body of a request, which is empty or a JSON object.
+fn parse_body(body: &[u8]) -> Result<Value, Refusal> {
+    if body.is_empty() {
+        return Ok(Value::Null);
+    }
+    let invalid =
+        |e: &str| Refusal::new(400, "invalid_body", &format!("Invalid request body: {e}"));
+    let json: Value = serde_json::from_slice(body).map_err(|e| invalid(&e.to_string()))?;
+    if json.is_object() { Ok(json) } else { Err(invalid("not a JSON object")) }
+}
+
+/// Reads the whole body: it is checked before anything is sent to a provider,
+/// and may be sent again to a fallback model.
+async fn read_body(session: &mut Session) -> Result<Bytes, Failure> {
+    if session.req_header().headers.contains_key(header::EXPECT) {
+        session.write_continue_response().await?;
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = session.read_request_body().await? {
+        if body.len() + chunk.len() > MAX_REQUEST_BYTES {
+            return Err(Refusal::new(413, "request_too_large", "Request body too large").into());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body.into())
+}
+
 pub struct BurgonetGateway {
     pub req_metric: prometheus::IntCounter,
     pub input_tokens: prometheus::IntCounter,
     pub output_tokens: prometheus::IntCounter,
     pub conf: Arc<ServerConf>,
     pub db: Arc<Database>,
+    pub connector: Connector,
 }
 
 pub struct GatewayContext {
     request_id: Uuid,
     time: chrono::DateTime<chrono::Utc>,
+    start: Instant,
     consumer: Option<Consumer>,
+    /// Model requested, then the one really used.
     model: Option<ModelConfig>,
-    request_body: Vec<u8>,
-    response_body: Vec<u8>,
-    /// Status of the upstream response, and whether its body is gzipped.
-    upstream_status: u16,
-    upstream_gzip: bool,
-    input_tokens: u64,
-    output_tokens: u64,
+    request_body: Bytes,
+    pub response_body: Vec<u8>,
+    pub tally: Tally,
 }
 
-impl GatewayContext {
-    fn user(&self) -> &str {
-        self.consumer.as_ref().map_or("", |consumer| &consumer.user)
-    }
+/// A request that has passed the checks of a model, in the format of its provider.
+pub struct Outgoing<'a> {
+    pub model: &'a ModelConfig,
+    pub provider: Option<Provider>,
+    /// May contain an API key
+    pub url: Url,
+    pub body: Bytes,
+    pub estimated_input: u64,
+    /// The client did not ask for the usage of the stream.
+    pub hide_usage: bool,
+    /// Applied to the text of the response
+    pub filter: Option<Box<dyn TextFilter>>,
 }
 
 impl BurgonetGateway {
@@ -107,41 +163,287 @@ impl BurgonetGateway {
             .map(str::to_owned))
     }
 
-    /// Returns the parser and location of each model, used by the chat application.
-    async fn respond_models(&self, session: &mut Session) -> Result<()> {
+    /// Returns the parser and location of each model.
+    async fn respond_locations(&self, session: &mut Session) -> Result<()> {
         let models: HashMap<_, _> = self
             .conf
             .models
             .iter()
-            .map(|m| {
-                let info = HashMap::from([("parser", &m.parser), ("location", &m.location)]);
-                (&m.model_name, info)
+            .map(|m| (&m.model_name, json!({"parser": m.parser, "location": m.location})))
+            .collect();
+        respond_json(session, &json!(models)).await
+    }
+
+    /// Returns the models of the unified API that the user can use.
+    async fn respond_models(&self, session: &mut Session, consumer: &Consumer) -> Result<()> {
+        let mut names = HashSet::new();
+        let models: Vec<Value> = self
+            .conf
+            .models
+            .iter()
+            .filter(|model| is_unified(model) && !is_in_disabled_group(consumer, model))
+            .filter(|model| names.insert(&model.model_name))
+            .map(|model| {
+                json!({
+                    "id": model.model_name,
+                    "object": "model",
+                    // Required by the format, but unknown
+                    "created": 0,
+                    "owned_by": model.parser,
+                })
             })
             .collect();
-        let body = serde_json::to_vec(&models).map_err(internal_error)?;
+        respond_json(session, &json!({"object": "list", "data": models})).await
+    }
 
-        let mut response = ResponseHeader::build(200, None)?;
-        response.insert_header(header::CONTENT_TYPE, "application/json")?;
-        response.insert_header(header::CONTENT_LENGTH, body.len())?;
-        insert_cors_headers(&mut response)?;
-        session.write_response_header(Box::new(response), false).await?;
-        session.write_response_body(Some(body.into()), true).await
+    async fn serve(
+        &self,
+        session: &mut Session,
+        ctx: &mut GatewayContext,
+        api: Api,
+        location: Option<&ModelConfig>,
+    ) -> Result<(), Failure> {
+        let Some(user) = self.authenticate(session)? else {
+            warn!("Unauthenticated request: {}", session.req_header().uri.path());
+            return Err(Refusal::new(401, "invalid_api_key", "Missing or invalid token").into());
+        };
+        let consumer = Consumer::load(&self.db, user)?;
+        ctx.consumer = Some(consumer.clone());
+
+        let (model, json) = match location {
+            Some(model) => {
+                ctx.model = Some(model.clone());
+                self.check_access(&consumer, model, ctx.time)?;
+                ctx.request_body = read_body(session).await?;
+                (model, parse_body(&ctx.request_body)?)
+            }
+            None => {
+                let request = session.req_header();
+                match (request.method.as_str(), request.uri.path()) {
+                    ("POST", "/v1/chat/completions") => {}
+                    ("GET", "/v1/models") => {
+                        return Ok(self.respond_models(session, &consumer).await?);
+                    }
+                    _ => return Err(Refusal::new(404, "unknown_url", "Unknown URL").into()),
+                }
+                ctx.request_body = read_body(session).await?;
+                let json = parse_body(&ctx.request_body)?;
+                let name = json["model"].as_str().ok_or_else(|| {
+                    Refusal::new(400, "missing_required_parameter", "model: missing")
+                })?;
+                // Same answer whether the model exists or not.
+                let model = self.find_model(name, &consumer, is_unified).ok_or_else(|| {
+                    let message = format!("The model {name:?} does not exist or is not allowed");
+                    Refusal::new(404, "model_not_found", &message)
+                })?;
+                ctx.model = Some(model.clone());
+                self.check_access(&consumer, model, ctx.time)?;
+                (model, json)
+            }
+        };
+        let body = ctx.request_body.clone();
+        let outgoing = self.prepare(api, model, &consumer, &body, &json).await?;
+        self.forward(session, ctx, api, &consumer, &json, outgoing).await
+    }
+
+    /// First model with this name, among the locations open to the user.
+    fn find_model(
+        &self,
+        name: &str,
+        consumer: &Consumer,
+        is_suitable: impl Fn(&ModelConfig) -> bool,
+    ) -> Option<&ModelConfig> {
+        self.conf.models.iter().find(|model| {
+            model.model_name == name && !is_in_disabled_group(consumer, model) && is_suitable(model)
+        })
+    }
+
+    /// Checks that don't depend on the content of the request.
+    fn check_access(
+        &self,
+        consumer: &Consumer,
+        model: &ModelConfig,
+        time: chrono::DateTime<chrono::Utc>,
+    ) -> Result<(), Refusal> {
+        if is_in_disabled_group(consumer, model) {
+            return Err(Refusal::new(401, "group_not_allowed", "Group not allowed"));
+        }
+        let quotas = model.quotas.as_deref().unwrap_or_default();
+        check_rate_limits(consumer, &model.model_name, quotas)?;
+        check_usage_limits(&self.db, consumer, &model.model_name, quotas, time)??;
+        Ok(())
+    }
+
+    /// Checks the content of a request with the rules of a model, then converts
+    /// it for its provider.
+    ///
+    /// `json` is the parsed `body`.
+    async fn prepare<'a>(
+        &self,
+        api: Api,
+        model: &'a ModelConfig,
+        consumer: &Consumer,
+        body: &Bytes,
+        json: &Value,
+    ) -> Result<Outgoing<'a>, Refusal> {
+        let provider = provider(model)?;
+        check_requested_models(model, body)?;
+        if let Some(word) = find_blacklisted_word(body, &model.blacklist_words) {
+            warn!("Blacklisted word found in request body: {word}, user {}", consumer.user);
+            let message = "Blacklisted word found in request body";
+            return Err(Refusal::new(403, "content_not_allowed", message));
+        }
+        if !model.pii_protection_url.is_empty() {
+            check_pii_protection(&model.pii_protection_url, body).await?;
+        }
+
+        let mut request = json.clone();
+        let filter = hooks::before_conversion(model, consumer, &mut request).await?;
+        let stream = request["stream"] == true;
+        let (hide_usage, estimated_input);
+        match (api, provider) {
+            (Api::OpenAi, Some(provider)) => {
+                hide_usage = request_usage(Provider::OpenAi, &mut request);
+                estimated_input = estimate_input_tokens(&request);
+                request = request_to_provider(provider, &request, &model.model_name)?;
+            }
+            (_, provider) => {
+                hide_usage = provider.is_some_and(|p| request_usage(p, &mut request));
+                estimated_input = estimate_input_tokens(&request);
+            }
+        }
+        // What the client wrote is kept as it is, unless there is a reason to change it.
+        let body = if request == *json { body.clone() } else { Bytes::from(request.to_string()) };
+        let url = upstream::url(api, provider, &model.proxy_pass, stream)
+            .with_context(|| format!("Location {}", model.location))?;
+        Ok(Outgoing { model, provider, url, body, estimated_input, hide_usage, filter })
+    }
+
+    /// Sends the request to the provider, or else to the fallback models, and
+    /// the response to the client.
+    async fn forward<'a>(
+        &'a self,
+        session: &mut Session,
+        ctx: &mut GatewayContext,
+        api: Api,
+        consumer: &Consumer,
+        json: &Value,
+        mut outgoing: Outgoing<'a>,
+    ) -> Result<(), Failure> {
+        let requested = outgoing.model;
+        let mut fallbacks = split_list(&requested.fallback_models);
+        loop {
+            let model = outgoing.model;
+            ctx.model = Some(model.clone());
+            let result = self.send(session, ctx, api, &outgoing).await?;
+            let cause = match &result {
+                Ok(response) => match response.header.status.as_u16() {
+                    status @ (429 | 500..) => Some(format!("status {status}")),
+                    _ => None,
+                },
+                Err(e) => Some(e.to_string()),
+            };
+            if let Some(cause) = cause {
+                warn!("Provider of {} failed: {cause}", model.location);
+                let next =
+                    self.next_fallback(&mut fallbacks, api, requested, consumer, json, ctx.time);
+                if let Some(next) = next.await {
+                    info!("{} Falling back to {}", ctx.request_id, next.model.location);
+                    outgoing = next;
+                    continue;
+                }
+            }
+            return match result {
+                Ok(response) => {
+                    relay::relay(session, ctx, api, outgoing, response, &self.connector).await
+                }
+                Err(e) => {
+                    let status = upstream::error_status(&e);
+                    Err(Refusal::new(status, "provider_unavailable", "Provider unavailable").into())
+                }
+            };
+        }
+    }
+
+    /// Waits for the beginning of the response of a provider. The outer error is
+    /// the departure of the client.
+    async fn send(
+        &self,
+        session: &mut Session,
+        ctx: &mut GatewayContext,
+        api: Api,
+        outgoing: &Outgoing<'_>,
+    ) -> Result<Result<Response>, Failure> {
+        let header = upstream::request_header(outgoing, api, session.req_header(), &self.conf)?;
+        loop {
+            let connection = match upstream::connect(&self.connector, outgoing).await {
+                Ok(connection) => connection,
+                Err(e) => return Ok(Err(e)),
+            };
+            tokio::select! {
+                response = connection.send(header.clone(), outgoing.body.clone()) => {
+                    match response {
+                        // Ends with a new connection at the latest.
+                        Err(e) if e.retry() => continue,
+                        response => return Ok(response),
+                    }
+                }
+                gone = session.read_body_or_idle(true) => {
+                    // The provider may well charge the request.
+                    if outgoing.provider.is_some() {
+                        let input = outgoing.estimated_input;
+                        ctx.tally = Tally { input, estimated: true, ..Default::default() };
+                    }
+                    return Err(relay::client_gone(gone).into());
+                }
+            }
+        }
+    }
+
+    /// Next fallback model that accepts the request, with all its own checks.
+    async fn next_fallback<'a>(
+        &'a self,
+        names: &mut impl Iterator<Item = &'a str>,
+        api: Api,
+        requested: &ModelConfig,
+        consumer: &Consumer,
+        json: &Value,
+        time: chrono::DateTime<chrono::Utc>,
+    ) -> Option<Outgoing<'a>> {
+        for name in names {
+            let is_suitable = |model: &ModelConfig| match api {
+                Api::Native => have_same_format(requested, model),
+                Api::OpenAi => is_unified(model),
+            };
+            let Some(model) = self.find_model(name, consumer, is_suitable) else {
+                warn!("Fallback model {name} can't be used by {}", consumer.user);
+                continue;
+            };
+            let mut json = json.clone();
+            // It is not in the body when the URL sets it.
+            if api == Api::OpenAi || json.get("model").is_some() {
+                json["model"] = json!(name);
+            }
+            let body = Bytes::from(json.to_string());
+            let outgoing = match self.check_access(consumer, model, time) {
+                Ok(()) => self.prepare(api, model, consumer, &body, &json).await,
+                Err(refusal) => Err(refusal),
+            };
+            match outgoing {
+                Ok(outgoing) => return Some(outgoing),
+                Err(refusal) => {
+                    warn!("Fallback model {name} refused to {}: {refusal}", consumer.user);
+                }
+            }
+        }
+        None
     }
 }
 
-async fn respond_limit_exceeded(
-    session: &mut Session,
-    kind: &str,
-    exceeded: LimitExceeded,
-) -> Result<()> {
-    let mut response = ResponseHeader::build(429, None)?;
-    response.insert_header(format!("X-{kind}-Limit-Limit"), exceeded.limit.to_string())?;
-    response.insert_header(format!("X-{kind}-Limit-Remaining"), "0")?;
-    response.insert_header(format!("X-{kind}-Limit-Reset"), exceeded.reset_seconds.to_string())?;
-    response.insert_header(header::CONTENT_LENGTH, 0)?;
-    insert_cors_headers(&mut response)?;
-    session.set_keepalive(None);
-    session.write_response_header(Box::new(response), true).await
+async fn respond_json(session: &mut Session, body: &Value) -> Result<()> {
+    let mut response = ResponseHeader::build(200, None)?;
+    response.insert_header(header::CONTENT_TYPE, "application/json")?;
+    send(session, response, body.to_string().into()).await
 }
 
 #[async_trait]
@@ -152,21 +454,20 @@ impl ProxyHttp for BurgonetGateway {
         GatewayContext {
             request_id: Uuid::new_v4(),
             time: chrono::Utc::now(),
+            start: Instant::now(),
             consumer: None,
             model: None,
-            request_body: Vec::new(),
+            request_body: Bytes::new(),
             response_body: Vec::new(),
-            upstream_status: 0,
-            upstream_gzip: false,
-            input_tokens: 0,
-            output_tokens: 0,
+            tally: Tally::default(),
         }
     }
 
-    /// Returns `true` when the response has already been sent.
+    /// Answers all the requests.
+    ///
+    /// Pingora could forward them itself, but it only keeps the first 64 KB of a
+    /// request to send it again to another provider.
     async fn request_filter(&self, session: &mut Session, ctx: &mut Self::CTX) -> Result<bool> {
-        let path = session.req_header().uri.path().to_owned();
-
         // CORS preflight
         if session.req_header().method == Method::OPTIONS {
             let mut response = ResponseHeader::build(200, None)?;
@@ -177,253 +478,59 @@ impl ProxyHttp for BurgonetGateway {
             return Ok(true);
         }
 
+        let path = session.req_header().uri.path().to_owned();
         if path == "/" {
-            self.respond_models(session).await?;
+            self.respond_locations(session).await?;
             return Ok(true);
         }
 
-        let Some(user) = self.authenticate(session).map_err(internal_error)? else {
-            warn!("Unauthenticated request: {path}");
-            session.respond_error(401).await?;
-            return Ok(true);
-        };
-
-        let Some(model) = self.conf.models.iter().find(|m| m.location == path) else {
-            session.respond_error(404).await?;
-            return Ok(true);
-        };
-        let consumer = Consumer::load(&self.db, user).map_err(internal_error)?;
-        let user = &consumer.user;
-        let quotas = model.quotas.as_deref().unwrap_or_default();
-
-        if let Err(exceeded) = check_rate_limits(&consumer, &model.model_name, quotas) {
-            warn!("User {user} exceeded a rate limit on {path}: {exceeded:?}");
-            respond_limit_exceeded(session, "Rate", exceeded).await?;
-            return Ok(true);
-        }
-
-        if is_in_disabled_group(&consumer, model) {
-            warn!("User {user} in a disabled group for {path}");
-            session.respond_error(401).await?;
-            return Ok(true);
-        }
-
-        if let Err(exceeded) =
-            check_token_limits(&self.db, &consumer, &model.model_name, quotas, ctx.time)
-                .map_err(internal_error)?
-        {
-            warn!("User {user} exceeded a token limit on {path}: {exceeded:?}");
-            respond_limit_exceeded(session, "Token", exceeded).await?;
-            return Ok(true);
-        }
-
-        info!(target: "audit", "{} User {user:?} accessed location {path}", ctx.request_id);
-        ctx.consumer = Some(consumer);
-        ctx.model = Some(model.clone());
-        Ok(false)
-    }
-
-    /// Holds the body back until it has been entirely received and checked.
-    async fn request_body_filter(
-        &self,
-        _session: &mut Session,
-        body: &mut Option<Bytes>,
-        end_of_stream: bool,
-        ctx: &mut Self::CTX,
-    ) -> Result<()> {
-        if let Some(chunk) = body {
-            ctx.request_body.extend_from_slice(chunk);
-            chunk.clear();
-        }
-        if !end_of_stream {
-            return Ok(());
-        }
-
-        let text = Bytes::from(std::mem::take(&mut ctx.request_body));
-        info!(
-            target: "audit", "{} Request ### {}",
-            ctx.request_id, String::from_utf8_lossy(&text).replace('\n', "")
-        );
-
-        if let Some(model) = &ctx.model {
-            match check_requested_models(model, &text) {
-                Ok(()) => {}
-                Err(Refusal::Model(name)) => {
-                    warn!("Model {name:?} refused on {}, user {}", model.location, ctx.user());
-                    return Error::e_explain(HTTPStatus(403), "Model not allowed");
-                }
-                Err(Refusal::InvalidBody(e)) => {
-                    warn!("Invalid body on {}, user {}: {e}", model.location, ctx.user());
-                    return Error::e_explain(HTTPStatus(400), "Invalid request body");
-                }
+        // Before the unified API: a location may already have one of its paths.
+        let location = self.conf.models.iter().find(|m| m.location == path);
+        let is_unified = location.is_none() && path.starts_with("/v1/");
+        let api = if is_unified { Api::OpenAi } else { Api::Native };
+        match self.serve(session, ctx, api, location).await {
+            Ok(()) => Ok(true),
+            Err(Failure::Refused(refusal)) => {
+                let user = ctx.consumer.as_ref().map_or("unknown", |consumer| &consumer.user);
+                warn!("Request of {user} on {path} refused: {refusal}");
+                refusal.send(session, api).await?;
+                Ok(true)
             }
-            if let Some(word) = find_blacklisted_word(&text, &model.blacklist_words) {
-                warn!("Blacklisted word found in request body: {word}, user {}", ctx.user());
-                return Error::e_explain(HTTPStatus(403), "Blacklisted word found in request body");
-            }
-            if !model.pii_protection_url.is_empty() {
-                check_pii_protection(&model.pii_protection_url, &text)
-                    .await
-                    .inspect_err(|e| warn!("Request of user {} rejected: {e}", ctx.user()))?;
-            }
+            Err(Failure::Broken(e)) => Err(e),
         }
-        *body = Some(text);
-        Ok(())
     }
 
     async fn upstream_peer(
         &self,
         _session: &mut Session,
-        ctx: &mut Self::CTX,
+        _ctx: &mut Self::CTX,
     ) -> Result<Box<HttpPeer>> {
-        let model = ctx.model.as_ref().ok_or_else(|| internal_error("No model for request"))?;
-        let url = parse_proxy_pass(model)?;
-        let host = url.host_str().ok_or_else(|| internal_error("No host in proxy_pass"))?;
-        let port =
-            url.port_or_known_default().ok_or_else(|| internal_error("No port in proxy_pass"))?;
-        debug!("Connecting to {host}:{port}");
-
-        // Resolved here because HttpPeer::new panics when the lookup fails.
-        let address = tokio::net::lookup_host((host, port))
-            .await
-            .ok()
-            .and_then(|mut addresses| addresses.next())
-            .ok_or_else(|| {
-                error!("Unable to resolve {host}");
-                Error::explain(HTTPStatus(502), "Unable to resolve upstream host")
-            })?;
-        Ok(Box::new(HttpPeer::new(address, url.scheme() == "https", host.to_owned())))
-    }
-
-    async fn upstream_request_filter(
-        &self,
-        _session: &mut Session,
-        request: &mut RequestHeader,
-        ctx: &mut Self::CTX,
-    ) -> Result<()> {
-        let model = ctx.model.as_ref().ok_or_else(|| internal_error("No model for request"))?;
-        let url = parse_proxy_pass(model)?;
-
-        let path = &url[url::Position::BeforePath..url::Position::AfterQuery];
-        request.set_uri(path.parse::<Uri>().map_err(internal_error)?);
-        request.insert_header(header::HOST, url.host_str().unwrap_or_default())?;
-
-        // The credentials of the user must not reach the provider.
-        if model.authorization_header {
-            request.insert_header(header::AUTHORIZATION, format!("Bearer {}", model.api_key))?;
-        } else {
-            request.remove_header(&header::AUTHORIZATION);
-        }
-        request.remove_header("x-api-key");
-        for name in &self.conf.trust_header_authentication {
-            request.remove_header(name.as_str());
-        }
-        // CORS is handled by the gateway, some providers refuse requests of browsers.
-        request.remove_header(&header::ORIGIN);
-
-        request.insert_header(header::CONTENT_TYPE, "application/json")?;
-        request.insert_header(header::ACCEPT, "text/plain")?;
-        if model.parser == "anthropic" {
-            request.insert_header(header::ACCEPT, "application/json")?;
-            if !request.headers.contains_key("anthropic-version") {
-                request.insert_header("anthropic-version", ANTHROPIC_VERSION)?;
-            }
-        }
-        // The response is parsed to count tokens.
-        request.insert_header(header::ACCEPT_ENCODING, "identity")?;
-        Ok(())
-    }
-
-    async fn response_filter(
-        &self,
-        _session: &mut Session,
-        response: &mut ResponseHeader,
-        ctx: &mut Self::CTX,
-    ) -> Result<()> {
-        ctx.upstream_status = response.status.as_u16();
-        // Some providers compress the response whatever Accept-Encoding says.
-        ctx.upstream_gzip =
-            response.headers.get(header::CONTENT_ENCODING).is_some_and(|v| v == "gzip");
-        if ctx.upstream_gzip {
-            response.remove_header(&header::CONTENT_ENCODING);
-        }
-
-        insert_cors_headers(response)?;
-        response.insert_header(header::SERVER, "Burgonet")?;
-        // Because we don't support h3
-        response.remove_header("alt-svc");
-
-        response.remove_header(&header::CONTENT_LENGTH);
-        response.insert_header(header::TRANSFER_ENCODING, "chunked")?;
-        Ok(())
-    }
-
-    /// Holds the body back until the tokens have been counted.
-    fn response_body_filter(
-        &self,
-        _session: &mut Session,
-        body: &mut Option<Bytes>,
-        end_of_stream: bool,
-        ctx: &mut Self::CTX,
-    ) -> Result<Option<std::time::Duration>> {
-        if let Some(chunk) = body {
-            ctx.response_body.extend_from_slice(chunk);
-            chunk.clear();
-        }
-        if !end_of_stream {
-            return Ok(None);
-        }
-
-        let mut buffer = std::mem::take(&mut ctx.response_body);
-        if ctx.upstream_gzip {
-            let mut decoded = Vec::new();
-            GzDecoder::new(&buffer[..])
-                .read_to_end(&mut decoded)
-                .or_err(ErrorType::InternalError, "Invalid gzip response")?;
-            buffer = decoded;
-        }
-
-        info!(
-            target: "audit", "{} Response ### {} {}",
-            ctx.request_id, ctx.upstream_status, String::from_utf8_lossy(&buffer).replace('\n', "")
-        );
-
-        // Errors of the provider are forwarded as is, they don't consume tokens.
-        if ctx.upstream_status < 400
-            && let Some(model) = &ctx.model
-        {
-            let tokens = serde_json::from_slice(&buffer)
-                .map_err(anyhow::Error::from)
-                .and_then(|json| parse(&json, &model.parser));
-            // Not forwarded: a response that can't be counted would bypass the quotas.
-            (ctx.input_tokens, ctx.output_tokens) = tokens.map_err(|e| {
-                error!("Error parsing response of {}: {e}", model.location);
-                Error::explain(ErrorType::InternalError, "Error parsing response")
-            })?;
-        }
-        *body = Some(Bytes::from(buffer));
-        Ok(None)
+        Error::e_explain(ErrorType::InternalError, "Requests are answered by request_filter")
     }
 
     async fn logging(&self, session: &mut Session, _e: Option<&Error>, ctx: &mut Self::CTX) {
         let status = session.response_written().map_or(0, |resp| resp.status.as_u16());
         info!("{} response code: {status}", self.request_summary(session, ctx));
-        if session.req_header().uri.path() == "/" {
+        let path = session.req_header().uri.path();
+        if path == "/" || session.req_header().method == Method::OPTIONS {
             return;
         }
 
+        let tally = ctx.tally;
         self.req_metric.inc();
-        self.input_tokens.inc_by(ctx.input_tokens);
-        self.output_tokens.inc_by(ctx.output_tokens);
+        self.input_tokens.inc_by(tally.input);
+        self.output_tokens.inc_by(tally.output);
 
-        if let (Some(consumer), Some(model)) = (ctx.consumer.take(), ctx.model.take())
-            && ctx.input_tokens + ctx.output_tokens > 0
+        let prices = ctx.model.as_ref().and_then(|model| model.prices.as_ref());
+        let cost = prices.map_or(Amount(0), |prices| prices.cost(&tally));
+        if let (Some(consumer), Some(model)) = (&ctx.consumer, &ctx.model)
+            && tally.input + tally.output > 0
         {
-            let (db, time, input, output) =
-                (self.db.clone(), ctx.time, ctx.input_tokens, ctx.output_tokens);
+            let (db, consumer, model, time) =
+                (self.db.clone(), consumer.clone(), model.model_name.clone(), ctx.time);
             // Commits wait for the disk.
             let update = tokio::task::spawn_blocking(move || {
-                add_usage(&db, &consumer, &model.model_name, time, input, output)
+                add_usage(&db, &consumer, &model, time, &tally, cost)
             });
             match update.await {
                 Ok(Ok(())) => {}
@@ -431,13 +538,23 @@ impl ProxyHttp for BurgonetGateway {
                 Err(e) => error!("Failed to update usage: {e}"),
             }
         }
-    }
-}
 
-fn parse_proxy_pass(model: &ModelConfig) -> Result<url::Url> {
-    // The URL may contain an API key: don't log it.
-    url::Url::parse(&model.proxy_pass)
-        .map_err(|e| internal_error(format!("Invalid proxy_pass for {}: {e}", model.location)))
+        let exchange = hooks::Exchange {
+            id: ctx.request_id,
+            time: ctx.time,
+            duration: ctx.start.elapsed(),
+            path,
+            consumer: ctx.consumer.as_ref(),
+            model: ctx.model.as_ref(),
+            status,
+            tally,
+            cost,
+            currency: &self.conf.currency,
+            request_body: std::mem::take(&mut ctx.request_body),
+            response_body: std::mem::take(&mut ctx.response_body).into(),
+        };
+        hooks::after_exchange(self, exchange).await;
+    }
 }
 
 #[cfg(test)]

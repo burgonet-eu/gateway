@@ -7,10 +7,10 @@ mod app;
 mod auth;
 mod config;
 mod convert;
+mod cost;
 mod db;
 mod groups;
 mod model_access;
-mod parsers;
 mod pii_protection;
 mod rate_limit;
 mod service;
@@ -23,6 +23,7 @@ use crate::auth::{AdminAuth, is_loopback};
 use anyhow::{Context, Result, anyhow};
 use config::ServerConf;
 use log::{info, warn};
+use pingora::connectors::{ConnectorOptions, http::Connector};
 use pingora::prelude::*;
 use prometheus::register_int_counter;
 use std::path::Path;
@@ -88,6 +89,9 @@ fn main() -> Result<()> {
             output_tokens: register_int_counter!("output_tokens", "Number of output tokens")?,
             conf: conf.clone(),
             db: db.clone(),
+            connector: Connector::new(Some(ConnectorOptions::from_server_conf(
+                &server.configuration,
+            ))),
         },
     );
     gateway.add_tcp(&format!("{}:{}", conf.host, conf.port));
@@ -109,7 +113,7 @@ fn main() -> Result<()> {
     server.add_service(chat);
     info!("Chat: http://{}:{}", conf.chat_host, conf.chat_port);
 
-    let mut admin = service::admin::admin_service_http(db, admin_auth);
+    let mut admin = service::admin::admin_service_http(db, admin_auth, conf.currency.clone());
     admin.add_tcp(&format!("{}:{}", conf.admin_host, conf.admin_port));
     server.add_service(admin);
     info!("Admin: http://{}:{}", conf.admin_host, conf.admin_port);
