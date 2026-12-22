@@ -201,6 +201,8 @@ pub fn review(
                 || is_new && count >= MAX_DEFINITIONS
             {
                 review.news = Some("too large, refused".to_owned());
+                // Not accepted at the time of a call either
+                review.approval = Approval::Manual;
                 continue;
             }
             count += usize::from(is_new);
@@ -516,6 +518,7 @@ mod tests {
         tools.push(("large", &large, automatic));
         let reviews = review(&db, "s", Part::Tool, &tools).unwrap();
         assert_eq!(reviews.iter().filter(|r| r.is_approved).count(), MAX_DEFINITIONS);
+        assert!(reviews.iter().all(|r| r.is_approved == (r.approval == automatic)));
         assert_eq!(list(&db).unwrap().len(), MAX_DEFINITIONS);
         // The other servers have their own limit.
         let reviews = review(&db, "r", Part::Tool, &tools[..1]).unwrap();
