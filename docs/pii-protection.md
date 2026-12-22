@@ -24,7 +24,7 @@ The detection is done by [piiserver](https://github.com/burgonet-eu/piiserver), 
     pii_protection_url: "http://127.0.0.1:8001/check-pii-base64"
 ```
 
-Any type of PII, anywhere in the request, is refused with a 403.
+A request where piiserver finds PII, of any type, is refused with a 403. **What it misses is sent to the provider**, in particular many names. Use its version 0.4 or later: with the previous ones, many email addresses are missed too, such as those of companies.
 
 ## Anonymize
 
