@@ -2,7 +2,9 @@
 //
 // This software is provided under the Commons Clause License Condition v1.0.
 // See the LICENSE file for full license details.
-pub mod echo;
-pub mod gateway;
+
 pub mod admin;
 pub mod chat;
+pub mod echo;
+pub mod gateway;
+pub mod http_util;

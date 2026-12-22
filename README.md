@@ -67,7 +67,7 @@ models:
     model_name: "echo"
     proxy_pass: "http://localhost:9999"
     api_key: "$DEEPSEEK_API_KEY"
-    parser: "ollama"
+    parser: "openai"
     disabled_groups: "mammals, birds"
     blacklist_words: "confidential, mycorp"
     pii_protection_url: "http://127.0.0.1:8001/check-pii-base64"
@@ -85,7 +85,7 @@ models:
 Here is an example of a curl request to the gateway:
 
 ```bash
-curl -X POST http://localhost:6189/echo/chat/completions \
+curl -X POST http://localhost:6191/echo/chat/completions \
   -H "Authorization: Bearer YOUR_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{
@@ -95,6 +95,21 @@ curl -X POST http://localhost:6189/echo/chat/completions \
 ```
 
 
+
+PII detection is provided by [piiserver](https://github.com/burgonet-eu/piiserver):
+
+```bash
+docker run -p 8001:8000 ghcr.io/burgonet-eu/piiserver
+```
+
+Streaming (`"stream": true`) is not supported yet: tokens are counted from complete JSON responses.
+
+## Development
+
+```bash
+cargo test                                      # unit and end-to-end tests
+BURGONET_MODE=dev cargo run -- -c conf.yml      # with a test token: your_token_here
+```
 
 ## License
 

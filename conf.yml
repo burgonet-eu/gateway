@@ -60,7 +60,7 @@ models:
 
 
   - location: "/llamacpp/"
-    provider: "llamacpp"
+    parser: "llamacpp"
     model_name: "phi4-GGUF-Q4_K"
     proxy_pass: "http://m1:8081/completion"
 
@@ -77,19 +77,15 @@ models:
     proxy_pass: "https://api.deepseek.com/chat/completions"
     api_key: "$DEEPSEEK_API_KEY"
 
-  - location: "/api.openai.com/v1/chat/completions"
-    model_name: "gpt4o"
-    proxy_pass: "https://api.openai.com"
-    api_key: "YOUR_API_KEY"
-
   - location: "/openai.azure.com/v1/chat/completions"
     model_name: "azuregpt4"
+    parser: "openai"
     proxy_pass: "https://YOUR_RESOURCE_NAME.openai.azure.com/openai/deployments/YOUR_DEPLOYMENT_ID-id/completions?api-version=2024-10-21"
     api_key: "YOUR_API_KEY"
 
   - location: "/gemini"
-    model_name: "gemini-1.5-flash"
+    model_name: "gemini-flash-latest"
     parser: "gemini"
-    proxy_pass: "https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key=$GEMINI_API_KEY"
+    proxy_pass: "https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-latest:generateContent?key=$GEMINI_API_KEY"
     api_key: "$GEMINI_API_KEY"
 

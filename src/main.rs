@@ -2,153 +2,98 @@
 //
 // This software is provided under the Commons Clause License Condition v1.0.
 // See the LICENSE file for full license details.
-//
-// External crates
-use async_trait::async_trait;
-use base64::engine::general_purpose;
-use base64::Engine;
-use bytes::Bytes;
-//use log::{debug, error, info, trace, warn};
-use once_cell::sync::Lazy;
-use prometheus::register_int_counter;
-use redb::{Database, TableDefinition};
-use reqwest::Client;
-use reqwest::Error as ReqwestError;
-use log::{debug, error, info, trace, warn, LevelFilter, SetLoggerError};
-use log4rs::{
-    append::{
-        console::{ConsoleAppender, Target},
-        file::FileAppender,
-    },
-    config::{Appender, Config, Root},
-    encode::pattern::PatternEncoder,
-    filter::threshold::ThresholdFilter,
-};
-use std::io::stdout;
 
-// Pingora-related imports
-use pingora::prelude::*;
-use pingora_http::ResponseHeader;
-use pingora_limits::rate::Rate;
-use pingora_proxy::{ProxyHttp, Session};
-
-// Internal modules
+mod app;
 mod config;
+mod db;
 mod parsers;
 mod pii_protection;
-mod app;
 mod rate_limit;
-mod token_limit;
 mod service;
+mod token_limit;
 
 use crate::app::gateway::BurgonetGateway;
-
-// Re-exports from internal modules
-use config::{ModelConfig, QuotaPeriod, ServerConf};
-use parsers::{parse, parser_ollama};
-//use quota::{check_quota, extract_usage_keys, get_usage_periods};
-use rate_limit::check_rate_limits;
-
-// Constants and lazy statics
+use anyhow::{Context, Result, anyhow};
+use config::ServerConf;
+use log::{info, warn};
+use pingora::prelude::*;
+use prometheus::register_int_counter;
+use std::path::Path;
 use std::sync::Arc;
 
-
-fn main() {
-    #[cfg(debug_assertions)]
-    env_logger::init();
-
-    #[cfg(not(debug_assertions))]
-    let conf = ServerConf::from_file_or_exit(
-        Opt::parse_args().conf.unwrap_or_else(|| {
-            println!("Error: No configuration file provided");
-            std::process::exit(1);
-        })
-    );
-    
-    #[cfg(not(debug_assertions))]
-    log4rs::init_file(&conf.log_config_file, Default::default()).unwrap();
-
-
-    let db = Arc::new(Database::create("database.redb").expect("Failed to create database"));
-    // create table if not exists
-    let write_txn = db.begin_write().expect("Failed to begin write transaction");
-    {
-        const TOKENS: TableDefinition<&str, &str> = TableDefinition::new("tokens");
-        const GROUPS: TableDefinition<&str, &str> = TableDefinition::new("groups");
-        const USAGE: TableDefinition<&str, u64> = TableDefinition::new("usage");
-        write_txn.open_table(TOKENS);
-        write_txn.open_table(GROUPS);
-        write_txn.open_table(USAGE);
+/// Uses `RUST_LOG` if it is set, the log4rs configuration file otherwise.
+fn init_logging(conf: &ServerConf) -> Result<()> {
+    if std::env::var_os("RUST_LOG").is_some() {
+        env_logger::init();
+    } else if Path::new(&conf.log_config_file).exists() {
+        log4rs::init_file(&conf.log_config_file, Default::default())
+            .with_context(|| format!("Invalid log configuration {}", conf.log_config_file))?;
+    } else {
+        env_logger::Builder::new().filter_level(log::LevelFilter::Info).init();
+        warn!("{} not found: logging to stderr only", conf.log_config_file);
     }
-    write_txn.commit().expect("Failed to commit write transaction");
+    Ok(())
+}
 
-    if std::env::var("BURGONET_MODE").is_ok() && std::env::var("BURGONET_MODE").unwrap() == "dev" {
-        warn!("🛠️ Development mode: populating database with test data 🛠️");
-        let write_txn = db.begin_write().expect("Failed to begin write transaction");
-        {
-            const TOKENS: TableDefinition<&str, &str> = TableDefinition::new("tokens");
-            const GROUPS: TableDefinition<&str, &str> = TableDefinition::new("groups");
-            let mut table = write_txn.open_table(TOKENS).expect("Failed to open table");
-            table.insert("your_token_here", "alice").expect("Failed to insert token");
-            let mut table = write_txn.open_table(GROUPS).expect("Failed to open table");
-            table.insert("alice", "admin, it, hr").expect("Failed to insert group");
-        }
-        write_txn.commit().expect("Failed to commit write transaction");
-    }
-
-    let conf = ServerConf::from_file_or_exit(
-        Opt::parse_args().conf.unwrap_or_else(|| {
-            log::error!("Error: No configuration file provided");
-            std::process::exit(1);
-        })
-    );
-
+fn main() -> Result<()> {
+    let opt = Opt::parse_args();
+    let conf_path =
+        opt.conf.as_ref().ok_or_else(|| anyhow!("No configuration file provided (-c)"))?;
+    let conf = Arc::new(ServerConf::from_file(conf_path)?);
+    init_logging(&conf)?;
     info!("Configuration loaded with {} models 👌", conf.models.len());
 
-    // Services
+    let db_path = Path::new(&conf.db_filepath);
+    if !db_path.exists() && Path::new("database.redb").exists() {
+        warn!(
+            "{} does not exist but ./database.redb does: versions before 0.2 ignored db_filepath, \
+             move that file to keep your tokens and usage",
+            conf.db_filepath
+        );
+    }
+    let db = Arc::new(db::open(db_path)?);
 
-    let mut bgn_server = Server::new(Some(Opt::parse_args())).unwrap();
-    bgn_server.bootstrap();
+    if std::env::var("BURGONET_MODE").is_ok_and(|mode| mode == "dev") {
+        warn!("🛠️ Development mode: populating database with test data 🛠️");
+        db::populate_dev_data(&db)?;
+    }
 
-    let conf = Arc::new(conf);
+    let mut server = Server::new(opt)?;
+    server.bootstrap();
 
-    let mut bgn_gateway = pingora_proxy::http_proxy_service(
-        &bgn_server.configuration,
+    let mut gateway = http_proxy_service(
+        &server.configuration,
         BurgonetGateway {
-            req_metric: register_int_counter!("req_counter", "Number of requests").unwrap(),
+            req_metric: register_int_counter!("req_counter", "Number of requests")?,
+            input_tokens: register_int_counter!("input_tokens", "Number of input tokens")?,
+            output_tokens: register_int_counter!("output_tokens", "Number of output tokens")?,
             conf: conf.clone(),
             db: db.clone(),
-            input_tokens: register_int_counter!("input_tokens", "Number of input tokens").unwrap(),
-            output_tokens: register_int_counter!("output_tokens", "Number of output tokens").unwrap(),
         },
     );
-    bgn_gateway.add_tcp(&format!("{}:{}", conf.host, conf.port));
-    bgn_server.add_service(bgn_gateway);
-    info!("Burgonet Gateway started on port http://{}:{}", conf.host, conf.port);
+    gateway.add_tcp(&format!("{}:{}", conf.host, conf.port));
+    server.add_service(gateway);
+    info!("Gateway: http://{}:{}", conf.host, conf.port);
 
-    let mut prometheus_service_http = pingora_core::services::listening::Service::prometheus_http_service();
-    prometheus_service_http.add_tcp(&format!("{}:{}", conf.prometheus_host, conf.prometheus_port));
-    bgn_server.add_service(prometheus_service_http);
-    info!("Prometheus service started on port {}", conf.prometheus_port);
+    let mut metrics = pingora_prometheus::prometheus_http_service();
+    metrics.add_tcp(&format!("{}:{}", conf.prometheus_host, conf.prometheus_port));
+    server.add_service(metrics);
+    info!("Prometheus metrics: http://{}:{}", conf.prometheus_host, conf.prometheus_port);
 
-    let mut echo_service_http = service::echo::echo_service_http();
-    echo_service_http.add_tcp(&format!("{}:{}", conf.echo_host, conf.echo_port));
-    bgn_server.add_service(echo_service_http);
-    info!("Echo service started on http://{}:{}", conf.echo_host, conf.echo_port);
+    let mut echo = service::echo::echo_service_http();
+    echo.add_tcp(&format!("{}:{}", conf.echo_host, conf.echo_port));
+    server.add_service(echo);
+    info!("Echo: http://{}:{}", conf.echo_host, conf.echo_port);
 
-    let mut chat_service_http = service::chat::chat_service_http(db.clone());
-    chat_service_http.add_tcp(&format!("{}:{}", conf.chat_host, conf.chat_port));
-    bgn_server.add_service(chat_service_http);
-    info!("Chat service started on http://{}:{}", conf.chat_host, conf.chat_port);
+    let mut chat = service::chat::chat_service_http();
+    chat.add_tcp(&format!("{}:{}", conf.chat_host, conf.chat_port));
+    server.add_service(chat);
+    info!("Chat: http://{}:{}", conf.chat_host, conf.chat_port);
 
-    let mut admin_service_http = service::admin::admin_service_http(db);
-    admin_service_http.add_tcp(&format!("{}:{}", conf.admin_host, conf.admin_port));
-    bgn_server.add_service(admin_service_http);
-    info!("Admin service started on http://{}:{}", conf.admin_host, conf.admin_port);
+    let mut admin = service::admin::admin_service_http(db);
+    admin.add_tcp(&format!("{}:{}", conf.admin_host, conf.admin_port));
+    server.add_service(admin);
+    info!("Admin: http://{}:{}", conf.admin_host, conf.admin_port);
 
-
-    bgn_server.run_forever();
-
-
-
+    server.run_forever()
 }

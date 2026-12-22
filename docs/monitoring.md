@@ -18,47 +18,38 @@ prometheus_port: 6192       # Port for metrics endpoint
 
 The gateway exposes the following metrics:
 
-- **burgonet_requests_total** (counter): Total number of requests processed
-- **burgonet_input_tokens_total** (counter): Total number of input tokens processed
-- **burgonet_output_tokens_total** (counter): Total number of output tokens generated
+- **req_counter** (counter): Total number of requests processed
+- **input_tokens** (counter): Total number of input tokens processed
+- **output_tokens** (counter): Total number of output tokens generated
 
 ### Example Prometheus Queries
 
 1. Requests per minute:
 ```promql
-rate(burgonet_requests_total[1m])
+rate(req_counter[1m])
 ```
 
 2. Input tokens per hour:
 ```promql
-rate(burgonet_input_tokens_total[1h])
+rate(input_tokens[1h])
 ```
 
 3. Output tokens per day:
 ```promql
-rate(burgonet_output_tokens_total[1d])
+rate(output_tokens[1d])
 ```
 
 4. Token ratio (output/input):
 ```promql
-burgonet_output_tokens_total / burgonet_input_tokens_total
+output_tokens / input_tokens
 ```
-
-### Grafana Dashboard
-
-A sample Grafana dashboard is available in the `docs/grafana` directory. It includes:
-
-- Request rate over time
-- Token usage trends
-- Error rates
-- System resource utilization
 
 ### Alerting Examples
 
 1. High request rate alert:
 ```yaml
 - alert: HighRequestRate
-  expr: rate(burgonet_requests_total[5m]) > 1000
+  expr: rate(req_counter[5m]) > 1000
   for: 10m
   labels:
     severity: critical
@@ -70,7 +61,7 @@ A sample Grafana dashboard is available in the `docs/grafana` directory. It incl
 2. Token quota warning:
 ```yaml
 - alert: TokenQuotaWarning  
-  expr: burgonet_input_tokens_total % 1000000 > 900000
+  expr: input_tokens % 1000000 > 900000
   for: 5m
   labels:
     severity: warning

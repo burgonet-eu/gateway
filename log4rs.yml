@@ -16,10 +16,6 @@ appenders:
         pattern: "logs/audit.{}.log"
         base: 0
         count: 5
-    rotation:
-      kind: date
-      pattern: "logs/audit.%Y-%m-%d.log"
-      naming_mode: timestamp_appended
 
   stderr:
     kind: console
@@ -27,7 +23,7 @@ appenders:
       pattern: "{d} {l} {t} - {m}{n}"
 
 root:
-  level: trace
+  level: info
   appenders:
     - stderr
 

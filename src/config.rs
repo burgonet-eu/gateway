@@ -3,14 +3,12 @@
 // This software is provided under the Commons Clause License Condition v1.0.
 // See the LICENSE file for full license details.
 
-use serde::Deserialize;
-use serde::Serialize;
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::Path;
-use anyhow::{Context, Result};
-use pingora::prelude::*;
 
-#[derive(Debug, Deserialize, Serialize, Clone)]
+#[derive(Debug, Default, Deserialize, Serialize, Clone)]
 pub struct QuotaPeriod {
     #[serde(default)]
     pub second: u64,
@@ -32,7 +30,7 @@ pub struct Quota {
     pub max_requests: Option<QuotaPeriod>,
 }
 
-#[derive(Debug, Deserialize, Serialize,  Clone)]
+#[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct ModelConfig {
     pub location: String,
     pub model_name: String,
@@ -140,86 +138,76 @@ fn default_log_config_file() -> String {
     "log4rs.yml".to_string()
 }
 
+impl ServerConf {
+    /// Load configuration from a YAML file, resolving API keys given as `$VARIABLE`
+    pub fn from_file<P: AsRef<Path>>(path: P) -> Result<Self> {
+        let conf_str = fs::read_to_string(&path).with_context(|| {
+            format!("Unable to read conf file from {}", path.as_ref().display())
+        })?;
 
-impl QuotaPeriod {
+        let mut conf: Self = serde_yaml::from_str(&conf_str).with_context(|| {
+            format!("Unable to parse yaml conf from {}", path.as_ref().display())
+        })?;
 
-    // constructor
-    pub fn new() -> Self {
-        Self {
-            second: 0,
-            minute: 0,
-            hour: 0,
-            day: 0,
-            week: 0,
-            month: 0,
+        for model in &mut conf.models {
+            model.resolve_api_key(|name| std::env::var(name).ok());
         }
-    }
-
-    // fucntion display the quota period
-    pub fn display(&self) {
-        println!("QuotaPeriod: second: {}, minute: {}, hour: {}, day: {}, week: {}, month: {}", self.second, self.minute, self.hour, self.day, self.week, self.month);
-    }
-
-    pub fn to_string(&self) -> String {
-        format!("second: {}, minute: {}, hour: {}, day: {}, week: {}, month: {}", self.second, self.minute, self.hour, self.day, self.week, self.month)
+        Ok(conf)
     }
 }
 
-impl ServerConf {
-    /// Load configuration from a YAML file
-    pub fn from_file<P: AsRef<Path>>(path: P) -> Result<Self> {
-        let conf_str = fs::read_to_string(&path)
-            .with_context(|| format!("Unable to read conf file from {}", path.as_ref().display()))?;
-
-        let conf: Self = serde_yaml::from_str(&conf_str)
-            .with_context(|| format!("Unable to parse yaml conf from {}", path.as_ref().display()))?;
-
-        Ok(conf)
-    }
-
-    /// Load configuration from a YAML file with error handling for server startup
-    pub fn from_file_or_exit<P: AsRef<Path>>(path: P) -> Self {
-        let mut conf = Self::from_file(&path).unwrap_or_else(|e| {
-            log::error!("Configuration error: {}", e);
-            std::process::exit(1);
+impl ModelConfig {
+    /// Replaces `$VARIABLE` by its value in `api_key` and `proxy_pass`.
+    ///
+    /// When the key is part of the URL, it is not sent in the Authorization header.
+    fn resolve_api_key(&mut self, lookup: impl Fn(&str) -> Option<String>) {
+        let Some(name) = self.api_key.strip_prefix('$').map(str::to_owned) else {
+            return;
+        };
+        // Runs before the logger is configured. Never print the key itself.
+        let api_key = lookup(&name).unwrap_or_else(|| {
+            eprintln!("Location {}: environment variable {name} not found", self.location);
+            String::new()
         });
 
-        // Process each model's API key
-        let mut processed_models = Vec::new();
-        for model in conf.models {
-            let processed_model = if model.api_key.starts_with('$') {
-                let mut authorization_header = model.authorization_header;
-                let var_name = &model.api_key[1..];
-                let api_key = std::env::var(var_name).unwrap_or_else(|_| {
-                    log::error!("Environment variable {} not found", var_name);
-                    "".to_string()
-                });
-                log::info!("Location {}: using API key from environment variable {}", model.location,var_name);
-
-                let proxy_pass = if model.proxy_pass.contains(&format!("${}", var_name)) {
-                    log::info!("Location {}: using API key from environment variable {}", model.location,var_name);
-                    authorization_header = false;
-                    model.proxy_pass.replace(&format!("${}", var_name), &api_key)
-                } else {
-                    model.proxy_pass
-                };
-                log::info!("Proxy pass: {}", proxy_pass);
-                ModelConfig {
-                    api_key,
-                    proxy_pass,
-                    authorization_header,
-                    ..model
-                }
-            } else {
-                model
-            };
-
-            processed_models.push(processed_model);
+        let placeholder = format!("${name}");
+        if self.proxy_pass.contains(&placeholder) {
+            self.authorization_header = false;
+            self.proxy_pass = self.proxy_pass.replace(&placeholder, &api_key);
         }
+        self.api_key = api_key;
+    }
+}
 
-        conf.models = processed_models;
-        conf
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn example_configuration_is_valid() {
+        let conf: ServerConf = serde_yaml::from_str(include_str!("../conf.yml")).unwrap();
+        let mut locations: Vec<_> = conf.models.iter().map(|m| &m.location).collect();
+        locations.sort();
+        locations.dedup();
+        assert_eq!(locations.len(), conf.models.len(), "duplicate locations are unreachable");
     }
 
+    #[test]
+    fn api_key_is_resolved() {
+        let parse = |proxy_pass: &str| {
+            let yaml = format!(
+                "{{location: /m, model_name: m, proxy_pass: '{proxy_pass}', api_key: $KEY}}"
+            );
+            let mut model: ModelConfig = serde_yaml::from_str(&yaml).unwrap();
+            model.resolve_api_key(|name| (name == "KEY").then(|| "secret".to_string()));
+            model
+        };
+        let header = parse("https://example.com/chat");
+        assert!(header.authorization_header);
+        assert_eq!(header.api_key, "secret");
 
+        let query = parse("https://example.com/chat?key=$KEY");
+        assert!(!query.authorization_header);
+        assert_eq!(query.proxy_pass, "https://example.com/chat?key=secret");
+    }
 }

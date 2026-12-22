@@ -1,5 +1,29 @@
 # Changelog
 
+## [0.2.0] - 2026-12-22
+
+⚠️ Upgrade notes
+- The database is migrated on first start (redb file format v2 to v3). The previous file is kept as `<db_filepath>.v2.bak`; versions 0.1.x can't open the migrated file.
+- `db_filepath` is now used. It was ignored before: if you set it, move your `database.redb` there to keep tokens and usage.
+- `proxy_pass` URLs in `http://` without a port now use port 80 instead of 443.
+- `log4rs.yml` now logs at `info` level. With `trace` or `debug`, Pingora logs the API keys of the providers: update your own copy.
+- `RUST_LOG`, when set, takes precedence over `log4rs.yml`.
+
+🐛 Fixes
+- Requests are processed concurrently: each one used to lock the database until the provider had answered
+- Tokens of concurrent requests of a user are all counted
+- Errors of the providers are forwarded to the client with their body
+- Responses that are not JSON, unresolvable hosts and invalid admin requests no longer cause a panic
+- Large requests to the admin API and to the echo service are read entirely
+- `/usage/weekly` returns the weekly usage
+- Tokens, API keys and trusted authentication headers are no longer logged by the gateway or sent to the providers
+
+🔧 Technical Changes
+- Rust edition 2024, Pingora 0.9, redb 5, reqwest 0.13, and all other dependencies updated
+- Unused and unmaintained dependencies removed
+- End-to-end tests (`cargo test`), and a CI running them
+- Linux ARM64 binaries
+
 ## [0.1.4] - 2025-01-25
 
 ✨ New Features
