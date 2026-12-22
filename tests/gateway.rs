@@ -647,6 +647,15 @@ fn content_protection() {
     assert_eq!(gateway.chat("/guarded", "Report Confidential-Finance").status(), 403);
     assert_eq!(gateway.chat("/guarded", "I am Jean-Claude Dusse").status(), 403);
     assert_eq!(gateway.chat("/pii-down", "Hi").status(), 500);
+
+    // Escaped as many clients do for the accents
+    for hidden in [r"\u0063onfidential", r"M. \u0044usse"] {
+        let request = gateway.request("/guarded").bearer_auth("your_token_here");
+        let request = request.body(format!(r#"{{"messages": [{{"content": "{hidden}"}}]}}"#));
+        assert_eq!(request.send().unwrap().status(), 403, "{hidden}");
+    }
+    let log = gateway.log();
+    assert!(log.contains("Confidential-Finance") && !log.contains("usse"), "{log}");
 }
 
 #[test]
@@ -1489,7 +1498,9 @@ fn requests_are_audited() {
     assert_eq!(gateway.audit("refusal=authentication", 1)[0].get("user"), None);
     assert_eq!(gateway.unified("no-it", json!({})).status(), 200);
     assert_eq!(gateway.unified("finance-only", json!({})).status(), 404);
-    assert_eq!(gateway.audit("refusal=model", 1)[0]["requested_model"], "finance-only");
+    assert_eq!(gateway.audit("refusal=group", 1)[0]["requested_model"], "finance-only");
+    assert_eq!(gateway.unified("missing", json!({})).status(), 404);
+    assert_eq!(gateway.audit("refusal=model", 1)[0]["requested_model"], "missing");
     assert_eq!(gateway.chat("/guarded", "Confidential").status(), 403);
     assert_eq!(gateway.audit("refusal=blacklist", 1)[0]["status"], 403);
     assert_eq!(gateway.chat("/guarded", "M. Dusse").status(), 403);

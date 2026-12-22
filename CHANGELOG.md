@@ -11,6 +11,7 @@
 - More headers of the clients are no longer sent to the providers: `Cookie`, `Proxy-Authorization`, `api-key`, `x-goog-api-key` and `Cf-Access-Jwt-Assertion`.
 - **Requests are now recorded in `audit/`, next to the database, for 184 days**: keep this directory in a volume. Only the metadata are stored by default.
 - **The complete exchanges are still written in the `audit` text log until you set `audit.content`** to `none` or `full`: a warning is logged. These lines are now written at the end of the requests, also for those that are refused, and contain what was exchanged with the provider. Adapt your parsers.
+- Requests refused for the personal data they contain are no longer written in the `audit` text log.
 - `/audit` and its page require `admin_auth`: the reader has to be identified.
 - The chat page only offers the models of the unified API: the echo service and llama.cpp's `/completion` are no longer listed.
 - The database gets a new table, `model_cost`. Version 0.3 ignores it.
@@ -28,6 +29,8 @@
 🐛 Fixes
 - The chat page no longer interprets the HTML of the saved conversations
 - Fields of the requests keep their order when they are converted
+- `blacklist_words` and `pii_protection_url` recognise the characters escaped in JSON: an `é` sent as `\u00e9`, as many Python clients do, used to hide a word
+- A response whose usage is incomplete is estimated instead of being refused
 
 🔧 Technical Changes
 - The gateway relays the requests itself instead of using the proxy of Pingora, which can't send a request of more than 64 KB again to another provider

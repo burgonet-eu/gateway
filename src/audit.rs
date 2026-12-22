@@ -96,7 +96,8 @@ pub enum Event {
     AuditVerify,
 }
 
-/// Why the gateway refused a request.
+/// Why the gateway refused a request. The failures of the provider or of the gateway are not
+/// refusals: they are described by the status and the detail.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Refusal {
@@ -109,7 +110,7 @@ pub enum Refusal {
     RateLimit,
     /// Too many tokens.
     TokenLimit,
-    /// Budget, or any other quota.
+    /// Too much cost.
     Quota,
     Model,
     InvalidBody,
@@ -157,7 +158,7 @@ pub struct Record {
     pub status: u16,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub refusal: Option<Refusal>,
-    /// Detail of the refusal, or parameters of a search in the audit.
+    /// Detail of the refusal or failure, or parameters of a search in the audit.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
     pub input_tokens: u64,

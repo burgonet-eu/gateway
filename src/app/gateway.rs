@@ -92,6 +92,12 @@ fn parse_body(body: &[u8]) -> Result<Value, Refusal> {
     if json.is_object() { Ok(json) } else { Err(invalid("not a JSON object")) }
 }
 
+/// Writes a body again if some of its characters are needlessly escaped.
+fn unescape(body: &Bytes, json: &Value) -> Bytes {
+    let is_escaped = body.windows(2).any(|pair| matches!(pair, b"\\u" | b"\\/"));
+    if is_escaped { json.to_string().into() } else { body.clone() }
+}
+
 /// Reads the whole body: it is checked before anything is sent to a provider,
 /// and may be sent again to a fallback model.
 async fn read_body(session: &mut Session) -> Result<Bytes, Failure> {
@@ -261,7 +267,11 @@ impl BurgonetGateway {
                 // Same answer whether the model exists or not.
                 let model = self.find_model(name, &consumer, is_unified).ok_or_else(|| {
                     let message = format!("The model {name:?} does not exist or is not allowed");
-                    Refusal::new(404, "model_not_found", &message)
+                    let mut refusal = Refusal::new(404, "model_not_found", &message);
+                    if self.conf.models.iter().any(|m| m.model_name == name && is_unified(m)) {
+                        refusal.reason = Some(audit::Refusal::Group);
+                    }
+                    refusal
                 })?;
                 ctx.model = Some(model.clone());
                 self.check_access(&consumer, model, ctx.time)?;
@@ -320,6 +330,8 @@ impl BurgonetGateway {
     ) -> Result<Outgoing<'a>, Refusal> {
         let provider = provider(model)?;
         check_requested_models(model, body)?;
+        // `é` may be written `\u00e9`, which would hide words from the checks.
+        let body = &unescape(body, json);
         if let Some(word) = find_blacklisted_word(body, &model.blacklist_words) {
             warn!("Blacklisted word found in request body: {word}, user {}", consumer.user);
             let message = "Blacklisted word found in request body";
@@ -600,10 +612,11 @@ impl ProxyHttp for BurgonetGateway {
 
         let (request, response) =
             (std::mem::take(&mut ctx.request_body), std::mem::take(&mut ctx.response_body).into());
-        let content = if ctx.anonymized {
-            Content::Anonymized { request, response }
-        } else {
-            Content::Original { request, response }
+        let content = match ctx.refusal {
+            // It must not be found in the logs either.
+            Some(audit::Refusal::Pii | audit::Refusal::CheckUnavailable) => None,
+            _ if ctx.anonymized => Some(Content::Anonymized { request, response }),
+            _ => Some(Content::Original { request, response }),
         };
         let consumer = ctx.consumer.take().unwrap_or_default();
         self.audit.record(Record {
@@ -621,7 +634,7 @@ impl ProxyHttp for BurgonetGateway {
             cost,
             duration_ms: ctx.start.elapsed().as_millis() as u64,
             client: session.client_addr().and_then(|a| a.as_inet()).map(|a| a.ip()),
-            content: Some(content),
+            content,
             ..Default::default()
         });
     }
