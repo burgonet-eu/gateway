@@ -7,6 +7,7 @@ nav:
     - Use Cases: use-cases.md
     - Configuration: configuration.md
     - Authentication: authentication.md
+    - PII Protection: pii-protection.md
     - API Reference: api-reference.md
     - Chat Interface: chat-interface.md
   - Technical Documentation:

@@ -3,6 +3,7 @@
 // This software is provided under the Commons Clause License Condition v1.0.
 // See the LICENSE file for full license details.
 
+mod anonymize;
 mod app;
 mod auth;
 mod config;
