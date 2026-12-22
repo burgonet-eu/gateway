@@ -11,6 +11,9 @@
 - `mcp_auth`: MCP clients log in with your identity provider, instead of a token of the gateway. The gateway is an OAuth 2.1 protected resource, and only accepts the tokens made for it. See [docs/mcp.md](docs/mcp.md#login-of-the-clients)
 - *Catalogue* page: each user sees the MCP servers and tools that they can use, the accounts to link, and how to configure a client
 
+🐛 Fixes
+- A client that asks for an unknown version of the protocol is only told those that the MCP server really speaks, instead of all those of the gateway
+
 ## [0.6.0] - 2026-12-22
 
 ⚠️ Upgrade notes

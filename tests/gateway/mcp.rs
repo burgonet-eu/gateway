@@ -192,7 +192,11 @@ impl Server {
                 "protocolVersion": params["protocolVersion"], "capabilities": capabilities,
                 "serverInfo": {"name": "mock", "version": "1"}, "instructions": instructions}),
             "server/discover" => json!({
-                "supportedVersions": [STATELESS, "2099-01-01"], "capabilities": capabilities,
+                "supportedVersions": if route == "dual" {
+                    json!([SESSIONS, "2024-11-05", STATELESS])
+                } else {
+                    json!([STATELESS, "2099-01-01"])
+                }, "capabilities": capabilities,
                 "instructions": instructions, "ttlMs": 3_600_000, "cacheScope": "public"}),
             // Two pages
             "tools/list" => {
@@ -299,6 +303,7 @@ fn start(extra: Value) -> (Gateway, Arc<Server>) {
             conf("modern", "modern", json!({})),
             conf("modern-sse", "modern-sse", json!({})),
             conf("legacy", "legacy", json!({})),
+            conf("dual", "dual", json!({})),
             conf("legacy-sse", "legacy-sse", json!({})),
             conf("manual", "modern", json!({"approval": "manual"})),
             conf("manual-legacy", "legacy", json!({"approval": "manual"})),
@@ -780,6 +785,29 @@ fn clients_learn_which_revision_the_server_speaks() {
     let refused = initialize.send().unwrap();
     assert_eq!(refused.status(), 400);
     assert!(refused.headers().get("mcp-session-id").is_none());
+
+    // Only those that the client can really choose
+    let ask = |server: &str, token: &str| {
+        let mut body = message("tools/list", json!({}));
+        body["params"]["_meta"]["io.modelcontextprotocol/protocolVersion"] = json!("2099-01-01");
+        let request = gateway.mcp(server, token).header("MCP-Protocol-Version", "2099-01-01");
+        let response = request.header("Mcp-Method", "tools/list").json(&body).send().unwrap();
+        (response.status().as_u16(), answer(response)["error"].clone())
+    };
+    for (server, supported) in [
+        ("modern", json!([STATELESS])),
+        ("legacy", json!([SESSIONS])),
+        ("legacy-sse", json!([SESSIONS])),
+        ("dual", json!([STATELESS, SESSIONS])),
+        // The gateway converts there.
+        ("", json!([STATELESS, SESSIONS, "2025-06-18", "2025-03-26"])),
+    ] {
+        let (status, error) = ask(server, ALICE);
+        assert_eq!((status, &error["code"]), (400, &json!(-32022)), "{server}: {error}");
+        assert_eq!(error["data"], json!({"supported": supported, "requested": "2099-01-01"}));
+    }
+    assert_eq!(ask("down", ALICE).0, 502);
+    assert_eq!(ask("closed", BOB).0, 404);
 }
 
 #[test]

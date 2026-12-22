@@ -28,7 +28,7 @@ pub const INVALID_PARAMS: i64 = -32602;
 pub const INTERNAL_ERROR: i64 = -32603;
 const PARSE_ERROR: i64 = -32700;
 const HEADER_MISMATCH: i64 = -32020;
-const UNSUPPORTED_VERSION: i64 = -32022;
+pub const UNSUPPORTED_VERSION: i64 = -32022;
 /// Outside of the codes reserved by JSON-RPC, as the specification asks.
 const LIMIT_EXCEEDED: i64 = 429;
 const ACCOUNT_REQUIRED: i64 = 401;

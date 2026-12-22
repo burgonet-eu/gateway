@@ -420,7 +420,15 @@ impl BurgonetGateway {
                 };
                 let client = &session.req_header().headers;
                 let headers = if exchange.is_stateless {
-                    message::check_headers(client, &method, &params)?;
+                    if let Err(mut rejection) = message::check_headers(client, &method, &params) {
+                        if rejection.code == message::UNSUPPORTED_VERSION
+                            && let Some(data) = &mut rejection.data
+                        {
+                            // The client may choose any of them.
+                            data["supported"] = self.versions_of(server, &consumer).await?.into();
+                        }
+                        return Err(rejection.into());
+                    }
                     self.check_mcp_request(ctx, &mut exchange, &mut params).await?;
                     self.stateless_headers(client, &exchange, &params).await?
                 } else {

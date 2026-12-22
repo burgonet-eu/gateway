@@ -435,17 +435,51 @@ impl BurgonetGateway {
         Ok(is_new)
     }
 
-    /// Tries the last revision, then the previous ones, as the specification asks.
-    async fn open_upstream(&self, exchange: &Exchange<'_>) -> Result<Upstream, Rejection> {
-        let Exchange { server, consumer, .. } = *exchange;
+    /// Known revisions that a server announces, none if it only has sessions.
+    async fn discover(
+        &self,
+        server: &McpServer,
+        consumer: &Consumer,
+    ) -> Result<Vec<&'static str>, Rejection> {
         let probe =
             Exchange { is_stateless: true, ..hub_exchange(server, consumer, "server/discover") };
         let (id, response) = self.ask_for_gateway(&probe, "server/discover", json!({})).await?;
-        if response.header.status.is_success()
-            && let Ok(Ok(result)) = self.read_answer(server, response, &id).await
-            && let Some(versions) = result["supportedVersions"].as_array()
-            && versions.iter().any(|version| version == STATELESS)
-        {
+        if !response.header.status.is_success() {
+            return Ok(Vec::new());
+        }
+        let Ok(Ok(result)) = self.read_answer(server, response, &id).await else {
+            return Ok(Vec::new());
+        };
+        let announced = result["supportedVersions"].as_array();
+        let is_announced =
+            |version: &&str| announced.is_some_and(|all| all.iter().any(|v| v == version));
+        let known = std::iter::once(STATELESS).chain(message::WITH_SESSIONS);
+        Ok(known.filter(is_announced).collect())
+    }
+
+    /// Revisions that a client can use at the path of a server.
+    pub(super) async fn versions_of(
+        &self,
+        server: &McpServer,
+        consumer: &Consumer,
+    ) -> Result<Vec<String>, Rejection> {
+        let find = async {
+            let announced = self.discover(server, consumer).await?;
+            if !announced.is_empty() {
+                return Ok(announced.into_iter().map(str::to_owned).collect());
+            }
+            let mut exchange = hub_exchange(server, consumer, "initialize");
+            self.connect_hub(&mut exchange).await?;
+            let version = exchange.session.map(|session| session.version.clone());
+            Ok(vec![version.unwrap_or_else(|| STATELESS.to_owned())])
+        };
+        tokio::time::timeout(LIST_TIMEOUT, find).await.unwrap_or_else(|_| Err(too_slow()))
+    }
+
+    /// Tries the last revision, then the previous ones, as the specification asks.
+    async fn open_upstream(&self, exchange: &Exchange<'_>) -> Result<Upstream, Rejection> {
+        let Exchange { server, consumer, .. } = *exchange;
+        if self.discover(server, consumer).await?.contains(&STATELESS) {
             return Ok(Upstream::Stateless);
         }
 
