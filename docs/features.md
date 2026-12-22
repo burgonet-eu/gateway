@@ -1,8 +1,9 @@
 ## Audit log
 
 
-Each exchange with the gateway is logged in a structured format. The logs are written to the standard output and can be redirected to a file or a log collector.
-Here is an example of a log entry:
+Each request is stored in the [audit](audit.md), with a retention period, and can be searched and exported.
+
+If `audit.content` is not set, the complete exchanges are also written in the `audit` text log configured by `log4rs.yml`:
 
 ```txt
 2025-01-28T15:05:14.454037+01:00 INFO audit - df7f3c96-a4f6-4382-8a8a-b36ff13978bb User Some("alice") accessed location /ollama/gemma2/2b/

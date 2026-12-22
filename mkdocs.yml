@@ -14,6 +14,7 @@ nav:
     - Features: features.md
   - Administration:
     - Monitoring: monitoring.md
+    - Audit: audit.md
   - About: about.md
 
 theme:
