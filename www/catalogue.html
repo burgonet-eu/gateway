@@ -1,0 +1,168 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="UTF-8">
+    <title>MCP catalogue</title>
+    <style>
+        body { font-family: Arial, sans-serif; margin: 0; }
+        .navbar {
+            display: flex;
+            align-items: center;
+            padding: 10px 20px;
+            background-color: #f8f9fa;
+            border-bottom: 1px solid #dee2e6;
+        }
+        .navbar img {
+            height: 40px;
+            margin-right: 20px;
+        }
+        .navbar a {
+            text-decoration: none;
+            color: #007bff;
+            font-weight: bold;
+            margin-right: 20px;
+        }
+        .navbar a:hover {
+            text-decoration: underline;
+        }
+        .content {
+            padding: 20px;
+        }
+        table { border-collapse: collapse; margin: 20px 0; font-size: 14px; }
+        th, td { border: 1px solid #ddd; padding: 6px 8px; text-align: left; }
+        th { background-color: #f2f2f2; }
+        button { padding: 5px 15px; }
+        td { vertical-align: top; }
+        td.text { white-space: pre-wrap; max-width: 800px; }
+        pre { background-color: #f2f2f2; padding: 10px; overflow-x: auto; }
+        .error { color: red; }
+    </style>
+    <script src="auth.js"></script>
+</head>
+<body>
+    <div class="navbar">
+        <img src="logo.png" alt="Burgonet Gateway Logo">
+        <a href="index.html">Home</a>
+        <a href="tokens.html">Tokens</a>
+        <a href="groups.html" data-roles="admin auditor">Groups</a>
+        <a href="usage.html">Usage</a>
+        <a href="mcp.html" data-roles="admin auditor">MCP</a>
+        <a href="catalogue.html">Catalogue</a>
+        <a href="accounts.html">Accounts</a>
+        <a href="audit.html" data-roles="admin auditor">Audit</a>
+    </div>
+    <div class="content">
+        <h1>MCP catalogue</h1>
+        <p id="message" role="status"></p>
+
+        <div id="client" hidden>
+            <h2>Connect a client</h2>
+            <p>This address gathers the tools of the servers below. Their names start with the one
+                of the server, for example <code>server__tool</code>.</p>
+            <pre id="url"></pre>
+            <div id="login" hidden>
+                <p>The client opens your browser, where you log in with your usual account. With
+                    Claude Code:</p>
+                <pre id="login-command"></pre>
+            </div>
+            <p id="token-text"></p>
+            <pre id="token-command"></pre>
+            <p>In the file of other clients:</p>
+            <pre id="json"></pre>
+        </div>
+
+        <h2>Servers</h2>
+        <p>Tools are shown here once they have been approved. A server may have stopped offering
+            some of them since.</p>
+        <div id="servers"></div>
+    </div>
+    <script>
+        // Tools are described by third parties: only insert their texts with textContent.
+        const element = id => document.getElementById(id);
+        const ACCOUNTS = {
+            not_linked: 'You have to link your account before you can use it.',
+            linked: 'Your account is linked.',
+            missing_scopes: 'Your account is linked, but the server needs more rights.',
+            expired: 'Your account has to be linked again.'
+        };
+
+        function add(parent, tag, text = '') {
+            const child = document.createElement(tag);
+            child.textContent = text;
+            parent.append(child);
+            return child;
+        }
+
+        function showClient({ url, path, login }) {
+            const address = (url ?? 'https://<address of the gateway>') + path;
+            const command = 'claude mcp add --transport http';
+            const header = 'Authorization: Bearer <your token>';
+            const server = { type: 'http', url: address };
+            element('url').textContent = address;
+            element('login').hidden = !login;
+            if (login) {
+                const client = login.client_id
+                    ? ` --client-id ${login.client_id} --callback-port 8080` : '';
+                element('login-command').textContent = `${command}${client} burgonet ${address}`;
+            } else {
+                server.headers = { Authorization: 'Bearer <your token>' };
+            }
+            element('token-text').textContent =
+                (login ? 'Or with' : 'With') + ' a token of the page Tokens, in Claude Code:';
+            element('token-command').textContent =
+                `${command} burgonet ${address} --header "${header}"`;
+            element('json').textContent =
+                JSON.stringify({ mcpServers: { burgonet: server } }, null, 2);
+            element('client').hidden = false;
+        }
+
+        function showServer({ name, path, is_in_hub, account, tools }) {
+            const section = add(element('servers'), 'section');
+            add(section, 'h3', name);
+            add(section, 'p', is_in_hub
+                ? `Also alone at ${path}, with its prompts and resources if it has some.`
+                : `Only at ${path}, not at the address above.`);
+            if (account) {
+                const text = add(section, 'p', `${ACCOUNTS[account]} `);
+                add(text, 'a', 'Accounts').href = 'accounts.html';
+            }
+            if (!tools) {
+                add(section, 'p', 'Its tools depend on your account: your client shows them.');
+            } else if (!tools.length) {
+                add(section, 'p', 'No tool is available yet.');
+            } else {
+                const table = add(section, 'table');
+                const head = table.createTHead().insertRow();
+                ['Tool', 'Title', 'Description'].forEach(text => add(head, 'th', text));
+                const rows = table.createTBody();
+                for (const { name, title, description } of tools) {
+                    const row = rows.insertRow();
+                    for (const text of [name, title ?? '', description ?? '']) {
+                        add(row, 'td', text).className = 'text';
+                    }
+                }
+            }
+        }
+
+        async function load() {
+            await window.auth;
+            const response = await fetch('/mcp/catalogue');
+            const catalogue = await response.json();
+            if (!response.ok) {
+                throw new Error(catalogue.error);
+            }
+            if (!catalogue.servers.length) {
+                element('message').textContent = 'You have access to no MCP server.';
+                return;
+            }
+            showClient(catalogue);
+            catalogue.servers.forEach(showServer);
+        }
+
+        load().catch(error => {
+            element('message').textContent = error.message;
+            element('message').className = 'error';
+        });
+    </script>
+</body>
+</html>

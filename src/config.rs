@@ -4,7 +4,7 @@
 // See the LICENSE file for full license details.
 
 use crate::anonymize::AnonymizationConf;
-use crate::auth::{AdminAuthConf, TrustedProxy};
+use crate::auth::{AdminAuthConf, McpAuthConf, TrustedProxy};
 use crate::cost::{Amount, Prices};
 use crate::mcp::McpServerConf;
 use crate::mcp::accounts::AccountsConf;
@@ -153,6 +153,9 @@ pub struct ServerConf {
     /// Required by the MCP servers with `oauth`.
     #[serde(default, skip_serializing)]
     pub mcp_accounts: Option<AccountsConf>,
+    /// Lets the MCP clients log in with the identity provider of `admin_auth`.
+    #[serde(default, skip_serializing)]
+    pub mcp_auth: Option<McpAuthConf>,
     /// Web pages that can use the MCP servers, e.g. `https://chat.example.com`.
     #[serde(default)]
     pub mcp_allowed_origins: Vec<String>,

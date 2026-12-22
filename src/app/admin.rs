@@ -4,6 +4,7 @@
 // See the LICENSE file for full license details.
 
 mod accounts;
+mod catalogue;
 
 use super::http_util::{json_error, json_response, read_body, static_asset};
 use crate::app::mcp::Mcp;
@@ -151,6 +152,9 @@ impl HttpServerApp for HttpAdminApp {
                 "/audit" | "/audit/verify" => (self.read_audit(&session, &caller).await, None),
                 "/mcp/definitions" if session.req_header().method != Method::GET => {
                     (self.review_definitions(&mut session, &caller).await, None)
+                }
+                "/mcp/catalogue" if session.req_header().method == Method::GET => {
+                    (self.show_catalogue(&caller), None)
                 }
                 path if accounts::is_endpoint(path) => {
                     (self.serve_accounts(&mut session, &caller).await, None)

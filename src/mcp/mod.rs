@@ -9,6 +9,7 @@ pub mod accounts;
 pub mod arguments;
 pub mod content;
 pub mod definitions;
+pub mod hub;
 pub mod message;
 pub mod session;
 
@@ -23,6 +24,7 @@ use arguments::ArgumentRule;
 use content::{PersonalData, PersonalDataConf, Suspicious};
 use definitions::Offered;
 use http::{HeaderName, HeaderValue, header};
+use hub::Connection;
 use log::warn;
 use message::Rejection;
 use serde::{Deserialize, Serialize};
@@ -132,11 +134,40 @@ pub struct McpServer {
     /// Tools offered to the clients without session. By user if they have their
     /// own accounts, under an empty name otherwise: a server can then offer
     /// different tools to each of them.
-    offered: Mutex<HashMap<String, Arc<Offered>>>,
+    offered: ByUser<Offered>,
+    /// How the endpoint of all the servers speaks to this one, for each user
+    connections: ByUser<Connection>,
 }
 
-/// Lists of tools kept for a server.
-const MAX_OFFERED: usize = 10_000;
+/// Something kept for each user of a server.
+struct ByUser<T>(Mutex<HashMap<String, Arc<T>>>);
+
+/// Users for whom something is kept.
+const MAX_USERS: usize = 10_000;
+
+impl<T> Default for ByUser<T> {
+    fn default() -> Self {
+        Self(Mutex::default())
+    }
+}
+
+impl<T: Default> ByUser<T> {
+    /// `on_new`: called with the others when a user is added.
+    fn get(&self, user: &str, on_new: impl Fn(&T)) -> Arc<T> {
+        let mut users = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if !users.contains_key(user) {
+            if users.len() >= MAX_USERS {
+                users.clear();
+            }
+            users.values().for_each(|other| on_new(other));
+        }
+        users.entry(user.to_owned()).or_default().clone()
+    }
+
+    fn remove(&self, user: &str) {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).remove(user);
+    }
+}
 
 /// Whether a name is in a list whose items can end with `*`.
 fn matches(list: &str, name: &str) -> bool {
@@ -188,14 +219,15 @@ fn percent_decode(text: &[u8]) -> Vec<u8> {
     decoded
 }
 
+pub fn is_server_name(name: &str) -> bool {
+    let is_valid = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.');
+    !name.is_empty() && name.chars().all(is_valid)
+}
+
 impl McpServer {
     /// `accounts`: those of the users, required by `oauth`.
     pub fn new(conf: &McpServerConf, accounts: Option<Arc<Accounts>>) -> Result<Self> {
-        let is_name = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.');
-        ensure!(
-            !conf.name.is_empty() && conf.name.chars().all(is_name),
-            "name must only have letters, digits, -, _ and ."
-        );
+        ensure!(is_server_name(&conf.name), "name must only have letters, digits, -, _ and .");
         let url = Url::parse(&conf.url).context("url")?;
         ensure!(matches!(url.scheme(), "http" | "https"), "url must start with https://");
         ensure!(
@@ -263,7 +295,8 @@ impl McpServer {
             credentials,
             accounts: accounts.filter(|_| conf.oauth.is_some()),
             personal_data: personal_data.context("personal_data")?,
-            offered: Mutex::default(),
+            offered: ByUser::default(),
+            connections: ByUser::default(),
         })
     }
 
@@ -355,16 +388,33 @@ impl McpServer {
     /// Tools offered to a user without session.
     pub fn offered(&self, user: &str) -> Arc<Offered> {
         let user = if self.accounts.is_some() { user } else { "" };
-        let mut offered = self.offered.lock().unwrap_or_else(PoisonError::into_inner);
-        if offered.len() >= MAX_OFFERED && !offered.contains_key(user) {
-            offered.clear();
-        }
-        offered.entry(user.to_owned()).or_default().clone()
+        self.offered.get(user, Offered::free)
+    }
+
+    /// Connection of the endpoint of all the servers, for a user.
+    pub fn connection(&self, user: &str) -> Arc<Connection> {
+        self.connections.get(user, Connection::free)
+    }
+
+    pub fn close_connection(&self, user: &str) {
+        self.connections.remove(user);
+    }
+
+    /// Whether a user has some rights on this server.
+    pub fn is_usable_by(&self, consumer: &Consumer) -> bool {
+        let has_rights = |kind| self.rules_of(consumer, kind).next().is_some();
+        !self.is_disabled_for(consumer)
+            && [Kind::Tool, Kind::Prompt, Kind::Resource].into_iter().any(has_rights)
+    }
+
+    pub fn has_tools_for(&self, consumer: &Consumer) -> bool {
+        !self.is_disabled_for(consumer) && self.rules_of(consumer, Kind::Tool).next().is_some()
     }
 
     /// Forgets what was offered to an account that has changed.
     pub fn forget_offered(&self, user: &str) {
-        self.offered.lock().unwrap_or_else(PoisonError::into_inner).remove(user);
+        self.offered.remove(user);
+        self.close_connection(user);
     }
 
     /// What to do with a definition that is new, or has changed.
@@ -407,6 +457,7 @@ impl CallQuota {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::auth::McpAuthConf;
 
     fn server(settings: &str) -> Result<McpServer> {
         let yaml = format!("{{name: s, url: 'https://example.eu/mcp', {settings}}}");
@@ -481,10 +532,12 @@ mod tests {
         let example = include_str!("../../conf.yml");
         let start = example.find("#mcp_servers:").unwrap();
         let end = example.find("# Web pages that can use").unwrap();
-        let lines = example[start..end].lines().map(|line| line.strip_prefix('#').unwrap());
+        let lines = example[start..end].lines().filter(|line| !line.starts_with("# Login"));
+        let lines = lines.map(|line| line.strip_prefix('#').unwrap());
         let yaml: String = lines.flat_map(|line| [line, "\n"]).collect();
         let yaml = yaml.replace("$TICKETS_KEY", "key");
         let conf: serde_yaml::Value = serde_yaml::from_str(&yaml).unwrap();
+        serde_yaml::from_value::<McpAuthConf>(conf["mcp_auth"].clone()).unwrap();
         let conf: Vec<McpServerConf> = serde_yaml::from_value(conf["mcp_servers"].clone()).unwrap();
         let server = McpServer::new(&conf[0], None).unwrap();
         assert!(server.is_allowed(&member(&["it"]), Kind::Tool, "create_ticket"));

@@ -13,7 +13,7 @@ use crate::audit::{self, Record};
 use crate::groups::Consumer;
 use crate::mcp::accounts::challenge;
 use crate::mcp::content::inspect;
-use crate::mcp::definitions::{self, Part, Review, Tool};
+use crate::mcp::definitions::{self, Part, Review, ReviewedTool, Tool};
 use crate::mcp::message::{self, Rejection, STATELESS, ServerMessage};
 use crate::mcp::session::Session;
 use crate::mcp::{Approval, McpServer};
@@ -28,7 +28,7 @@ use std::time::Duration;
 use url::Position;
 
 /// Time to read the whole list of the tools before a call.
-const LIST_TIMEOUT: Duration = Duration::from_secs(30);
+pub const LIST_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_PAGES: usize = 100;
 const MAX_LIST_BYTES: usize = 2 * MAX_MESSAGE_BYTES;
 
@@ -68,6 +68,20 @@ fn failed(server: &McpServer, status: u16, body: &[u8]) -> Rejection {
     rejection
 }
 
+/// Presents the gateway to a server without sessions. It has no capability: the
+/// server can't ask anything to it.
+pub fn gateway_meta() -> Value {
+    json!({
+        message::VERSION_KEY: STATELESS,
+        message::CLIENT_KEY: client_info(),
+        message::CAPABILITIES_KEY: {},
+    })
+}
+
+pub fn client_info() -> Value {
+    json!({"name": "burgonet-gw", "version": env!("CARGO_PKG_VERSION")})
+}
+
 impl BurgonetGateway {
     /// Sends a message to the server, and waits for the header of its response.
     ///
@@ -87,7 +101,7 @@ impl BurgonetGateway {
     /// Sends a message with the credentials of the user, renewed if the server
     /// refuses them.
     #[allow(clippy::too_many_arguments)]
-    async fn call(
+    pub(super) async fn call(
         &self,
         server: &McpServer,
         consumer: &Consumer,
@@ -320,44 +334,58 @@ impl BurgonetGateway {
         let tool = found.ok_or_else(|| {
             refuse(audit::Refusal::Access, "not offered by the server, or invalid")
         })?;
-        // Read again at each call: an admin may have removed the approval.
-        // Without the choice of an admin, the last definition recorded may be the
-        // one offered to another user.
-        if tool.approval == Approval::Automatic && exchange.server.accounts().is_some() {
-            return Ok(tool);
-        }
-        let server = &exchange.server.conf.name;
-        if !definitions::is_approved(&self.db, server, name, &tool.fingerprint)? {
+        if !self.is_approved(exchange.server, name, &tool)? {
             return Err(refuse(audit::Refusal::Approval, "definition not approved"));
         }
         Ok(tool)
     }
 
-    /// Reads all the pages of the list of the tools.
-    async fn read_tools(&self, exchange: &Exchange<'_>) -> Result<Vec<Value>, Rejection> {
+    /// Read again at each call: an admin may have removed the approval.
+    pub(super) fn is_approved(
+        &self,
+        server: &McpServer,
+        name: &str,
+        tool: &Tool,
+    ) -> Result<bool, Rejection> {
+        // Without the choice of an admin, the last definition recorded may be the
+        // one offered to another user.
+        if tool.approval == Approval::Automatic && server.accounts().is_some() {
+            return Ok(true);
+        }
+        Ok(definitions::is_approved(&self.db, &server.conf.name, name, &tool.fingerprint)?)
+    }
+
+    /// Sends a request of the gateway itself. Returns its id with the response.
+    pub(super) async fn ask_for_gateway(
+        &self,
+        exchange: &Exchange<'_>,
+        method: &'static str,
+        mut params: Value,
+    ) -> Result<(Value, Response), Rejection> {
         let mut headers = HeaderMap::new();
-        let mut params = json!({});
         if exchange.is_stateless {
             headers.insert(VERSION_HEADER, HeaderValue::from_static(STATELESS));
-            headers.insert(METHOD_HEADER, HeaderValue::from_static("tools/list"));
-            params["_meta"] = json!({
-                message::VERSION_KEY: STATELESS,
-                message::CLIENT_KEY: {
-                    "name": "burgonet-gw", "version": env!("CARGO_PKG_VERSION")
-                },
-                message::CAPABILITIES_KEY: {},
-            });
+            headers.insert(METHOD_HEADER, HeaderValue::from_static(method));
+            params["_meta"] = gateway_meta();
         }
+        // Can't be one of the client.
+        let id = json!(format!("burgonet-{}", uuid::Uuid::new_v4()));
+        let body = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        let body = Bytes::from(body.to_string());
+        let response = self.ask(exchange, Method::POST, headers, body, LIST_TIMEOUT).await?;
+        Ok((id, response))
+    }
+
+    /// Reads all the pages of the list of the tools.
+    pub(super) async fn read_tools(
+        &self,
+        exchange: &Exchange<'_>,
+    ) -> Result<Vec<Value>, Rejection> {
+        let mut params = json!({});
         let (mut tools, mut size) = (Vec::new(), 0);
-        for page in 0..MAX_PAGES {
-            // Can't be one of the client.
-            let id = json!(format!("burgonet-{}-{page}", uuid::Uuid::new_v4()));
-            let body = json!({
-                "jsonrpc": "2.0", "id": id, "method": "tools/list", "params": params
-            });
-            let body = Bytes::from(body.to_string());
-            let response =
-                self.ask(exchange, Method::POST, headers.clone(), body, LIST_TIMEOUT).await?;
+        for _ in 0..MAX_PAGES {
+            let (id, response) =
+                self.ask_for_gateway(exchange, "tools/list", params.clone()).await?;
             let answer = self.read_answer(exchange.server, response, &id).await?;
             let mut result = answer
                 .map_err(|_| Rejection::failure(502, "The MCP server did not list its tools"))?;
@@ -459,12 +487,4 @@ impl BurgonetGateway {
         });
         Ok(reviewed.chain(unusable).collect())
     }
-}
-
-pub struct ReviewedTool {
-    pub name: String,
-    /// `None` if it can't be used
-    pub tool: Option<Tool>,
-    pub definition: Value,
-    pub is_approved: bool,
 }

@@ -4,11 +4,14 @@
 // See the LICENSE file for full license details.
 
 //! Authentication and permissions of the admin service.
+mod access_token;
 mod config;
 mod oidc;
 mod policy;
+mod provider;
 mod session;
 
+pub use access_token::{AccessTokens, McpAuthConf, TokenError};
 pub use config::{AdminAuthConf, Secret, TrustedProxy, is_loopback, is_trusted_peer};
 pub use policy::Access;
 pub use session::{Store, random_id};
@@ -28,6 +31,9 @@ use std::ops::ControlFlow;
 use std::time::Duration;
 use subtle::ConstantTimeEq;
 use url::Url;
+
+/// Where the MCP clients find how to log in, before the path of the resource.
+pub const RESOURCE_METADATA_PATH: &str = "/.well-known/oauth-protected-resource";
 
 const MIN_SECRET_LENGTH: usize = 32;
 const MAX_SESSIONS: usize = 100_000;
@@ -104,7 +110,8 @@ impl AdminAuth {
             bail!("admin_auth.session_minutes must be positive");
         }
 
-        let public_url = conf.public_url.as_deref().map(parse_public_url).transpose()?;
+        let public_url = conf.public_url.as_deref().map(parse_public_url);
+        let public_url = public_url.transpose().context("admin_auth.public_url")?;
         let https = public_url.as_ref().is_some_and(|url| url.scheme() == "https");
         if let Some(url) = &public_url
             && !https
@@ -410,9 +417,9 @@ fn secret_identity() -> Identity {
 }
 
 fn parse_public_url(url: &str) -> Result<Url> {
-    let url = Url::parse(url).context("Invalid admin_auth.public_url")?;
+    let url = Url::parse(url)?;
     if !matches!(url.scheme(), "http" | "https") || url.path() != "/" || url.query().is_some() {
-        bail!("admin_auth.public_url must look like https://admin.example.com");
+        bail!("{url} must look like https://burgonet.example.com");
     }
     Ok(url)
 }

@@ -6,8 +6,9 @@
 //! OpenID Connect login: authorization code flow with PKCE.
 //!
 //! The protocol and the verification of the ID tokens are left to the openidconnect crate.
-use super::config::{OidcConf, RoleMapping, is_loopback};
+use super::config::{OidcConf, RoleMapping};
 use super::policy::{Identity, Role};
+use super::provider::{Provider, SIGNING_ALGORITHMS};
 use super::session::{Store, random_id};
 use anyhow::{Context, Result, anyhow, bail};
 use openidconnect::core::{
@@ -17,38 +18,19 @@ use openidconnect::core::{
     CoreTokenIntrospectionResponse, CoreTokenType,
 };
 use openidconnect::{
-    AdditionalClaims, AsyncHttpClient, AuthType, AuthorizationCode, ClaimsVerificationError,
-    Client, ClientId, ClientSecret, CsrfToken, EmptyExtraTokenFields, EndpointMaybeSet,
-    EndpointNotSet, EndpointSet, HttpRequest, HttpResponse, IdTokenClaims, IdTokenFields,
-    IssuerUrl, Nonce, PkceCodeChallenge, PkceCodeVerifier, RedirectUrl, RequestTokenError, Scope,
-    StandardErrorResponse, StandardTokenResponse, TokenResponse,
+    AdditionalClaims, AuthType, AuthorizationCode, ClaimsVerificationError, Client, ClientId,
+    ClientSecret, CsrfToken, EmptyExtraTokenFields, EndpointMaybeSet, EndpointNotSet, EndpointSet,
+    IdTokenClaims, IdTokenFields, Nonce, PkceCodeChallenge, PkceCodeVerifier, RedirectUrl,
+    RequestTokenError, Scope, StandardErrorResponse, StandardTokenResponse, TokenResponse,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
-use std::pin::Pin;
-use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use subtle::ConstantTimeEq;
 
 const LOGIN_LIFETIME: Duration = Duration::from_secs(600);
 const MAX_PENDING_LOGINS: usize = 10_000;
-/// A key withdrawn by the provider is no longer accepted after this delay.
-const METADATA_LIFETIME: Duration = Duration::from_secs(3600);
-
-/// Symmetric algorithms and `none` are refused, even if the provider announces them.
-const SIGNING_ALGORITHMS: [CoreJwsSigningAlgorithm; 9] = [
-    CoreJwsSigningAlgorithm::RsaSsaPkcs1V15Sha256,
-    CoreJwsSigningAlgorithm::RsaSsaPkcs1V15Sha384,
-    CoreJwsSigningAlgorithm::RsaSsaPkcs1V15Sha512,
-    CoreJwsSigningAlgorithm::RsaSsaPssSha256,
-    CoreJwsSigningAlgorithm::RsaSsaPssSha384,
-    CoreJwsSigningAlgorithm::RsaSsaPssSha512,
-    CoreJwsSigningAlgorithm::EcdsaP256Sha256,
-    CoreJwsSigningAlgorithm::EcdsaP384Sha384,
-    CoreJwsSigningAlgorithm::EdDsa,
-];
-
 /// Claims that are not part of the standard, such as the groups.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 struct ExtraClaims(HashMap<String, Value>);
@@ -85,25 +67,6 @@ type OidcClient = Client<
     EndpointMaybeSet,
 >;
 
-/// Lets the openidconnect crate use the version of reqwest of the gateway.
-struct HttpClient(reqwest::Client);
-
-impl<'c> AsyncHttpClient<'c> for HttpClient {
-    type Error = reqwest::Error;
-    type Future = Pin<Box<dyn Future<Output = Result<HttpResponse, reqwest::Error>> + Send + 'c>>;
-
-    fn call(&'c self, request: HttpRequest) -> Self::Future {
-        Box::pin(async move {
-            let mut response = self.0.execute(request.try_into()?).await?;
-            let mut answer = HttpResponse::default();
-            *answer.status_mut() = response.status();
-            *answer.headers_mut() = std::mem::take(response.headers_mut());
-            *answer.body_mut() = response.bytes().await?.to_vec();
-            Ok(answer)
-        })
-    }
-}
-
 /// What is remembered between the redirection to the provider and the callback.
 struct PendingLogin {
     state: String,
@@ -137,22 +100,15 @@ impl From<anyhow::Error> for LoginError {
 
 pub struct Oidc {
     conf: OidcConf,
-    issuer: IssuerUrl,
     client_secret: Option<ClientSecret>,
     redirect_url: RedirectUrl,
-    http: HttpClient,
-    /// Provider description and keys, fetched when needed: the gateway starts without them.
-    metadata: Mutex<Option<(Instant, Arc<CoreProviderMetadata>)>>,
+    provider: Provider,
     logins: Store<PendingLogin>,
 }
 
 impl Oidc {
     pub fn new(conf: &OidcConf, public_url: &url::Url) -> Result<Self> {
-        let issuer = IssuerUrl::new(conf.issuer.clone()).context("Invalid OIDC issuer")?;
-        let url = issuer.url();
-        if url.scheme() != "https" && !url.host_str().is_some_and(is_loopback) {
-            bail!("The OIDC issuer must use https");
-        }
+        let provider = Provider::new(&conf.issuer)?;
         if conf.client_id.is_empty() {
             bail!("The OIDC client_id is empty");
         }
@@ -164,7 +120,7 @@ impl Oidc {
             bail!("The OIDC roles are empty: nobody could log in");
         }
         Ok(Self {
-            issuer,
+            provider,
             client_secret: match &conf.client_secret {
                 Some(secret) => {
                     Some(ClientSecret::new(secret.resolve().context("OIDC client_secret")?))
@@ -172,14 +128,6 @@ impl Oidc {
                 None => None,
             },
             redirect_url: RedirectUrl::from_url(public_url.join("/auth/callback")?),
-            http: HttpClient(
-                reqwest::Client::builder()
-                    .connect_timeout(Duration::from_secs(5))
-                    .timeout(Duration::from_secs(10))
-                    .redirect(reqwest::redirect::Policy::none())
-                    .build()?,
-            ),
-            metadata: Mutex::default(),
             logins: Store::new(LOGIN_LIFETIME, MAX_PENDING_LOGINS),
             conf: conf.clone(),
         })
@@ -187,23 +135,6 @@ impl Oidc {
 
     pub fn login_lifetime(&self) -> Duration {
         self.logins.lifetime()
-    }
-
-    async fn metadata(&self, refresh: bool) -> Result<Arc<CoreProviderMetadata>> {
-        if !refresh
-            && let Some((time, metadata)) =
-                &*self.metadata.lock().unwrap_or_else(PoisonError::into_inner)
-            && time.elapsed() < METADATA_LIFETIME
-        {
-            return Ok(metadata.clone());
-        }
-        let metadata = CoreProviderMetadata::discover_async(self.issuer.clone(), &self.http)
-            .await
-            .context("OIDC discovery failed")?;
-        let metadata = Arc::new(metadata);
-        *self.metadata.lock().unwrap_or_else(PoisonError::into_inner) =
-            Some((Instant::now(), metadata.clone()));
-        Ok(metadata)
     }
 
     fn client(&self, metadata: &CoreProviderMetadata) -> OidcClient {
@@ -223,7 +154,7 @@ impl Oidc {
 
     /// Returns the URL of the provider, and the id of this login to keep in the browser.
     pub async fn start(&self, return_to: String) -> Result<(String, String)> {
-        let client = self.client(&*self.metadata(false).await?);
+        let client = self.client(&*self.provider.metadata(false).await?);
         let (challenge, pkce_verifier) = PkceCodeChallenge::new_random_sha256();
         let (url, state, nonce) = client
             .authorize_url(
@@ -258,13 +189,13 @@ impl Oidc {
         }
         let code = callback.code.context("no authorization code")?;
 
-        let metadata = self.metadata(false).await?;
+        let metadata = self.provider.metadata(false).await?;
         let tokens = self
             .client(&metadata)
             .exchange_code(AuthorizationCode::new(code))
             .context("no token endpoint")?
             .set_pkce_verifier(login.pkce_verifier)
-            .request_async(&self.http)
+            .request_async(&self.provider.http)
             .await
             .map_err(|e| match e {
                 // The content of the response is left out: it may contain tokens.
@@ -276,7 +207,7 @@ impl Oidc {
         let claims = match self.verify(&metadata, &tokens, &login.nonce) {
             // The keys may have been rotated since they were fetched.
             Err(ClaimsVerificationError::SignatureVerification(_)) => {
-                let metadata = self.metadata(true).await?;
+                let metadata = self.provider.metadata(true).await?;
                 self.verify(&metadata, &tokens, &login.nonce)
             }
             result => result,
@@ -307,8 +238,8 @@ fn find_claim<'a>(claims: &'a Value, name: &str) -> Option<&'a Value> {
     claims.get(name).or_else(|| name.split('.').try_fold(claims, |value, key| value.get(key)))
 }
 
-/// Maps the claims of a verified ID token to a user and a role.
-fn identify(conf: &OidcConf, claims: &Value) -> Result<Identity, LoginError> {
+/// Maps the claims of a verified token to a user and a role.
+pub(super) fn identify(conf: &OidcConf, claims: &Value) -> Result<Identity, LoginError> {
     // Otherwise anybody could pick the address of somebody else in their profile.
     if [&conf.username_claim, &conf.roles_claim].contains(&&"email".to_string())
         && claims.get("email_verified") != Some(&Value::Bool(true))
@@ -319,7 +250,7 @@ fn identify(conf: &OidcConf, claims: &Value) -> Result<Identity, LoginError> {
     let user = find_claim(claims, &conf.username_claim)
         .and_then(Value::as_str)
         .filter(|user| !user.is_empty() && !user.contains(char::is_control))
-        .with_context(|| format!("no usable claim {:?} in the ID token", conf.username_claim))?;
+        .with_context(|| format!("no usable claim {:?} in the token", conf.username_claim))?;
 
     let values: Vec<&str> = match find_claim(claims, &conf.roles_claim) {
         Some(Value::String(value)) => vec![value],

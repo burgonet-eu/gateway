@@ -2,6 +2,8 @@
 //! protocol.
 #[path = "mcp_data.rs"]
 mod data;
+#[path = "mcp_hub.rs"]
+mod hub;
 
 use super::*;
 
@@ -35,6 +37,8 @@ struct Server {
     reply: Mutex<(u16, Value)>,
     /// First messages of the tool `stream`
     events: Mutex<Vec<Value>>,
+    /// Sessions that the server has forgotten
+    forgotten: Mutex<Vec<String>>,
     /// Lets the streams go on after their first messages.
     released: AtomicBool,
     /// The gateway has closed the connection during a stream.
@@ -60,6 +64,7 @@ impl Server {
             calls: Mutex::default(),
             reply: Mutex::default(),
             events: Mutex::default(),
+            forgotten: Mutex::default(),
             released: AtomicBool::new(false),
             abandoned: AtomicBool::new(false),
         });
@@ -142,6 +147,10 @@ impl Server {
         let route = call.path.trim_start_matches('/');
         match route {
             "redirect" => return send(307, &format!("Location: {}\r\n", self.url("legacy")), ""),
+            "slow" => {
+                std::thread::sleep(Duration::from_secs(12));
+                return Ok(());
+            }
             "locked" => return send(401, "WWW-Authenticate: Bearer\r\n", ""),
             _ => {}
         }
@@ -150,11 +159,15 @@ impl Server {
         if has_sessions {
             match (call.method(), call.header("mcp-session-id")) {
                 ("initialize", _) => {
-                    let count = self.calls.lock().unwrap().len();
+                    // Never the id of a forgotten one
+                    let forgotten = self.forgotten.lock().unwrap().len();
+                    let count = 1000 * forgotten + self.calls.lock().unwrap().len();
                     session = format!("Mcp-Session-Id: upstream-{count}\r\n");
                 }
                 (_, None) => return send(400, JSON, &error(-32000, "Not initialized")),
-                (_, Some("upstream-forgotten")) => return send(404, "", ""),
+                (_, Some(id)) if self.forgotten.lock().unwrap().iter().any(|old| old == id) => {
+                    return send(404, "", "");
+                }
                 _ => {}
             }
         } else if call.header("mcp-method") != Some(call.method()) {
@@ -325,7 +338,9 @@ impl Gateway {
     }
 
     fn mcp(&self, server: &str, token: &str) -> RequestBuilder {
-        self.request(&format!("/mcp/{server}")).bearer_auth(token)
+        // Without name, the endpoint of all the servers
+        let path = if server.is_empty() { "/mcp".to_owned() } else { format!("/mcp/{server}") };
+        self.request(&path).bearer_auth(token)
     }
 
     fn stateless_request(

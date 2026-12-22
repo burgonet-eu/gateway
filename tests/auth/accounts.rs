@@ -10,7 +10,7 @@ const NEW_KEY: &str = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVphYmNkZWY=";
 const MCP_SECRET: &str = "mcp:client secret";
 const ACCOUNTS: TableDefinition<(&str, &str), &[u8]> = TableDefinition::new("mcp_accounts");
 
-struct Site {
+pub struct Site {
     url: String,
     /// Added to the description of the resource and of the authorization server.
     resource: Mutex<Value>,
@@ -62,7 +62,7 @@ impl Site {
         site
     }
 
-    fn take(&self, path: &str) -> Vec<(String, String, String)> {
+    pub fn take(&self, path: &str) -> Vec<(String, String, String)> {
         let mut requests = self.requests.lock().unwrap();
         let all = std::mem::take(&mut *requests).into_iter();
         let (taken, others) = all.partition(|request| request.0.starts_with(path));
@@ -151,6 +151,11 @@ impl Site {
                 self.access.lock().unwrap().remove(&form["token"]);
                 self.refresh.lock().unwrap().remove(&form["token"]);
                 (200, String::new(), Value::Null)
+            }
+            "/shared" => {
+                let access = ("shared".to_owned(), "admin".to_owned());
+                self.access.lock().unwrap().insert("shared".to_owned(), access);
+                self.mcp("Bearer shared", &serde_json::from_str(body).unwrap_or_default())
             }
             "/mcp" => self.mcp(authorization, &serde_json::from_str(body).unwrap_or_default()),
             _ => (404, String::new(), json!({})),
@@ -261,13 +266,13 @@ fn settings(provider: &Provider, site: &Site) -> Value {
     settings
 }
 
-struct Setup {
-    gateway: Gateway,
-    provider: Arc<Provider>,
-    site: Arc<Site>,
+pub struct Setup {
+    pub gateway: Gateway,
+    pub provider: Arc<Provider>,
+    pub site: Arc<Site>,
 }
 
-fn setup(change: impl FnOnce(&mut Value)) -> Setup {
+pub fn setup(change: impl FnOnce(&mut Value)) -> Setup {
     let (provider, site) = (Provider::start(), Site::start());
     let mut settings = settings(&provider, &site);
     change(&mut settings);
@@ -275,12 +280,12 @@ fn setup(change: impl FnOnce(&mut Value)) -> Setup {
 }
 
 impl Setup {
-    fn login(&self, user: &str, group: &str) -> Browser {
+    pub fn login(&self, user: &str, group: &str) -> Browser {
         self.gateway
             .login_as(&self.provider, json!({"preferred_username": user, "groups": [group]}))
     }
 
-    fn accounts(&self, browser: &Browser, method: &str, path: &str, body: Value) -> Response {
+    pub fn accounts(&self, browser: &Browser, method: &str, path: &str, body: Value) -> Response {
         let request = self.gateway.admin(method, path).header("Cookie", &browser.cookie);
         request.header("X-CSRF-Token", &browser.csrf).json(&body).send().unwrap()
     }
@@ -300,7 +305,7 @@ impl Setup {
         location(&response).replace("/accounts.html?result=", "")
     }
 
-    fn link(&self, browser: &Browser, account: &str) {
+    pub fn link(&self, browser: &Browser, account: &str) {
         let query = self.site.authorize(&self.start(browser), account);
         assert_eq!(self.finish(browser, "mail", &query), "linked", "{}", self.gateway.log());
         self.site.take("");
@@ -336,7 +341,7 @@ impl Setup {
         text.unwrap_or_else(|| panic!("{answer}")).to_owned()
     }
 
-    fn restart(&mut self, change: impl FnOnce(&mut Value)) {
+    pub fn restart(&mut self, change: impl FnOnce(&mut Value)) {
         self.gateway.process.kill().unwrap();
         self.gateway.process.wait().unwrap();
         let path = self.gateway.dir.path();
@@ -348,7 +353,7 @@ impl Setup {
     }
 
     /// Files of the gateway: database, audit and log
-    fn contains(&self, text: &str) -> bool {
+    pub fn contains(&self, text: &str) -> bool {
         fn search(directory: &Path, text: &[u8]) -> bool {
             std::fs::read_dir(directory).unwrap().flatten().any(|entry| match entry.path() {
                 path if path.is_dir() => search(&path, text),

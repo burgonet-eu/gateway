@@ -8,14 +8,18 @@
 //!
 //! A message is never relayed as it is: only what has been understood and
 //! checked is written again.
+mod hub;
+mod login;
 mod response;
 mod upstream;
 
 use super::gateway::{BurgonetGateway, GatewayContext, read_body};
 use super::relay::client_gone;
 use super::reply::Failure;
+use super::upstream::Response;
 use crate::anonymize::Outcome;
 use crate::audit;
+use crate::auth::AccessTokens;
 use crate::config::ServerConf;
 use crate::groups::Consumer;
 use crate::mcp::accounts::Accounts;
@@ -23,11 +27,12 @@ use crate::mcp::content;
 use crate::mcp::definitions::Offered;
 use crate::mcp::message::{self, INVALID_PARAMS, INVALID_REQUEST, METHOD_NOT_FOUND};
 use crate::mcp::message::{Message, Rejection};
-use crate::mcp::session::{Session, Sessions, StateKey};
+use crate::mcp::session::{Session, Sessions, StateKey, Stream, Streams};
 use crate::mcp::{Kind, McpServer};
 use anyhow::{Context, ensure};
 use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, header};
+use hub::HubClient;
 use log::warn;
 use pingora::http::ResponseHeader;
 use pingora::prelude::{Error, Result, Session as HttpSession};
@@ -38,6 +43,8 @@ use std::time::Duration;
 use url::Url;
 use uuid::Uuid;
 
+/// Gathers all the servers.
+pub const HUB_PATH: &str = "/mcp";
 pub const PREFIX: &str = "/mcp/";
 
 const SESSION_HEADER: HeaderName = HeaderName::from_static("mcp-session-id");
@@ -59,7 +66,11 @@ pub struct Mcp {
     allowed_origins: Vec<String>,
     sessions: Sessions,
     states: StateKey,
+    streams: Streams,
     accounts: Option<Arc<Accounts>>,
+    access_tokens: Option<AccessTokens>,
+    /// Servers that are only at their own path: their names look like another one.
+    ambiguous: Vec<String>,
 }
 
 impl Mcp {
@@ -89,7 +100,22 @@ impl Mcp {
                 Url::parse(origin).is_ok_and(|url| url.origin().ascii_serialization() == *origin);
             ensure!(is_origin, "mcp_allowed_origins: {origin:?} is not like https://example.com");
         }
+        let access_tokens = conf.mcp_auth.as_ref();
+        let access_tokens =
+            access_tokens.map(|auth| AccessTokens::new(auth, conf.admin_auth.as_ref()));
+        let names: Vec<_> = conf.mcp_servers.iter().map(|server| server.name.as_str()).collect();
+        let ambiguous = crate::mcp::hub::ambiguous(&names);
+        if !ambiguous.is_empty() {
+            warn!(
+                "⚠️ The names of the MCP servers {} are too similar: they are not in {HUB_PATH}, \
+                 only at their own path ⚠️",
+                ambiguous.join(", ")
+            );
+        }
         Ok(Self {
+            ambiguous: ambiguous.into_iter().map(str::to_owned).collect(),
+            streams: Streams::default(),
+            access_tokens: access_tokens.transpose().context("mcp_auth")?,
             servers,
             allowed_origins: conf.mcp_allowed_origins.clone(),
             sessions: Sessions::default(),
@@ -100,6 +126,25 @@ impl Mcp {
 
     pub fn accounts(&self) -> Option<&Arc<Accounts>> {
         self.accounts.as_ref()
+    }
+
+    pub fn access_tokens(&self) -> Option<&AccessTokens> {
+        self.access_tokens.as_ref()
+    }
+
+    /// Servers where a user has some rights.
+    pub fn usable<'a>(&'a self, consumer: &'a Consumer) -> impl Iterator<Item = &'a McpServer> {
+        self.servers.iter().filter(|server| server.is_usable_by(consumer))
+    }
+
+    /// Whether the name of a server looks like another one.
+    pub fn is_ambiguous(&self, server: &McpServer) -> bool {
+        self.ambiguous.contains(&server.conf.name)
+    }
+
+    /// Whether a path is the one of a server, or of all of them.
+    pub fn is_path(&self, path: &str) -> bool {
+        path.starts_with(PREFIX) || path == HUB_PATH && !self.servers.is_empty()
     }
 
     /// Servers where a user can link an account.
@@ -168,6 +213,8 @@ struct Exchange<'a> {
     is_stateless: bool,
     /// Null if no answer is expected
     id: Value,
+    /// Set for the endpoint of all the servers
+    hub: Option<HubClient>,
     method: &'a str,
     target: Option<String>,
     /// Personal data replaced in the request, to restore in the answer
@@ -175,6 +222,11 @@ struct Exchange<'a> {
 }
 
 impl Exchange<'_> {
+    /// Id of the request for the client
+    fn client_id(&self) -> &Value {
+        self.hub.as_ref().map_or(&self.id, |client| &client.id)
+    }
+
     /// Tools offered to the client. They may depend on its session.
     fn offered(&self) -> Arc<Offered> {
         match &self.session {
@@ -281,7 +333,11 @@ impl BurgonetGateway {
 
         let mut header = self.mcp_header(session, rejection.status, Some("application/json"))?;
         match rejection.status {
-            401 => header.insert_header(header::WWW_AUTHENTICATE, "Bearer")?,
+            401 => {
+                let challenge = self.mcp_challenge(session, path);
+                header.insert_header(header::WWW_AUTHENTICATE, challenge)?;
+            }
+            405 if path == HUB_PATH => header.insert_header(header::ALLOW, "POST")?,
             405 => header.insert_header(header::ALLOW, "GET, POST, DELETE")?,
             _ => {}
         }
@@ -311,14 +367,13 @@ impl BurgonetGateway {
             }
             return Ok(session.write_response_header(Box::new(header), true).await?);
         }
-        let Some(user) = self.authenticate(session)? else {
-            let refusal = audit::Refusal::Authentication;
-            let message = "Missing or invalid token";
-            return Err(Rejection::refusal(401, INVALID_REQUEST, refusal, message).into());
-        };
+        let user = self.authenticate_mcp(session, path).await?;
         let consumer = Consumer::load(&self.db, user)?;
         ctx.consumer = Some(consumer.clone());
 
+        if path == HUB_PATH {
+            return self.serve_hub(session, ctx, &consumer, id).await;
+        }
         // Same answer whether the server exists or not.
         let unknown =
             |reason| Rejection::refusal(404, INVALID_REQUEST, reason, "Unknown MCP server");
@@ -342,15 +397,7 @@ impl BurgonetGateway {
                 return Err(Rejection::refusal(405, INVALID_REQUEST, refusal, message).into());
             }
         }
-        let content_type = session.req_header().headers.get(header::CONTENT_TYPE);
-        let mime = content_type.and_then(|value| value.to_str().ok()?.split(';').next());
-        if !mime.is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/json")) {
-            let mut rejection =
-                Rejection::invalid(INVALID_REQUEST, "Content-Type must be application/json");
-            rejection.status = 415;
-            return Err(rejection.into());
-        }
-        let body = read_body(session, MAX_MESSAGE_BYTES).await?;
+        let body = read_message(session).await?;
         let message = message::parse(&body);
         if arguments_policy.is_none() {
             ctx.request_body = body;
@@ -366,6 +413,7 @@ impl BurgonetGateway {
                     session: None,
                     is_stateless: message::is_stateless(&session.req_header().headers, &params),
                     id: id.clone(),
+                    hub: None,
                     method: &method,
                     target: None,
                     anonymized: None,
@@ -381,6 +429,11 @@ impl BurgonetGateway {
                     }
                     self.check_mcp_request(ctx, &mut exchange, &mut params).await?;
                     HeaderMap::new()
+                };
+                // Until the end of the answer
+                let _stream = match method.as_str() {
+                    "subscriptions/listen" => Some(self.open_stream(&consumer)?),
+                    _ => None,
                 };
                 self.exchange(session, ctx, &exchange, params, headers).await
             }
@@ -446,6 +499,13 @@ impl BurgonetGateway {
                 Ok(self.mcp_send(session, header, &Value::Null).await?)
             }
         }
+    }
+
+    fn open_stream(&self, consumer: &Consumer) -> Result<Stream<'_>, Rejection> {
+        self.mcp.streams.open(&consumer.user).ok_or_else(|| {
+            let refusal = audit::Refusal::RateLimit;
+            Rejection::refusal(429, INVALID_REQUEST, refusal, "Too many streams are open")
+        })
     }
 
     /// Finds the session of a request. It must belong to the same user.
@@ -656,6 +716,22 @@ impl BurgonetGateway {
         params: Map<String, Value>,
         headers: HeaderMap,
     ) -> Result<(), Stop> {
+        let response = self.send_request(session, ctx, exchange, params, headers).await?;
+        if exchange.method == "initialize" {
+            return self.open_mcp_session(session, ctx, exchange, response).await;
+        }
+        self.relay_answer(session, ctx, exchange, response).await
+    }
+
+    /// Sends a checked request, and waits for the header of the response.
+    async fn send_request(
+        &self,
+        session: &mut HttpSession,
+        ctx: &mut GatewayContext,
+        exchange: &Exchange<'_>,
+        params: Map<String, Value>,
+        headers: HeaderMap,
+    ) -> Result<Response, Stop> {
         if !exchange.is_stateless
             && let ("tools/call", Some(name)) = (exchange.method, &exchange.target)
         {
@@ -670,15 +746,24 @@ impl BurgonetGateway {
         let is_listening = exchange.method == "subscriptions/listen";
         let limit = if is_listening { MAX_DURATION } else { exchange.server.timeout() };
         let request = self.ask(exchange, Method::POST, headers, body, limit);
-        let response = tokio::select! {
-            response = request => response?,
-            gone = session.read_body_or_idle(true) => return Err(client_gone(gone).into()),
-        };
-        if exchange.method == "initialize" {
-            return self.open_mcp_session(session, ctx, exchange, response).await;
+        tokio::select! {
+            response = request => Ok(response?),
+            gone = session.read_body_or_idle(true) => Err(client_gone(gone).into()),
         }
-        self.relay_answer(session, ctx, exchange, response).await
     }
+}
+
+/// Reads the body of a request, which must be in JSON.
+async fn read_message(session: &mut HttpSession) -> Result<Bytes, Stop> {
+    let content_type = session.req_header().headers.get(header::CONTENT_TYPE);
+    let mime = content_type.and_then(|value| value.to_str().ok()?.split(';').next());
+    if !mime.is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/json")) {
+        let mut rejection =
+            Rejection::invalid(INVALID_REQUEST, "Content-Type must be application/json");
+        rejection.status = 415;
+        return Err(rejection.into());
+    }
+    Ok(read_body(session, MAX_MESSAGE_BYTES).await?)
 }
 
 fn not_allowed(name: &str) -> Rejection {

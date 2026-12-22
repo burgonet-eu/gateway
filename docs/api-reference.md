@@ -105,6 +105,10 @@ The requests of a user count for each of their groups: don't add the usage of gr
 
 `GET /audit`, `GET /audit/export` and `GET /audit/verify` are described in [Audit](audit.md#api).
 
+### MCP catalogue
+
+`GET /mcp/catalogue` returns the [MCP servers](mcp.md#catalogue) that the user of the request can use, with their approved tools: `name`, `path`, `is_in_hub` (whether its tools are also at `/mcp`), `account` (`status` of the account, `null` if none is needed) and `tools` (`null` if they depend on the account). With `mcp_auth`, `url` is the public address of the gateway, and `login` has the `client_id`. It requires `admin_auth`, and answers 403 otherwise.
+
 ### MCP accounts
 
 [Personal accounts](mcp.md#personal-accounts) on the MCP servers. No token is ever returned.

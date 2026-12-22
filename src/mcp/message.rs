@@ -301,6 +301,14 @@ fn decode(value: &str) -> Option<String> {
     }
 }
 
+/// Writes a value as `decode` reads it.
+pub fn encode(value: &str) -> String {
+    let is_plain = value.bytes().all(|c| c == b' ' || c.is_ascii_graphic())
+        && value.trim() == value
+        && !value.starts_with("=?base64?");
+    if is_plain { value.to_owned() } else { format!("=?base64?{}?=", STANDARD.encode(value)) }
+}
+
 /// Whether a request follows the revision without sessions. A server may only
 /// look at one of these places.
 pub fn is_stateless(headers: &HeaderMap, params: &Map<String, Value>) -> bool {
@@ -358,6 +366,22 @@ pub fn check_headers(
         return Err(mismatch("Mcp-Name"));
     }
     Ok(())
+}
+
+/// Headers that repeat arguments of a tool, for a client that has not sent them.
+pub fn argument_headers(
+    mirrored: &[(String, Vec<String>)],
+    arguments: &Value,
+) -> Vec<(String, String)> {
+    let header = |(name, path): &(String, Vec<String>)| {
+        let value = match path.iter().fold(arguments, |value, key| &value[key.as_str()]) {
+            Value::String(value) => encode(value),
+            value @ (Value::Bool(_) | Value::Number(_)) => value.to_string(),
+            _ => return None,
+        };
+        Some((format!("mcp-param-{name}"), value))
+    };
+    mirrored.iter().filter_map(header).collect()
 }
 
 /// Checks the headers that repeat arguments of a tool. `mirrored` gives the name

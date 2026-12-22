@@ -13,7 +13,7 @@ mcp_servers:
         groups: "support, it"
 ```
 
-The clients connect to `http://127.0.0.1:6191/mcp/tickets`, with a token of the gateway:
+The clients connect to `http://127.0.0.1:6191/mcp/tickets`, or to [`/mcp` for all the servers](#all-the-servers-at-one-address), with a token of the gateway or [the login of your company](#login-of-the-clients):
 
 ```json
 {
@@ -55,6 +55,95 @@ mcp_allowed_origins: ["https://chat.example.com"]
 ```
 
 Only remote servers are supported. Burgonet doesn't start local (stdio) servers, which would run the code of third parties next to your credentials, and doesn't support the former HTTP+SSE transport.
+
+## All the servers at one address
+
+`/mcp` gathers the tools of all the servers that a user can use, so that a client only needs one address:
+
+```json
+{
+  "mcpServers": {
+    "burgonet": {
+      "type": "http",
+      "url": "https://burgonet.example.com/mcp",
+      "headers": {"Authorization": "Bearer YOUR_BURGONET_TOKEN"}
+    }
+  }
+}
+```
+
+There is nothing to configure. `/mcp/<name>` still gives access to a server alone, and users find both in the [catalogue](#catalogue). A call has the same checks at both addresses, and shares the same quotas: rights, approval, rules on the arguments, personal data, suspicious contents, account of the user. The audit has the real name of the server and of the tool.
+
+- **Names**: the tool `search` of `tickets` is `tickets__search`. The first part is the `name` of the configuration, never what the server says, and the titles shown by the clients start with it too. Icons are removed.
+- **Names that are too close**: if two servers could be taken for one another, such as `a` and `a__b`, or `x.y` and `x_y`, neither is at `/mcp`. A warning is logged at startup, and they keep their own address. A tool is left out if its complete name has more than 128 characters, or others than letters, digits, `-`, `_` and `.`
+- **Missing servers**: a server that is down, slower than 10 seconds or without linked account doesn't prevent the others from being listed. The tool `burgonet_servers`, which is always there, tells the user why its tools are missing, and where to link an account.
+- **Versions of the protocol**: clients of all the [supported revisions](#versions-of-the-protocol) can use all the servers. The gateway is itself the client of each server, in the revision that it finds there.
+
+**Only the tools are there.** What needs a dialogue between a server and the client, or that nobody could attribute to a server, is only at `/mcp/<name>`:
+
+| | At `/mcp` |
+|---|---|
+| Prompts, resources, completions | Not found |
+| Instructions of the servers | Left out. The gateway gives its own |
+| Notifications | Only the progress of a call. The clients list the tools again after a minute, or when they want |
+| Questions of a server (elicitation, sampling, roots) | The gateway tells the servers that it can't answer. A tool that asks anyway gives an error with the address of the server |
+
+A server with sessions gets one for each user, shared by all their clients at `/mcp`.
+
+The list of the tools of a server is kept for a minute, for each user if they have their own accounts or sessions. Only what the server has said is kept: the rights and the approvals are read again for each list and each call, and a list is forgotten when its account is linked or unlinked.
+
+## Catalogue
+
+The *Catalogue* page of the web UI shows to each user the servers and the approved tools that they can use, the accounts that they have to link, and how to configure a client. It shows nothing about the others. For a server with [personal accounts](#personal-accounts) and `approval: automatic`, the tools are not shown: they may be different for each account.
+
+## Login of the clients
+
+Instead of copying a token of the gateway, users can log in with your identity provider, from their MCP client:
+
+```yaml
+mcp_auth:
+  public_url: https://burgonet.example.com   # of the gateway, not of the web UI
+  client_id: mcp-clients                     # shown in the catalogue
+  scopes: [mcp]
+  #audiences: [...]
+```
+
+`admin_auth.oidc` must be configured: the issuer, the names of the users (`username_claim`) and the accounts that have access (`roles`) are the same as for the web UI. The groups are always those of the gateway. Tokens of the gateway still work.
+
+| Setting | Default | Description |
+|---------|---------|-------------|
+| `public_url` | required | Address of the gateway for the clients, without a path. It must use https, except on a loopback address |
+| `client_id` | none | Client registered for the users. Only shown in the catalogue |
+| `scopes` | none | What the clients have to ask for, so that the provider gives a token for the gateway. They are not required in the tokens |
+| `audiences` | none | Accepted in the tokens for all the MCP addresses, besides the exact URL of each one |
+
+The gateway is a protected resource of OAuth 2.1, not an authorization server: it describes itself at `/.well-known/oauth-protected-resource/mcp` and `/.well-known/oauth-protected-resource/mcp/<name>` ([RFC 9728](https://www.rfc-editor.org/rfc/rfc9728)), and only checks the tokens of your provider. **A reverse proxy must also send these paths to the gateway.**
+
+An access token is accepted if it is a JWT signed with a key of the provider (RSA, ECDSA or EdDSA), with the exact issuer, not expired, and **with the gateway in its audience**: the URL used by the client, such as `https://burgonet.example.com/mcp`, or one of `audiences`. ID tokens are refused. So are tokens without the type `at+jwt`, a `scope` or `scp` claim, or `"typ": "Bearer"`: they could be ID tokens. Opaque tokens are not supported.
+
+The claims `username_claim` and `roles_claim` must be in the **access** token, not only in the ID token. With `username_claim: email`, `email_verified` too.
+
+- These tokens only give access to the MCP servers, not to the models.
+- They are never sent to a server.
+- Somebody who is removed from the provider keeps their access until the token expires: keep them short, an hour at most.
+- The same name is the same person, whether they use a token of the provider, a token of the gateway or the web UI: they share rights, quotas and linked accounts. Give your technical tokens names that nobody can have in the provider, such as `service:reports`.
+
+### Register the client
+
+Few providers let unknown clients register themselves in a company, and it is better so. Register one public client for the MCP clients (*authorization code* with PKCE, no secret), with the redirect URI that they use. For Claude Code with a fixed port, it is `http://localhost:8080/callback`:
+
+```bash
+claude mcp add --transport http --client-id mcp-clients --callback-port 8080 \
+  burgonet https://burgonet.example.com/mcp
+```
+
+A client that can't be given a `client_id` needs a provider with dynamic registration, or a token of the gateway.
+
+MCP clients ask for a token for the URL of the server with the `resource` parameter ([RFC 8707](https://www.rfc-editor.org/rfc/rfc8707)), that many providers ignore. The audience must then come from their configuration:
+
+- **Keycloak**: create a client scope `mcp`, with an *Audience* mapper whose *Included Custom Audience* is `https://burgonet.example.com/mcp`, and add it to the client as optional. Set `scopes: [mcp]`. The groups mapper needs *Add to access token*. For servers used at their own address, use a fixed audience and put it in `audiences`. See [the guide of Keycloak](https://www.keycloak.org/securing-apps/mcp-authz-server).
+- **Entra ID**: register an application for the gateway, other than the one of the web UI, with a scope, and `requestedAccessTokenVersion: 2` in its manifest. Its tokens always have [its application id as audience](https://learn.microsoft.com/en-us/entra/identity-platform/access-token-claims-reference): put it in `audiences`. Set `scopes` to the full name of the scope, such as `https://burgonet.example.com/mcp/mcp.access`, and the *Application ID URI* to the URL of the MCP address, because Entra ID can refuse a `resource` that is not the one of the scope. Declare the app roles in this application too.
+- **Others**: check with a token that `aud`, `iss` and the claims above are right. The log of the gateway says why a token is refused.
 
 ## Rights
 
@@ -270,6 +359,8 @@ With `suspicious_content: block`, such a result is refused too, and such a defin
 
 ## Audit
 
+At `/mcp`, `location` is `/mcp`, and the calls have the name of their server. A list has none.
+
 Each message is [recorded](audit.md) with the `mcp_request` event: user, `server`, `method`, `target` (name of the tool or prompt, or URI of the resource), status, duration and refusal. Streams are recorded when they end. Accepted `ping` are not recorded.
 
 Accounts that are linked and unlinked are recorded with `mcp_link` and `mcp_unlink`: `user` did it, on the account of `target`.
@@ -286,7 +377,7 @@ The arguments and results are only stored with `content: full`, and never writte
 | `2026-07-28` | Without sessions |
 | `2025-11-25`, `2025-06-18`, `2025-03-26` | With sessions |
 
-The gateway doesn't convert between both families: **the client must speak a revision of the server**. Converting would mean keeping sessions for clients that don't have them, and turning the questions of a server into another mechanism in the middle of a call. Recent clients speak both and find the right one through the gateway.
+At `/mcp/<name>`, the gateway doesn't convert between both families: **the client must speak a revision of the server**. [`/mcp`](#all-the-servers-at-one-address) does it, only for the tools. Converting would mean keeping sessions for clients that don't have them, and turning the questions of a server into another mechanism in the middle of a call. Recent clients speak both and find the right one through the gateway.
 
 Not supported: batches of messages (removed from the protocol in 2025-06-18), tasks, resuming an interrupted stream with `Last-Event-ID`, and methods that are not known. A server that closes a stream before its answer, to make the client come back later, doesn't work: the client gets an error.
 
@@ -306,6 +397,7 @@ With several gateways behind a load balancer, send each user to the same one.
 - Messages are read, checked, then written again: the server never receives something that the gateway has not understood, such as a repeated field.
 - Headers must match the body. Pages from other origins are refused.
 - Redirections are not followed.
+- A user can have 100 streams of notifications open at the same time.
 - A message is limited to 16 MB, an exchange to one hour. The streams of notifications are then opened again by the clients, with the current rights of the user.
 - Notifications about resources that a user can't read are removed from the streams.
 

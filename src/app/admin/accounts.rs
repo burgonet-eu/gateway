@@ -36,7 +36,7 @@ pub fn is_endpoint(path: &str) -> bool {
     path == "/mcp/accounts" || path.starts_with("/mcp/accounts/") || path.starts_with(CLIENT_PATH)
 }
 
-fn failed(e: anyhow::Error) -> Response<Vec<u8>> {
+pub fn failed(e: anyhow::Error) -> Response<Vec<u8>> {
     error!("MCP accounts: {e:#}");
     json_error(StatusCode::INTERNAL_SERVER_ERROR, "Internal server error")
 }

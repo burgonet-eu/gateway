@@ -19,6 +19,7 @@ use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// How long the last definition offered by a server is trusted to be the
@@ -258,6 +259,22 @@ pub fn list(db: &Database) -> Result<Vec<Row>> {
     Ok(rows)
 }
 
+/// Names and definitions of the approved tools of a server.
+pub fn approved_tools(db: &Database, server: &str) -> Result<Vec<(String, Value)>> {
+    let table = db.begin_read()?.open_table(MCP_DEFINITIONS)?;
+    let mut tools = Vec::new();
+    for entry in table.range((server, Part::Tool.as_str(), "")..)? {
+        let (key, entry) = entry?;
+        let (other, part, name) = key.value();
+        if (other, part) != (server, Part::Tool.as_str()) {
+            break;
+        }
+        let entry: Entry = serde_json::from_slice(entry.value())?;
+        tools.extend(entry.approved.map(|version| (name.to_owned(), version.definition)));
+    }
+    Ok(tools)
+}
+
 /// Approves all the pending definitions chosen by an admin, or none of them if
 /// one is no longer what the admin has read: returns `false`.
 ///
@@ -377,11 +394,30 @@ pub struct Tool {
     pub mirrored: Vec<(String, Vec<String>)>,
 }
 
+/// A tool of a list, once reviewed.
+#[derive(Debug, Clone)]
+pub struct ReviewedTool {
+    pub name: String,
+    /// `None` if it can't be used
+    pub tool: Option<Tool>,
+    pub definition: Value,
+    pub is_approved: bool,
+}
+
 /// Tools currently offered by a server.
 ///
 /// Locked while the list is read again, so that simultaneous calls only do it once.
 #[derive(Default)]
 pub struct Offered(pub tokio::sync::Mutex<Tools>);
+
+impl Offered {
+    /// Frees the memory of an old list, unless it is in use.
+    pub fn free(&self) {
+        if let Ok(mut tools) = self.0.try_lock() {
+            tools.free();
+        }
+    }
+}
 
 #[derive(Default)]
 pub struct Tools {
@@ -389,6 +425,9 @@ pub struct Tools {
     tools: HashMap<String, (Instant, Option<Tool>)>,
     /// Last time that the whole list was read
     complete: Option<Instant>,
+    /// That list, if it is used again. The rights and the approvals are not in it:
+    /// they are checked each time.
+    list: Option<Arc<Vec<ReviewedTool>>>,
 }
 
 impl Tools {
@@ -410,6 +449,26 @@ impl Tools {
     pub fn clear(&mut self) {
         self.tools.clear();
         self.complete = None;
+        self.list = None;
+    }
+
+    /// Replaces everything, and keeps the list.
+    pub fn keep(&mut self, list: &Arc<Vec<ReviewedTool>>) {
+        self.replace(list.iter().map(|tool| (tool.name.clone(), tool.tool.clone())).collect());
+        self.list = Some(list.clone());
+    }
+
+    /// The last list kept, if it is recent.
+    pub fn list(&self) -> Option<Arc<Vec<ReviewedTool>>> {
+        self.complete.filter(|time| time.elapsed() < FRESHNESS)?;
+        self.list.clone()
+    }
+
+    /// Frees the memory of a list that is too old to be used.
+    pub fn free(&mut self) {
+        if self.list().is_none() {
+            self.list = None;
+        }
     }
 
     /// Returns `None` if it is not known whether the tool is still offered, and

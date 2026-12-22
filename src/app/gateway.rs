@@ -549,7 +549,10 @@ impl ProxyHttp for BurgonetGateway {
     async fn request_filter(&self, session: &mut Session, ctx: &mut Self::CTX) -> Result<bool> {
         let path = session.req_header().uri.path().to_owned();
         let location = self.conf.models.iter().find(|m| m.location == path);
-        if location.is_none() && path.starts_with(mcp::PREFIX) {
+        if location.is_none() && self.respond_mcp_metadata(session, &path).await? {
+            return Ok(true);
+        }
+        if location.is_none() && self.mcp.is_path(&path) {
             // Never in the text log
             ctx.keep_response = self.conf.audit.content == Some(ContentMode::Full);
             self.handle_mcp(session, ctx, &path).await?;
@@ -600,7 +603,8 @@ impl ProxyHttp for BurgonetGateway {
         let status = session.response_written().map_or(0, |resp| resp.status.as_u16());
         info!("{} response code: {status}", self.request_summary(session, ctx));
         let path = session.req_header().uri.path();
-        if path == "/" || session.req_header().method == Method::OPTIONS {
+        let is_public = path == "/" || self.mcp_metadata_path(path).is_some();
+        if is_public || session.req_header().method == Method::OPTIONS {
             return;
         }
 

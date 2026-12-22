@@ -4,6 +4,7 @@
 // See the LICENSE file for full license details.
 
 //! Answers of the MCP servers, on their way to the client.
+use super::hub;
 use super::upstream::framing;
 use super::{Exchange, MAX_DURATION, MAX_MESSAGE_BYTES, SESSION_HEADER, Stop, shorten};
 use crate::anonymize::Refusal;
@@ -82,6 +83,7 @@ impl BurgonetGateway {
                 session: Some(own),
                 is_stateless: false,
                 id: Value::Null,
+                hub: None,
                 method: "",
                 target: None,
                 anonymized: None,
@@ -113,6 +115,7 @@ impl BurgonetGateway {
             return Err(Rejection::refusal(405, message::INVALID_REQUEST, refusal, message).into());
         }
         let own = self.mcp_session(headers, server, consumer)?;
+        let _stream = self.open_stream(consumer)?;
         ctx.mcp_trace().method = Some("stream".to_owned());
         let exchange = Exchange {
             request_id: ctx.request_id,
@@ -121,6 +124,7 @@ impl BurgonetGateway {
             session: Some(own),
             is_stateless: false,
             id: Value::Null,
+            hub: None,
             method: "stream",
             target: None,
             anonymized: None,
@@ -239,7 +243,7 @@ impl BurgonetGateway {
             let rejection =
                 Rejection::failure(502, "The response of the MCP server was interrupted");
             ctx.detail = Some(rejection.message.clone());
-            encode(&rejection.body(&exchange.id), &mut out);
+            encode(&rejection.body(exchange.client_id()), &mut out);
         }
         Ok(session.write_response_body(Some(out.into()), true).await?)
     }
@@ -271,7 +275,7 @@ impl BurgonetGateway {
             Some(ServerMessage::Request { id, method, mut params }) => {
                 let is_known = CLIENT_METHODS.contains(&method.as_str()) || method == "ping";
                 // Without session, the servers can't send requests.
-                let own = session.as_ref().filter(|_| is_known);
+                let own = session.as_ref().filter(|_| is_known && exchange.hub.is_none());
                 let Some(own) = own else { return ignore(&format!("request {method:?}")) };
                 if let Err(e) = self.check_content(server, Some(exchange), &mut params).await {
                     return ignore(&format!("request {method:?} refused ({e})"));
@@ -285,6 +289,7 @@ impl BurgonetGateway {
             }
             Some(ServerMessage::Notification { method, mut params }) => {
                 let is_relayed = match method.as_str() {
+                    _ if exchange.hub.is_some() => method == "notifications/progress",
                     "notifications/tools/list_changed" => {
                         let offered = exchange.offered();
                         offered.0.lock().await.clear();
@@ -325,7 +330,7 @@ impl BurgonetGateway {
         exchange: &Exchange<'_>,
         answer: Result<Value, Value>,
     ) -> Value {
-        let id = &exchange.id;
+        let id = exchange.client_id();
         let checked = match answer {
             Ok(result) => {
                 let result = self.check_result(exchange, result).await;
@@ -354,6 +359,10 @@ impl BurgonetGateway {
                 return body;
             }
         };
+        let mut content = content;
+        if let Some(client) = &exchange.hub {
+            client.adapt(kind, &mut content);
+        }
         if kind == "error" {
             // Its message may quote the arguments.
             let code = content["code"].as_i64().unwrap_or_default();
@@ -439,6 +448,9 @@ impl BurgonetGateway {
         if is_stateless {
             match fields.get("resultType").map(|kind| kind.as_str().unwrap_or_default()) {
                 None | Some("complete") => {}
+                Some("input_required") if exchange.hub.is_some() => {
+                    return Err(hub::needs_client(server));
+                }
                 Some("input_required")
                     if matches!(method, "tools/call" | "prompts/get" | "resources/read") =>
                 {

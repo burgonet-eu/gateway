@@ -59,7 +59,7 @@ pub fn authorize(method: &str, path: &str, identity: &Identity) -> Access {
         (_, "GET") if is_page(path) => Access::ReadAll,
         // Their own accounts, whatever the role
         (_, "GET" | "POST" | "DELETE") if path == "/mcp/accounts" => own(),
-        (_, "GET") if path.starts_with(CALLBACK_PATH) => own(),
+        (_, "GET") if path == "/mcp/catalogue" || path.starts_with(CALLBACK_PATH) => own(),
         (Role::Auditor, "GET")
             if usage
                 || audit
@@ -138,6 +138,8 @@ mod tests {
             ("GET", "/mcp/definitions", Access::ReadAll, Access::Deny),
             ("POST", "/mcp/definitions", Access::Deny, Access::Deny),
             ("GET", "/mcp/accounts", own.clone(), own.clone()),
+            ("GET", "/mcp/catalogue", own.clone(), own.clone()),
+            ("POST", "/mcp/catalogue", Access::Deny, Access::Deny),
             ("POST", "/mcp/accounts", own.clone(), own.clone()),
             ("DELETE", "/mcp/accounts", own.clone(), own.clone()),
             ("GET", "/mcp/accounts/callback/mail", own.clone(), own.clone()),

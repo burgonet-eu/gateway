@@ -2,6 +2,8 @@
 //! identity provider, whose tokens are really signed.
 #[path = "auth/accounts.rs"]
 mod accounts;
+#[path = "auth/clients.rs"]
+mod clients;
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as BASE64URL};
 use openssl::{
@@ -173,12 +175,18 @@ impl Provider {
     }
 
     fn id_token(&self, nonce: &str) -> String {
+        self.sign("JWT", json!({"aud": "gw", "nonce": nonce}))
+    }
+
+    /// Token of `bob`, unless other claims are given.
+    fn sign(&self, kind: &str, others: Value) -> String {
         let behaviour = self.behaviour.lock().unwrap();
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
         let mut claims = json!({
-            "iss": self.url, "aud": "gw", "sub": "123", "iat": now, "exp": now + 300,
-            "nonce": nonce, "preferred_username": "bob", "groups": ["staff"],
+            "iss": self.url, "sub": "123", "iat": now, "exp": now + 300,
+            "preferred_username": "bob", "groups": ["staff"],
         });
+        claims.as_object_mut().unwrap().extend(others.as_object().unwrap().clone());
         for (name, value) in behaviour.claims.as_object().unwrap() {
             if value.is_null() {
                 claims.as_object_mut().unwrap().remove(name);
@@ -187,7 +195,7 @@ impl Provider {
             }
         }
         let (kid, key) = &behaviour.signing;
-        let header = json!({"alg": behaviour.alg, "typ": "JWT", "kid": kid});
+        let header = json!({"alg": behaviour.alg, "typ": kind, "kid": kid});
         let [header, claims] = [header, claims].map(|part| BASE64URL.encode(part.to_string()));
         let content = format!("{header}.{claims}");
         let sign = |key: &Key| {

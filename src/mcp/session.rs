@@ -66,6 +66,45 @@ impl Session {
     }
 }
 
+/// Streams of notifications open at the same time by a user. Each one holds a
+/// connection with the server for up to an hour.
+const MAX_STREAMS: usize = 100;
+
+/// Number of streams of each user
+#[derive(Default)]
+pub struct Streams(Mutex<HashMap<String, usize>>);
+
+/// A stream, until it is dropped.
+pub struct Stream<'a> {
+    streams: &'a Streams,
+    user: String,
+}
+
+impl Streams {
+    /// `None` if the user has too many of them.
+    pub fn open(&self, user: &str) -> Option<Stream<'_>> {
+        let mut streams = lock(&self.0);
+        let count = streams.entry(user.to_owned()).or_default();
+        if *count >= MAX_STREAMS {
+            return None;
+        }
+        *count += 1;
+        Some(Stream { streams: self, user: user.to_owned() })
+    }
+}
+
+impl Drop for Stream<'_> {
+    fn drop(&mut self) {
+        let mut streams = lock(&self.streams.0);
+        if let Some(count) = streams.get_mut(&self.user) {
+            *count -= 1;
+            if *count == 0 {
+                streams.remove(&self.user);
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Sessions(Mutex<HashMap<String, (Instant, Arc<Session>)>>);
 
@@ -158,6 +197,19 @@ mod tests {
         assert!(sessions.find(&id, "alice", "jira").is_some());
         sessions.close(&id);
         assert!(sessions.find(&id, "alice", "jira").is_none());
+    }
+
+    #[test]
+    fn streams_are_limited_by_user() {
+        let streams = Streams::default();
+        let mut open: Vec<_> = (0..MAX_STREAMS).map(|_| streams.open("alice").unwrap()).collect();
+        assert!(streams.open("alice").is_none());
+        assert!(streams.open("bob").is_some());
+        open.pop();
+        open.push(streams.open("alice").unwrap());
+        assert!(streams.open("alice").is_none());
+        drop(open);
+        assert!(lock(&streams.0).is_empty());
     }
 
     #[test]

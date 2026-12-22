@@ -52,7 +52,7 @@ sequenceDiagram
 | File in `src/app` | |
 |------|---|
 | `gateway.rs` | Path of a request: authentication, choice of the model, checks, fallback |
-| `mcp.rs`, `mcp/` | Same path for the MCP servers: checks of the requests, exchanges with the servers, checks of the answers |
+| `mcp.rs`, `mcp/` | Same path for the MCP servers: login of the clients, checks of the requests, exchanges with the servers, checks of the answers. `hub.rs` gathers all the servers, and calls them through this path |
 | `admin.rs`, `admin/` | Admin service: API and web pages |
 | `upstream.rs` | Connections and requests to the providers |
 | `relay.rs` | Response to the client, streamed or not |

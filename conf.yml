@@ -25,7 +25,7 @@ audit:
   #directory: audit          # next to db_filepath by default
   #max_body_size: 65536      # only the start and the end of larger bodies are kept
 
-# Remote MCP servers, at /mcp/<name>. See docs/mcp.md
+# Remote MCP servers, all at /mcp and each one at /mcp/<name>. See docs/mcp.md
 #mcp_servers:
 #  - name: tickets
 #    url: "https://tickets.example.com/mcp"
@@ -62,6 +62,12 @@ audit:
 #      - allow: "search"
 #mcp_accounts:
 #  encryption_key: "$MCP_ACCOUNTS_KEY"  # openssl rand -base64 32
+# Login of the MCP clients with the identity provider of admin_auth
+#mcp_auth:
+#  public_url: "https://burgonet.example.com"  # of the gateway
+#  client_id: "mcp-clients"           # registered for the users, shown in the catalogue
+#  scopes: [mcp]                      # that the clients have to ask for
+#  #audiences: ["<application-id>"]   # accepted besides the URL, needed by Entra ID
 # Web pages that can use the MCP servers
 #mcp_allowed_origins: ["https://chat.example.com"]
 

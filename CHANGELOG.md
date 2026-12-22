@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.7.0] - 2026-12-22
+
+⚠️ Upgrade notes
+- The configurations of versions 0.5 and 0.6 work as they are. **If there are MCP servers, `/mcp` now gathers their tools**, unless it is one of your own locations: users get there what they already had at `/mcp/<name>`, nothing more.
+- A user can have 100 streams of notifications open at the same time, the next ones are refused with a 429.
+
+✨ New Features
+- One address for all the MCP servers: `/mcp` gives the tools of all those that a user can use, with the rights, approvals, quotas, protections and audit of each server. Clients of any supported revision can use all of them. A server that is down doesn't hide the others, and the user is told what is missing. See [docs/mcp.md](docs/mcp.md#all-the-servers-at-one-address)
+- `mcp_auth`: MCP clients log in with your identity provider, instead of a token of the gateway. The gateway is an OAuth 2.1 protected resource, and only accepts the tokens made for it. See [docs/mcp.md](docs/mcp.md#login-of-the-clients)
+- *Catalogue* page: each user sees the MCP servers and tools that they can use, the accounts to link, and how to configure a client
+
 ## [0.6.0] - 2026-12-22
 
 ⚠️ Upgrade notes

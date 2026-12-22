@@ -15,7 +15,7 @@ providing centralized control over model access, usage tracking, and security po
 - 🎯 **Quota Management**: Set token and request quotas per model, for each user or shared by a group
 - 🧭 **Model Control**: Restrict the models that requests can name
 - 🔀 **Unified API**: All the providers behind one OpenAI-compatible API, with streaming
-- 🧰 **MCP Gateway**: Give access to remote MCP servers, with rights per tool and group, the approval of new or changed tools, personal accounts (OAuth), and the protection of personal data
+- 🧰 **MCP Gateway**: Give access to remote MCP servers at one address, with the login of your company, a catalogue for the users, rights per tool and group, the approval of new or changed tools, personal accounts (OAuth), and the protection of personal data
 - 🛟 **Fallback**: Other models answer when a provider is down or overloaded
 - 💶 **Budgets**: Set the prices of the models, and limit what users and groups spend
 - 📊 **Usage Monitoring**: Real-time usage tracking and analytics

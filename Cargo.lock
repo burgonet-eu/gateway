@@ -274,7 +274,7 @@ checksum = "87a0cf66fd1eb2fb7b822cb78370d82303750809bc6ba855f3f58e517d3238db"
 
 [[package]]
 name = "burgonet-gw"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -283,6 +283,7 @@ dependencies = [
  "chrono",
  "env_logger",
  "flate2",
+ "futures-util",
  "hmac 0.13.0",
  "http",
  "ipnet",
