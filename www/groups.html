@@ -37,13 +37,14 @@
         button { padding: 5px 15px; margin-right: 10px; }
         .error { color: red; margin-top: 10px; }
     </style>
+    <script src="auth.js"></script>
 </head>
 <body>
     <div class="navbar">
         <img src="logo.png" alt="Burgonet Gateway Logo">
         <a href="index.html">Home</a>
         <a href="tokens.html">Tokens</a>
-        <a href="groups.html">Groups</a>
+        <a href="groups.html" data-roles="admin auditor">Groups</a>
         <a href="usage.html">Usage</a>
     </div>
     <div class="content">
@@ -63,6 +64,7 @@
             <tbody></tbody>
         </table>
 
+        <div data-roles="admin">
         <h2>Set the Groups of a User</h2>
         <div class="form-group">
             <label for="user">User:</label>
@@ -73,11 +75,13 @@
             <input type="text" id="groups" placeholder="it, hr">
         </div>
         <button id="save">Save</button>
+        </div>
         <div id="error-message" class="error"></div>
     </div>
 
     <script>
         const field = id => document.getElementById(id);
+        let canEdit;
 
         function showError(message) {
             field('error-message').textContent = message;
@@ -122,6 +126,9 @@
                 row.insertCell().textContent = user;
                 row.insertCell().textContent = groups.join(', ');
                 const actions = row.insertCell();
+                if (!canEdit) {
+                    continue;
+                }
                 addButton(actions, 'Edit', () => {
                     field('user').value = user;
                     field('groups').value = groups.join(', ');
@@ -144,7 +151,9 @@
             field('user').value = field('groups').value = '';
         });
 
-        run(() => {});
+        run(async () => {
+            canEdit = (await window.auth).role === 'admin';
+        });
     </script>
 </body>
 </html>

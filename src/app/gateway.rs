@@ -3,6 +3,7 @@
 // This software is provided under the Commons Clause License Condition v1.0.
 // See the LICENSE file for full license details.
 
+use crate::auth::is_trusted_peer;
 use crate::config::{ModelConfig, ServerConf, split_list};
 use crate::groups::Consumer;
 use crate::model_access::{Refusal, check_requested_models};
@@ -92,6 +93,10 @@ impl BurgonetGateway {
 
         if let Some(token) = header_value("Authorization").and_then(|v| v.strip_prefix("Bearer ")) {
             return tokens::find_user(&self.db, token, chrono::Utc::now());
+        }
+        let peer = session.client_addr().and_then(|a| a.as_inet()).map(|a| a.ip());
+        if !is_trusted_peer(self.conf.trusted_proxies.as_deref(), peer) {
+            return Ok(None);
         }
         Ok(self
             .conf

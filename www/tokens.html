@@ -3,6 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <title>Token Management</title>
+    <script src="auth.js"></script>
     <style>
         body { font-family: Arial, sans-serif; margin: 0; }
         .navbar {
@@ -43,7 +44,7 @@
         <img src="logo.png" alt="Burgonet Gateway Logo">
         <a href="index.html">Home</a>
         <a href="tokens.html">Tokens</a>
-        <a href="groups.html">Groups</a>
+        <a href="groups.html" data-roles="admin auditor">Groups</a>
         <a href="usage.html">Usage</a>
     </div>
     <div class="content">
@@ -63,6 +64,7 @@
             <tbody></tbody>
         </table>
 
+        <div data-roles="admin user">
         <h2>Add New Token</h2>
         <p>Copy the token before adding it: only its hash is stored, it can't be displayed again.</p>
         <div class="form-group">
@@ -79,11 +81,13 @@
             <input type="datetime-local" id="expires">
         </div>
         <button id="add">Add Token</button>
+        </div>
         <div id="error-message" class="error"></div>
     </div>
 
     <script>
         const field = id => document.getElementById(id);
+        let role;
 
         function showError(message) {
             field('error-message').textContent = message;
@@ -138,7 +142,7 @@
                         run(() => request('DELETE', { ids: [token.id] }));
                     }
                 };
-                row.insertCell().append(button);
+                row.insertCell().append(role === 'auditor' ? '' : button);
             }
         }
 
@@ -158,12 +162,19 @@
                 tokens: { [token]: user },
                 expires_at: expires ? new Date(expires).toISOString() : null
             });
-            for (const id of ['token', 'user', 'expires']) {
+            for (const id of role === 'user' ? ['token', 'expires'] : ['token', 'user', 'expires']) {
                 field(id).value = '';
             }
         });
 
-        run(() => {});
+        run(async () => {
+            const state = await window.auth;
+            role = state.role;
+            if (role === 'user') {
+                field('user').value = state.user;
+                field('user').readOnly = true;
+            }
+        });
     </script>
 </body>
 </html>

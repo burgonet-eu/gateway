@@ -6,6 +6,7 @@ nav:
   - User Guide:
     - Use Cases: use-cases.md
     - Configuration: configuration.md
+    - Authentication: authentication.md
     - API Reference: api-reference.md
     - Chat Interface: chat-interface.md
   - Technical Documentation:

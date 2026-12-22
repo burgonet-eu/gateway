@@ -22,6 +22,27 @@ trust_header_authentication:
     - Tailscale-User-Login
     - Cf-Access-Authenticated-User-Email
     - X-Forwarded-Email
+# Only accept these headers from your proxies. Otherwise any client can impersonate a user.
+#trusted_proxies:
+#    - 127.0.0.1
+#    - 10.0.0.0/8
+
+# Protects the admin service, required if admin_host is not a loopback address.
+# See docs/authentication.md
+#admin_auth:
+#  secret: "$BURGONET_ADMIN_SECRET"   # at least 32 characters: openssl rand -hex 32
+#  public_url: "https://burgonet-admin.example.com"
+#  session_minutes: 480
+#  oidc:
+#    issuer: "https://keycloak.example.com/realms/my-realm"
+#    client_id: "burgonet"
+#    client_secret: "$OIDC_CLIENT_SECRET"
+#    username_claim: preferred_username
+#    roles_claim: groups
+#    roles:
+#      admin: [burgonet-admins]
+#      auditor: [security-team]
+#      user: ["*"]                     # every account of the identity provider
 
 models:
   - location: "/echo"

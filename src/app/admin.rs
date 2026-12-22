@@ -4,6 +4,7 @@
 // See the LICENSE file for full license details.
 
 use super::http_util::{json_error, json_response, read_body, static_asset};
+use crate::auth::{Access, AdminAuth, protect};
 use crate::db::{GROUPS, MODEL_USAGE, TOKENS, USAGE};
 use crate::{groups, tokens};
 use anyhow::Result;
@@ -17,6 +18,7 @@ use prometheus::{IntCounter, register_int_counter};
 use redb::{Database, ReadableDatabase, ReadableTable};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use std::ops::ControlFlow;
 use std::sync::{Arc, LazyLock};
 
 static REQ_COUNTER: LazyLock<IntCounter> =
@@ -26,6 +28,7 @@ const MIN_TOKEN_LENGTH: usize = 32;
 
 pub struct HttpAdminApp {
     pub db: Arc<Database>,
+    pub auth: AdminAuth,
 }
 
 #[derive(Deserialize)]
@@ -92,18 +95,26 @@ fn usage_prefix(path: &str) -> Option<&'static str> {
 impl ServeHttp for HttpAdminApp {
     async fn response(&self, session: &mut ServerSession) -> Response<Vec<u8>> {
         REQ_COUNTER.inc();
+        protect(match self.auth.check(session).await {
+            ControlFlow::Continue(access) => self.route(session, &access).await,
+            ControlFlow::Break(response) => response,
+        })
+    }
+}
 
+impl HttpAdminApp {
+    async fn route(&self, session: &mut ServerSession, access: &Access) -> Response<Vec<u8>> {
         let method = session.req_header().method.clone();
         let path = session.req_header().uri.path().to_owned();
 
         let result = match (method.as_str(), path.as_str()) {
-            ("GET", "/tokens") => self.list_tokens(),
+            ("GET", "/tokens") => self.list_tokens(access),
             ("POST", "/tokens") => match read_body(session).await {
-                Ok(body) => self.create_tokens(&body),
+                Ok(body) => self.create_tokens(&body, access),
                 Err(response) => return response,
             },
             ("DELETE", "/tokens") => match read_body(session).await {
-                Ok(body) => self.delete_tokens(&body),
+                Ok(body) => self.delete_tokens(&body, access),
                 Err(response) => return response,
             },
             ("GET", "/groups") => self.list_groups(),
@@ -117,9 +128,9 @@ impl ServeHttp for HttpAdminApp {
             },
             ("GET", path) => {
                 if let Some(prefix) = path.strip_suffix("/models").and_then(usage_prefix) {
-                    self.list_model_usage(prefix)
+                    self.list_model_usage(prefix, access)
                 } else if let Some(prefix) = usage_prefix(path) {
-                    self.list_usage(prefix)
+                    self.list_usage(prefix, access)
                 } else {
                     let name = if path == "/" { "index.html" } else { &path[1..] };
                     Ok(static_asset(name)
@@ -134,19 +145,25 @@ impl ServeHttp for HttpAdminApp {
             json_error(StatusCode::INTERNAL_SERVER_ERROR, "Internal server error")
         })
     }
-}
 
-impl HttpAdminApp {
-    fn list_tokens(&self) -> Result<Response<Vec<u8>>> {
-        Ok(json_response(StatusCode::OK, &tokens::list(&self.db)?))
+    fn list_tokens(&self, access: &Access) -> Result<Response<Vec<u8>>> {
+        let mut tokens = tokens::list(&self.db)?;
+        tokens.retain(|token| access.allows_user(&token.user));
+        Ok(json_response(StatusCode::OK, &tokens))
     }
 
-    fn create_tokens(&self, body: &[u8]) -> Result<Response<Vec<u8>>> {
+    fn create_tokens(&self, body: &[u8], access: &Access) -> Result<Response<Vec<u8>>> {
         let Ok(NewTokens { tokens, expires_at }) = serde_json::from_slice(body) else {
             return Ok(bad_request("Invalid JSON"));
         };
         if tokens.keys().any(|token| token.len() < MIN_TOKEN_LENGTH) {
             return Ok(bad_request("Token is too short"));
+        }
+        if !tokens.values().all(|user| access.allows_user(user)) {
+            return Ok(json_error(
+                StatusCode::FORBIDDEN,
+                "Tokens can only be created for yourself",
+            ));
         }
         let now = Utc::now().timestamp();
         let expires = match expires_at.map(|date| DateTime::parse_from_rfc3339(&date)) {
@@ -161,17 +178,25 @@ impl HttpAdminApp {
         {
             let mut table = txn.open_table(TOKENS)?;
             for (token, user) in &tokens {
-                let token = tokens::insert(&mut table, token, user, Some(now), expires)?;
-                info!("Token {} created for user {user}", token.id);
-                created.push(token);
+                // Inserting an existing token would take it from its user.
+                let owned = table
+                    .get(&tokens::hash(token))?
+                    .is_none_or(|record| access.allows_user(record.value().2));
+                if !owned {
+                    return Ok(json_error(StatusCode::FORBIDDEN, "Token can't be used"));
+                }
+                created.push(tokens::insert(&mut table, token, user, Some(now), expires)?);
             }
         }
         txn.commit()?;
+        for token in &created {
+            info!("Token {} created for user {}", token.id, token.user);
+        }
         let body = serde_json::json!({"status": "ok", "tokens": created});
         Ok(json_response(StatusCode::OK, &body))
     }
 
-    fn delete_tokens(&self, body: &[u8]) -> Result<Response<Vec<u8>>> {
+    fn delete_tokens(&self, body: &[u8], access: &Access) -> Result<Response<Vec<u8>>> {
         let deleted = match serde_json::from_slice(body) {
             Ok(DeletedTokens { ids: None, tokens: None }) | Err(_) => {
                 return Ok(bad_request("Invalid JSON"));
@@ -184,14 +209,17 @@ impl HttpAdminApp {
         {
             let mut table = txn.open_table(TOKENS)?;
             for token in deleted.tokens.unwrap_or_default() {
-                if let Some(record) = table.remove(&tokens::hash(&token))? {
+                let hash = tokens::hash(&token);
+                let owned =
+                    table.get(&hash)?.is_some_and(|record| access.allows_user(record.value().2));
+                if owned && let Some(record) = table.remove(&hash)? {
                     let (id, _, user, ..) = record.value();
                     info!("Token {id} of user {user} removed");
                 }
             }
             if !ids.is_empty() {
                 table.retain(|_, (id, _, user, ..)| {
-                    let removed = ids.contains(id);
+                    let removed = ids.contains(id) && access.allows_user(user);
                     if removed {
                         info!("Token {id} of user {user} removed");
                     }
@@ -252,7 +280,7 @@ impl HttpAdminApp {
         Ok(ok())
     }
 
-    fn list_model_usage(&self, prefix: &str) -> Result<Response<Vec<u8>>> {
+    fn list_model_usage(&self, prefix: &str, access: &Access) -> Result<Response<Vec<u8>>> {
         let table = self.db.begin_read()?.open_table(MODEL_USAGE)?;
         let mut usage = Vec::new();
         for entry in table.iter()? {
@@ -260,6 +288,7 @@ impl HttpAdminApp {
             let (bucket, kind, name, model) = key.value();
             if let Some((period, time)) = bucket.split_once(':')
                 && bucket.starts_with(prefix)
+                && access.allows_counter(kind, name)
             {
                 let (input_tokens, output_tokens) = tokens.value();
                 usage.push(ModelUsage {
@@ -276,12 +305,12 @@ impl HttpAdminApp {
         Ok(json_response(StatusCode::OK, &usage))
     }
 
-    fn list_usage(&self, prefix: &str) -> Result<Response<Vec<u8>>> {
+    fn list_usage(&self, prefix: &str, access: &Access) -> Result<Response<Vec<u8>>> {
         let table = self.db.begin_read()?.open_table(USAGE)?;
         let mut usage = Vec::new();
         for entry in table.iter()? {
             let (key, tokens) = entry?;
-            if key.value().starts_with(prefix) {
+            if key.value().starts_with(prefix) && access.allows_usage(key.value()) {
                 usage.push(HashMap::from([(key.value().to_owned(), tokens.value())]));
             }
         }

@@ -7,14 +7,23 @@
 - **Quotas are now counted per model** (`model_name`) instead of all models together. The previous usage can't be attributed to a model: the quotas of the current periods start again from zero. `/usage` still returns the previous and new totals per user.
 - **Tokens are hashed on first start.** The previous database, which contains them in plaintext, is kept as `<db_filepath>.plaintext-tokens.bak`: delete it, and any `.v2.bak`, once you have checked that the tokens work. After a downgrade to 0.2, tokens have to be created again or this backup restored. The migration replaces the database file: its directory must be writable, a file mounted alone in a container can't be migrated.
 - `GET /tokens` no longer returns the tokens but `[{"id", "prefix", "user", "created_at", "expires_at"}]`. `POST` and `DELETE` still accept the previous format.
+- **The gateway refuses to start if `admin_host` is not a loopback address and `admin_auth` is not configured.**
+- Set `trusted_proxies` if you use `trust_header_authentication`: otherwise any client that reaches the gateway can impersonate a user
 
 ✨ New Features
+- Login to the admin service with OpenID Connect (Keycloak, Entra ID, Google, Authentik) or an admin secret, also accepted as a Bearer token by the admin API
+- Admin, auditor and user roles, given by a claim of the identity provider. Users manage their own tokens and see their own usage
+- `trusted_proxies`: addresses allowed to send the trusted authentication headers
 - Group management: `/groups` in the admin API, and a page in the web UI
 - `allowed_models` restricts the models that requests can name, including in the `fallbacks` and `tools` of Anthropic and the `models` of OpenRouter
 - Quotas shared by the members of a `group`
 - Usage by model, for users and groups: `/usage/models`, `/usage/<period>/models` and the web UI
 - Anthropic provider: `anthropic` parser
 - Tokens can expire, and are deleted by id
+
+🔒 Security
+- Sessions with expiry and logout, protection against CSRF and clickjacking
+- Cross-site requests to the admin service are refused, even without authentication
 
 🐛 Fixes
 - The `x-api-key` and `Origin` headers of the users are no longer sent to the providers

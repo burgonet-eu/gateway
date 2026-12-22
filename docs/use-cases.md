@@ -15,7 +15,7 @@ Let's consider an organization with three departments:
 | Finance    | Self-hosted only | No external models |
 | HR         | All models   | Unlimited budget |
 
-![overview](images/overview.png)
+![overview](images/overview.svg)
 
 
 
