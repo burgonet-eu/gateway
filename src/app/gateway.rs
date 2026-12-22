@@ -123,12 +123,12 @@ pub struct BurgonetGateway {
     pub audit: Arc<Audit>,
     /// By location
     pub anonymizers: HashMap<String, Policy>,
-    pub mcp: Mcp,
+    pub mcp: Arc<Mcp>,
     pub connector: Connector,
 }
 
 pub struct GatewayContext {
-    request_id: Uuid,
+    pub request_id: Uuid,
     time: chrono::DateTime<chrono::Utc>,
     start: Instant,
     pub consumer: Option<Consumer>,
@@ -143,7 +143,7 @@ pub struct GatewayContext {
     pub request_body: Bytes,
     /// For the audit: what the provider answered.
     response_body: Vec<u8>,
-    anonymized: bool,
+    pub anonymized: bool,
     keep_response: bool,
     pub tally: Tally,
     /// Set for the requests to the MCP servers.

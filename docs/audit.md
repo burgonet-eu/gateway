@@ -31,15 +31,15 @@ Changing `content` doesn't change the records already stored.
 |-------|-------------|
 | `id` | Order of the records. It is also the end of the request, in microseconds |
 | `time` | End of the request, in UTC. Subtract `duration_ms` to get its start |
-| `event` | `request`, or `audit_search`, `audit_export`, `audit_verify` when somebody reads the audit. For the [MCP servers](mcp.md): `mcp_request`, `mcp_definition` for a new or changed definition, `mcp_approval` and `mcp_removal` |
+| `event` | `request`, or `audit_search`, `audit_export`, `audit_verify` when somebody reads the audit. For the [MCP servers](mcp.md): `mcp_request`, `mcp_definition` for a new or changed definition, `mcp_approval` and `mcp_removal`, `mcp_link` and `mcp_unlink` for the personal accounts, `mcp_suspicious` for a suspicious content |
 | `request_id` | Id of the request in the logs |
 | `user`, `groups` | Absent if the user is not known |
 | `client` | Address of the client, or of the last proxy |
 | `location` | Location of the model |
 | `requested_model`, `model` | Model named by the request, and model used |
-| `server`, `method`, `target` | For the MCP servers: name of the server, method of the protocol, and name of the tool or prompt, or URI of the resource |
+| `server`, `method`, `target` | For the MCP servers: name of the server, method of the protocol, and name of the tool or prompt, or URI of the resource. For `mcp_link` and `mcp_unlink`, `target` is the owner of the account |
 | `status` | HTTP status sent to the client |
-| `refusal` | Why the gateway refused the request: `authentication`, `location`, `group`, `rate_limit`, `token_limit`, `quota`, `model`, `invalid_body`, `blacklist`, `pii` or `check_unavailable`. For the MCP servers, also `origin`, `session`, `method`, `access` (not allowed, or doesn't exist) and `approval`. `token_limit` is a quota of tokens, `quota` a quota of cost. Absent for the errors of the provider: use `status` |
+| `refusal` | Why the gateway refused the request: `authentication`, `location`, `group`, `rate_limit`, `token_limit`, `quota`, `model`, `invalid_body`, `blacklist`, `pii` or `check_unavailable`. For the MCP servers, also `origin`, `session`, `method`, `access` (not allowed, or doesn't exist), `approval`, `account` (not linked, or no longer valid), `arguments` and `suspicious`. `token_limit` is a quota of tokens, `quota` a quota of cost. Absent for the errors of the provider: use `status` |
 | `detail` | Detail of the refusal or failure, or parameters of a search in the audit |
 | `input_tokens`, `output_tokens`, `cost` | `cost` is in the `currency` of the configuration, absent if the model has no `prices` |
 | `duration_ms` | |

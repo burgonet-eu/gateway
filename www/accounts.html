@@ -1,0 +1,206 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="UTF-8">
+    <title>MCP accounts</title>
+    <style>
+        body { font-family: Arial, sans-serif; margin: 0; }
+        .navbar {
+            display: flex;
+            align-items: center;
+            padding: 10px 20px;
+            background-color: #f8f9fa;
+            border-bottom: 1px solid #dee2e6;
+        }
+        .navbar img {
+            height: 40px;
+            margin-right: 20px;
+        }
+        .navbar a {
+            text-decoration: none;
+            color: #007bff;
+            font-weight: bold;
+            margin-right: 20px;
+        }
+        .navbar a:hover {
+            text-decoration: underline;
+        }
+        .content {
+            padding: 20px;
+        }
+        table { border-collapse: collapse; margin: 20px 0; font-size: 14px; }
+        th, td { border: 1px solid #ddd; padding: 6px 8px; text-align: left; }
+        th { background-color: #f2f2f2; }
+        button { padding: 5px 15px; }
+        .error { color: red; }
+    </style>
+    <script src="auth.js"></script>
+</head>
+<body>
+    <div class="navbar">
+        <img src="logo.png" alt="Burgonet Gateway Logo">
+        <a href="index.html">Home</a>
+        <a href="tokens.html">Tokens</a>
+        <a href="groups.html" data-roles="admin auditor">Groups</a>
+        <a href="usage.html">Usage</a>
+        <a href="mcp.html" data-roles="admin auditor">MCP</a>
+        <a href="accounts.html">Accounts</a>
+        <a href="audit.html" data-roles="admin auditor">Audit</a>
+    </div>
+    <div class="content">
+        <h1>MCP accounts</h1>
+        <p>Some MCP servers are used with your own account. The gateway acts there with the rights
+            that you give to it, only for you. It never shows the tokens that it gets.</p>
+        <p id="message" role="status"></p>
+
+        <h2>My accounts</h2>
+        <table id="own" hidden>
+            <thead>
+                <tr>
+                    <th>Server</th>
+                    <th>State</th>
+                    <th>Provider</th>
+                    <th>Rights</th>
+                    <th>Linked (UTC)</th>
+                    <th></th>
+                </tr>
+            </thead>
+            <tbody></tbody>
+        </table>
+
+        <div data-roles="admin auditor" hidden>
+            <h2>All the accounts</h2>
+            <table id="all">
+                <thead>
+                    <tr>
+                        <th>User</th>
+                        <th>Server</th>
+                        <th>State</th>
+                        <th>Provider</th>
+                        <th>Rights</th>
+                        <th>Linked (UTC)</th>
+                        <th></th>
+                    </tr>
+                </thead>
+                <tbody></tbody>
+            </table>
+        </div>
+    </div>
+    <script>
+        // Rights and providers are named by third parties: only insert them with textContent.
+        const element = id => document.getElementById(id);
+        const STATES = {
+            not_linked: 'not linked',
+            linked: 'linked',
+            missing_scopes: 'linked, the server needs more rights',
+            expired: 'has to be linked again'
+        };
+        const RESULTS = {
+            linked: ['The account is linked.', false],
+            denied: ['The provider says that the access was refused.', true],
+            expired: ['This link has expired, or was started in another session. Try again.', true],
+            failed: ['The account is not linked: the log of the gateway says why.', true]
+        };
+
+        function showMessage(text, isError = false) {
+            element('message').textContent = text;
+            element('message').className = isError ? 'error' : '';
+        }
+
+        async function request(method, path, body) {
+            const response = await fetch(path, {
+                method,
+                headers: { 'Content-Type': 'application/json' },
+                body: body && JSON.stringify(body)
+            });
+            const data = await response.json();
+            if (!response.ok) {
+                throw new Error(data.error);
+            }
+            return data;
+        }
+
+        async function run(action) {
+            try {
+                await action();
+            } catch (error) {
+                showMessage(error.message, true);
+            }
+        }
+
+        function addButton(parent, text, action) {
+            const button = document.createElement('button');
+            button.textContent = text;
+            button.onclick = () => run(action);
+            parent.append(button, ' ');
+        }
+
+        async function link(server) {
+            const { redirect } = await request('POST', '/mcp/accounts', { server });
+            location.assign(redirect);
+        }
+
+        async function unlink(path, account, question) {
+            if (!confirm(question)) {
+                return;
+            }
+            const { revoked } = await request('DELETE', path, account);
+            await load();
+            showMessage(revoked
+                ? 'The account is unlinked, and its tokens are revoked.'
+                : 'The gateway has deleted the tokens, but the provider has not confirmed ' +
+                    'that they are revoked: remove the access there too.', !revoked);
+        }
+
+        /** Adds an account to a table, and returns the cell of its buttons. */
+        function addRow(table, row, values) {
+            const line = element(table).tBodies[0].insertRow();
+            const rights = (row.scopes ?? []).join(' ');
+            const missing = (row.missing_scopes ?? []).join(' ');
+            for (const value of [...values, row.server, STATES[row.status], row.issuer ?? '',
+                missing ? `${rights} (needs: ${missing})` : rights, row.linked_at ?? '']) {
+                line.insertCell().textContent = value;
+            }
+            return line.insertCell();
+        }
+
+        async function load() {
+            const { role } = await window.auth;
+            const own = await request('GET', '/mcp/accounts');
+            const canSeeAll = ['admin', 'auditor'].includes(role);
+            const all = canSeeAll ? await request('GET', '/mcp/accounts/all') : [];
+            element('own').tBodies[0].replaceChildren();
+            element('own').hidden = !own.length;
+            for (const row of own) {
+                const actions = addRow('own', row, []);
+                if (row.status !== 'linked') {
+                    addButton(actions, 'Link', () => link(row.server));
+                }
+                if (row.status !== 'not_linked') {
+                    addButton(actions, 'Unlink', () => unlink('/mcp/accounts',
+                        { server: row.server }, `Unlink your account on ${row.server}?`));
+                }
+            }
+            element('all').tBodies[0].replaceChildren();
+            for (const row of all) {
+                const actions = addRow('all', row, [row.user]);
+                if (role === 'admin') {
+                    addButton(actions, 'Revoke', () => unlink('/mcp/accounts/all',
+                        { server: row.server, user: row.user },
+                        `Revoke the account of ${row.user} on ${row.server}?`));
+                }
+            }
+            showMessage(own.length ? '' : 'No MCP server needs your own account.');
+        }
+
+        run(async () => {
+            const result = RESULTS[new URLSearchParams(location.search).get('result')];
+            history.replaceState(null, '', location.pathname);
+            await load();
+            if (result) {
+                showMessage(...result);
+            }
+        });
+    </script>
+</body>
+</html>

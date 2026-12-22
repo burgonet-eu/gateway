@@ -5,8 +5,8 @@
 
 //! JSON-RPC messages of the clients, read strictly: the server must understand
 //! the same thing as the gateway.
-use crate::audit;
 use crate::rate_limit::LimitExceeded;
+use crate::{anonymize, audit};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use http::HeaderMap;
 use serde_json::{Map, Value, json};
@@ -31,6 +31,7 @@ const HEADER_MISMATCH: i64 = -32020;
 const UNSUPPORTED_VERSION: i64 = -32022;
 /// Outside of the codes reserved by JSON-RPC, as the specification asks.
 const LIMIT_EXCEEDED: i64 = 429;
+const ACCOUNT_REQUIRED: i64 = 401;
 
 /// A message that is not relayed, and what its sender is told.
 #[derive(Debug)]
@@ -74,6 +75,16 @@ impl Rejection {
         Self { detail, ..Self::refusal(200, INVALID_PARAMS, reason, &message) }
     }
 
+    /// The user has to do something with their account, in the page `url`.
+    /// Not a 401: the client would think that its own token is refused.
+    pub fn account(server: &str, what: &str, url: &str) -> Self {
+        let message = format!("Your account on {server} {what}. Open {url} to link it");
+        let detail = Some(format!("The account of the user {what}"));
+        let data = Some(Box::new(json!({"url": url})));
+        let refusal = Self::refusal(200, ACCOUNT_REQUIRED, audit::Refusal::Account, &message);
+        Self { detail, data, ..refusal }
+    }
+
     pub fn detail(&self) -> &str {
         self.detail.as_deref().unwrap_or(&self.message)
     }
@@ -96,6 +107,18 @@ impl From<LimitExceeded> for Rejection {
     fn from(LimitExceeded { limit, reset_seconds }: LimitExceeded) -> Self {
         let message = format!("Limit exceeded: {limit} calls in {reset_seconds} seconds");
         Self::refusal(200, LIMIT_EXCEEDED, audit::Refusal::RateLimit, &message)
+    }
+}
+
+impl From<anonymize::Refusal> for Rejection {
+    fn from(refusal: anonymize::Refusal) -> Self {
+        let message = refusal.to_string();
+        // As a refused tool, so that the client shows it.
+        let (status, reason) = match refusal {
+            anonymize::Refusal::Unavailable => (503, audit::Refusal::CheckUnavailable),
+            _ => (200, audit::Refusal::Pii),
+        };
+        Self::refusal(status, INVALID_PARAMS, reason, &message)
     }
 }
 
@@ -132,7 +155,7 @@ fn fold(name: &str) -> String {
 }
 
 /// Refuses the names that some servers would take for one of `known`.
-fn check_names(object: &Map<String, Value>, known: &[&str]) -> Result<(), Rejection> {
+pub fn check_names(object: &Map<String, Value>, known: &[&str]) -> Result<(), Rejection> {
     let lookalike = object.keys().find(|key| {
         !known.contains(&key.as_str()) && known.iter().any(|name| fold(name) == fold(key))
     });

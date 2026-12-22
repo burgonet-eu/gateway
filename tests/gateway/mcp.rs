@@ -1,5 +1,8 @@
 //! MCP servers behind the gateway, with a mock server for each revision of the
 //! protocol.
+#[path = "mcp_data.rs"]
+mod data;
+
 use super::*;
 
 const ALICE: &str = "your_token_here";
@@ -28,6 +31,10 @@ struct Server {
     port: u16,
     tools: Mutex<Vec<Value>>,
     calls: Mutex<Vec<Call>>,
+    /// What the tool `new` answers: a status and a body.
+    reply: Mutex<(u16, Value)>,
+    /// First messages of the tool `stream`
+    events: Mutex<Vec<Value>>,
     /// Lets the streams go on after their first messages.
     released: AtomicBool,
     /// The gateway has closed the connection during a stream.
@@ -51,6 +58,8 @@ impl Server {
             port: listener.local_addr().unwrap().port(),
             tools: Mutex::new(tools),
             calls: Mutex::default(),
+            reply: Mutex::default(),
+            events: Mutex::default(),
             released: AtomicBool::new(false),
             abandoned: AtomicBool::new(false),
         });
@@ -183,6 +192,12 @@ impl Server {
             }
             "tools/call" => match params["name"].as_str().unwrap() {
                 "stream" => return self.stream(stream, call),
+                "new" => {
+                    let (status, mut body) = self.reply.lock().unwrap().clone();
+                    body["jsonrpc"] = json!("2.0");
+                    body["id"] = id.clone();
+                    return send(status, JSON, &body.to_string());
+                }
                 "ask" if params.get("requestState").is_none() => json!({
                     "resultType": "input_required", "requestState": "step.1",
                     "inputRequests": {"a": {"method": "elicitation/create", "params": {}}}}),
@@ -221,6 +236,9 @@ impl Server {
         let mut send = |message: Value| write!(stream, "data: {message}\n\n");
         let notification = |method: &str, params: Value| json!({"jsonrpc": "2.0", "method": format!("notifications/{method}"), "params": params});
         let request = |id: i64, method: &str| json!({"jsonrpc": "2.0", "id": id, "method": method, "params": {}});
+        for event in &*self.events.lock().unwrap() {
+            send(event.clone())?;
+        }
         send(json!({"jsonrpc": "2.0", "id": "other", "result": {"text": "of another user"}}))?;
         send(notification("unknown", json!({})))?;
         send(notification("resources/updated", json!({"uri": "file:///private/a"})))?;

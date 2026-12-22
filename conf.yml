@@ -43,6 +43,25 @@ audit:
 #      - max_calls: {minute: 60}
 #      - tools: "create_*"
 #        max_calls: {minute: 5}
+#    arguments:                       # rules on the arguments of the tools
+#      - tools: "create_ticket"
+#        argument: project
+#        values: [web, mobile]        # or prefix, min, max
+#    #personal_data:                  # block, anonymize or allow each type found by piiserver
+#    #  url: "http://127.0.0.1:8000"
+#    #  arguments: {default: block}
+#    #  results: {default: anonymize}
+#    suspicious_content: flag         # in the log and audit, or block
+#  - name: mail                       # each user links an account, requires admin_auth.oidc
+#    url: "https://mail.example.com/mcp"
+#    oauth:
+#      issuer: "https://auth.example.com"
+#      client_id: "burgonet"
+#      client_secret: "$MAIL_CLIENT_SECRET"
+#    tools:
+#      - allow: "search"
+#mcp_accounts:
+#  encryption_key: "$MCP_ACCOUNTS_KEY"  # openssl rand -base64 32
 # Web pages that can use the MCP servers
 #mcp_allowed_origins: ["https://chat.example.com"]
 

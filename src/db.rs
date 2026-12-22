@@ -30,6 +30,9 @@ pub const MODEL_COST: TableDefinition<(&str, &str, &str, &str), u64> =
 pub const MCP_DEFINITIONS: TableDefinition<(&str, &str, &str), &[u8]> =
     TableDefinition::new("mcp_definitions");
 
+/// Server and user -> account, encrypted. See [`crate::mcp::accounts`].
+pub const MCP_ACCOUNTS: TableDefinition<(&str, &str), &[u8]> = TableDefinition::new("mcp_accounts");
+
 /// Token -> user, before version 0.3.
 const PLAINTEXT_TOKENS: TableDefinition<&str, &str> = TableDefinition::new("tokens");
 
@@ -66,6 +69,7 @@ fn create_tables(db: &Database) -> Result<()> {
     txn.open_table(MODEL_USAGE)?;
     txn.open_table(MODEL_COST)?;
     txn.open_table(MCP_DEFINITIONS)?;
+    txn.open_table(MCP_ACCOUNTS)?;
     txn.commit()?;
     Ok(())
 }
@@ -130,6 +134,7 @@ fn hash_tokens(path: &Path) -> Result<()> {
         copy_table(&from, &to, MODEL_USAGE)?;
         copy_table(&from, &to, MODEL_COST)?;
         copy_table(&from, &to, MCP_DEFINITIONS)?;
+        copy_table(&from, &to, MCP_ACCOUNTS)?;
         copy_table(&from, &to, TOKENS)?;
         let plaintext = from.open_table(PLAINTEXT_TOKENS)?;
         {

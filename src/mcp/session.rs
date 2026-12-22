@@ -96,6 +96,11 @@ impl Sessions {
         Some(session.clone())
     }
 
+    /// Closes the sessions of a user with a server, opened with another account.
+    pub fn close_all(&self, user: &str, server: &str) {
+        lock(&self.0).retain(|_, (_, other)| other.user != user || other.server != server);
+    }
+
     pub fn close(&self, id: &str) {
         lock(&self.0).remove(id);
     }

@@ -101,6 +101,11 @@ pub enum Event {
     /// An admin approved a definition, or removed one.
     McpApproval,
     McpRemoval,
+    /// A user linked an account on a server, or it was removed.
+    McpLink,
+    McpUnlink,
+    /// A server sent something that looks like an attack.
+    McpSuspicious,
 }
 
 /// Why the gateway refused a request. The failures of the provider or of the gateway are not
@@ -135,6 +140,12 @@ pub enum Refusal {
     Access,
     /// The definition of the tool is not approved.
     Approval,
+    /// The user has no account on the server, or it doesn't work any more.
+    Account,
+    /// The arguments of the tool break a rule.
+    Arguments,
+    /// The server sent something that looks like an attack.
+    Suspicious,
 }
 
 /// Bodies of an exchange, as the provider saw them.

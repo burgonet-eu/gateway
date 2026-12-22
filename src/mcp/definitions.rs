@@ -9,6 +9,7 @@
 //! The behaviour of a tool can change without its definition: nothing here can
 //! see it.
 use super::Approval;
+use super::content::inspect;
 use crate::db::MCP_DEFINITIONS;
 use anyhow::Result;
 use chrono::{SecondsFormat, Utc};
@@ -79,6 +80,9 @@ pub struct Row {
     name: String,
     #[serde(flatten)]
     entry: Entry,
+    /// What looks like an attack in the last definition
+    #[serde(skip_serializing_if = "Option::is_none")]
+    suspicious: Option<String>,
 }
 
 /// A definition chosen by an admin.
@@ -133,6 +137,8 @@ pub struct Review {
     pub is_approved: bool,
     /// What has just been noticed, for the log and the audit.
     pub news: Option<String>,
+    /// What applies to this definition
+    pub approval: Approval,
 }
 
 type Key<'a> = (&'a str, &'a str, &'a str);
@@ -147,9 +153,8 @@ fn read(table: &impl ReadableTable<Key<'static>, &'static [u8]>, key: Key) -> Re
 pub fn review(
     db: &Database,
     server: &str,
-    approval: Approval,
     part: Part,
-    definitions: &[(&str, &Value)],
+    definitions: &[(&str, &Value, Approval)],
 ) -> Result<Vec<Review>> {
     let is_known = |entry: &Entry, fingerprint: &str| {
         let is = |version: &Option<Version>| {
@@ -161,12 +166,12 @@ pub fn review(
     let mut has_news = false;
     {
         let table = db.begin_read()?.open_table(MCP_DEFINITIONS)?;
-        for (name, definition) in definitions {
+        for (name, definition, approval) in definitions {
             let fingerprint = fingerprint(definition);
             let entry = read(&table, (server, part.as_str(), name))?;
             let (is_approved, is_pending) = is_known(&entry, &fingerprint);
-            has_news |= !is_approved && (!is_pending || approval == Approval::Automatic);
-            reviews.push(Review { fingerprint, is_approved, news: None });
+            has_news |= !is_approved && (!is_pending || *approval == Approval::Automatic);
+            reviews.push(Review { fingerprint, is_approved, news: None, approval: *approval });
         }
     }
     if !has_news {
@@ -183,12 +188,12 @@ pub fn review(
             }
             count += 1;
         }
-        for ((name, definition), review) in definitions.iter().zip(&mut reviews) {
+        for ((name, definition, approval), review) in definitions.iter().zip(&mut reviews) {
             let key = (server, part.as_str(), *name);
             let mut entry = read(&table, key)?;
             let (is_approved, is_pending) = is_known(&entry, &review.fingerprint);
             review.is_approved = is_approved;
-            if is_approved || is_pending && approval == Approval::Manual {
+            if is_approved || is_pending && *approval == Approval::Manual {
                 continue;
             }
             let is_new = entry.approved.is_none() && entry.pending.is_none();
@@ -238,11 +243,14 @@ pub fn list(db: &Database) -> Result<Vec<Row>> {
     for entry in table.iter()? {
         let (key, entry) = entry?;
         let (server, part, name) = key.value();
+        let entry: Entry = serde_json::from_slice(entry.value())?;
+        let last = entry.pending.as_ref().or(entry.approved.as_ref());
         rows.push(Row {
             server: server.to_owned(),
             part: part.to_owned(),
             name: name.to_owned(),
-            entry: serde_json::from_slice(entry.value())?,
+            suspicious: last.and_then(|version| inspect(&version.definition)),
+            entry,
         });
     }
     Ok(rows)
@@ -362,6 +370,8 @@ pub fn mirrored_arguments(definition: &Value) -> Result<Vec<(String, Vec<String>
 #[derive(Debug, Clone)]
 pub struct Tool {
     pub fingerprint: String,
+    /// What applies to this definition
+    pub approval: Approval,
     pub mirrored: Vec<(String, Vec<String>)>,
 }
 
@@ -457,7 +467,7 @@ mod tests {
         let db = crate::db::open(&dir.path().join("data.redb")).unwrap();
         let [one, two] = ["one", "two"].map(|text| json!({"name": "a", "description": text}));
         let look = |approval, definition: &Value| {
-            let reviews = review(&db, "s", approval, Part::Tool, &[("a", definition)]).unwrap();
+            let reviews = review(&db, "s", Part::Tool, &[("a", definition, approval)]).unwrap();
             let Review { is_approved, news, .. } = reviews.into_iter().next().unwrap();
             (is_approved, news.map(|news| news.split(", ").next().unwrap().to_owned()))
         };
@@ -499,20 +509,23 @@ mod tests {
         let db = crate::db::open(&dir.path().join("data.redb")).unwrap();
         let large = json!({"description": "x".repeat(MAX_DEFINITION_BYTES)});
         let small = json!({});
+        let automatic = Approval::Automatic;
         let names: Vec<_> = (0..MAX_DEFINITIONS + 10).map(|i| i.to_string()).collect();
-        let mut tools: Vec<_> = names.iter().map(|name| (name.as_str(), &small)).collect();
-        tools.push(("large", &large));
-        let reviews = review(&db, "s", Approval::Automatic, Part::Tool, &tools).unwrap();
+        let mut tools: Vec<_> =
+            names.iter().map(|name| (name.as_str(), &small, automatic)).collect();
+        tools.push(("large", &large, automatic));
+        let reviews = review(&db, "s", Part::Tool, &tools).unwrap();
         assert_eq!(reviews.iter().filter(|r| r.is_approved).count(), MAX_DEFINITIONS);
         assert_eq!(list(&db).unwrap().len(), MAX_DEFINITIONS);
         // The other servers have their own limit.
-        let reviews = review(&db, "r", Approval::Automatic, Part::Tool, &tools[..1]).unwrap();
+        let reviews = review(&db, "r", Part::Tool, &tools[..1]).unwrap();
         assert!(reviews[0].is_approved);
     }
 
     #[test]
     fn offered_tools_have_to_be_seen_again() {
-        let tool = Tool { fingerprint: "f".to_owned(), mirrored: Vec::new() };
+        let approval = Approval::Manual;
+        let tool = Tool { fingerprint: "f".to_owned(), approval, mirrored: Vec::new() };
         let mut tools = Tools::default();
         assert!(tools.get("a").is_none());
         tools.add(vec![("a".to_owned(), Some(tool.clone()))]);

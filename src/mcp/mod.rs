@@ -5,21 +5,29 @@
 
 //! Servers of the Model Context Protocol: their configuration, and what each
 //! user can do with them. See docs/mcp.md.
+pub mod accounts;
+pub mod arguments;
+pub mod content;
 pub mod definitions;
 pub mod message;
 pub mod session;
 
+use crate::audit;
 use crate::auth::Secret;
 use crate::config::{Quota, QuotaPeriod, split_list};
 use crate::groups::Consumer;
 use crate::rate_limit::{LimitExceeded, check_rate_limits};
+use accounts::{Accounts, OAuthConf};
 use anyhow::{Context, Result, bail, ensure};
+use arguments::ArgumentRule;
+use content::{PersonalData, PersonalDataConf, Suspicious};
 use definitions::Offered;
 use http::{HeaderName, HeaderValue, header};
 use log::warn;
 use message::Rejection;
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use url::{Host, Url};
 
@@ -35,6 +43,9 @@ pub struct McpServerConf {
     /// Header of the key, sent as it is. `Authorization: Bearer <key>` if it is not set.
     #[serde(default)]
     pub api_key_header: Option<String>,
+    /// Instead of `api_key`: each user links an account.
+    #[serde(default)]
+    pub oauth: Option<OAuthConf>,
     #[serde(default)]
     pub disabled_groups: String,
     /// Nothing is allowed but what these rules say.
@@ -48,6 +59,13 @@ pub struct McpServerConf {
     pub approval: Approval,
     #[serde(default)]
     pub quotas: Vec<CallQuota>,
+    /// Limits on the arguments of the tools
+    #[serde(default)]
+    pub arguments: Vec<ArgumentRule>,
+    #[serde(default)]
+    pub personal_data: Option<PersonalDataConf>,
+    #[serde(default)]
+    pub suspicious_content: Suspicious,
     /// How long the server can stay silent.
     #[serde(default = "default_timeout_seconds")]
     pub timeout_seconds: u64,
@@ -109,9 +127,16 @@ pub struct McpServer {
     pub conf: McpServerConf,
     pub url: Url,
     credentials: Option<(HeaderName, HeaderValue)>,
-    /// Tools offered to the clients without session.
-    pub offered: Arc<Offered>,
+    accounts: Option<Arc<Accounts>>,
+    pub personal_data: Option<PersonalData>,
+    /// Tools offered to the clients without session. By user if they have their
+    /// own accounts, under an empty name otherwise: a server can then offer
+    /// different tools to each of them.
+    offered: Mutex<HashMap<String, Arc<Offered>>>,
 }
+
+/// Lists of tools kept for a server.
+const MAX_OFFERED: usize = 10_000;
 
 /// Whether a name is in a list whose items can end with `*`.
 fn matches(list: &str, name: &str) -> bool {
@@ -164,7 +189,8 @@ fn percent_decode(text: &[u8]) -> Vec<u8> {
 }
 
 impl McpServer {
-    pub fn new(conf: &McpServerConf) -> Result<Self> {
+    /// `accounts`: those of the users, required by `oauth`.
+    pub fn new(conf: &McpServerConf, accounts: Option<Arc<Accounts>>) -> Result<Self> {
         let is_name = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.');
         ensure!(
             !conf.name.is_empty() && conf.name.chars().all(is_name),
@@ -179,7 +205,9 @@ impl McpServer {
 
         let rules = [&conf.tools, &conf.prompts, &conf.resources].into_iter().flatten();
         let lists = rules.map(|rule| Some(rule.allow.as_str()));
-        for list in lists.chain(conf.quotas.iter().map(|quota| quota.tools.as_deref())).flatten() {
+        let lists = lists.chain(conf.quotas.iter().map(|quota| quota.tools.as_deref()));
+        let lists = lists.chain(conf.arguments.iter().map(|rule| Some(rule.tools.as_str())));
+        for list in lists.flatten() {
             ensure!(split_list(list).next().is_some(), "empty list of names");
             if let Some(item) = split_list(list).find(|i| i.trim_end_matches('*').contains('*')) {
                 bail!("{item}: * is only possible at the end");
@@ -191,6 +219,13 @@ impl McpServer {
         for CallQuota { max_calls, .. } in &conf.quotas {
             ensure!(max_calls.second + max_calls.minute > 0, "max_calls has no limit");
         }
+        for rule in &conf.arguments {
+            rule.check_configuration().context("arguments")?;
+        }
+        ensure!(
+            conf.oauth.is_none() || conf.api_key.is_none(),
+            "api_key and oauth can't be used together"
+        );
         ensure!(conf.timeout_seconds > 0, "timeout_seconds must be positive");
 
         let credentials = match &conf.api_key {
@@ -221,7 +256,15 @@ impl McpServer {
         if url.scheme() == "http" && !is_local {
             warn!("⚠️ MCP server {}: its key and data are sent without encryption ⚠️", conf.name);
         }
-        Ok(Self { conf: conf.clone(), url, credentials, offered: Arc::default() })
+        let personal_data = conf.personal_data.as_ref().map(PersonalData::new).transpose();
+        Ok(Self {
+            conf: conf.clone(),
+            url,
+            credentials,
+            accounts: accounts.filter(|_| conf.oauth.is_some()),
+            personal_data: personal_data.context("personal_data")?,
+            offered: Mutex::default(),
+        })
     }
 
     pub fn timeout(&self) -> Duration {
@@ -291,13 +334,61 @@ impl McpServer {
         Ok(())
     }
 
+    /// Checks the arguments of a call. The client is told what is expected.
+    pub fn check_arguments(
+        &self,
+        tool: &str,
+        arguments: Option<&serde_json::Value>,
+    ) -> Result<(), Rejection> {
+        let mut rules = self.conf.arguments.iter().filter(|rule| rule.applies_to(tool));
+        rules.try_for_each(|rule| rule.check(arguments)).map_err(|message| {
+            let refusal = audit::Refusal::Arguments;
+            Rejection::refusal(200, message::INVALID_PARAMS, refusal, &message)
+        })
+    }
+
+    /// The accounts of the users, if this server has them.
+    pub fn accounts(&self) -> Option<&Arc<Accounts>> {
+        self.accounts.as_ref()
+    }
+
+    /// Tools offered to a user without session.
+    pub fn offered(&self, user: &str) -> Arc<Offered> {
+        let user = if self.accounts.is_some() { user } else { "" };
+        let mut offered = self.offered.lock().unwrap_or_else(PoisonError::into_inner);
+        if offered.len() >= MAX_OFFERED && !offered.contains_key(user) {
+            offered.clear();
+        }
+        offered.entry(user.to_owned()).or_default().clone()
+    }
+
+    /// Forgets what was offered to an account that has changed.
+    pub fn forget_offered(&self, user: &str) {
+        self.offered.lock().unwrap_or_else(PoisonError::into_inner).remove(user);
+    }
+
+    /// What to do with a definition that is new, or has changed.
+    pub fn approval_of(&self, is_suspicious: bool) -> Approval {
+        match self.conf.suspicious_content {
+            Suspicious::Block if is_suspicious => Approval::Manual,
+            _ => self.conf.approval,
+        }
+    }
+
     /// What identifies the gateway for a request of a user. The only place that
-    /// knows the credentials.
+    /// knows the credentials. `rejected`: those that the server has just refused.
     pub async fn credentials(
         &self,
-        _consumer: &Consumer,
+        consumer: &Consumer,
+        rejected: Option<&HeaderValue>,
     ) -> Result<Option<(HeaderName, HeaderValue)>, Rejection> {
-        Ok(self.credentials.clone())
+        let Some(accounts) = &self.accounts else { return Ok(self.credentials.clone()) };
+        let rejected = rejected.and_then(|value| value.to_str().ok()?.strip_prefix("Bearer "));
+        let token = accounts.token(&self.conf.name, &consumer.user, rejected).await?;
+        let value = HeaderValue::try_from(format!("Bearer {token}"));
+        let mut value = value.map_err(|_| anyhow::anyhow!("invalid token"))?;
+        value.set_sensitive(true);
+        Ok(Some((header::AUTHORIZATION, value)))
     }
 }
 
@@ -319,7 +410,7 @@ mod tests {
 
     fn server(settings: &str) -> Result<McpServer> {
         let yaml = format!("{{name: s, url: 'https://example.eu/mcp', {settings}}}");
-        McpServer::new(&serde_yaml::from_str(&yaml)?)
+        McpServer::new(&serde_yaml::from_str(&yaml)?, None)
     }
 
     fn member(groups: &[&str]) -> Consumer {
@@ -395,7 +486,7 @@ mod tests {
         let yaml = yaml.replace("$TICKETS_KEY", "key");
         let conf: serde_yaml::Value = serde_yaml::from_str(&yaml).unwrap();
         let conf: Vec<McpServerConf> = serde_yaml::from_value(conf["mcp_servers"].clone()).unwrap();
-        let server = McpServer::new(&conf[0]).unwrap();
+        let server = McpServer::new(&conf[0], None).unwrap();
         assert!(server.is_allowed(&member(&["it"]), Kind::Tool, "create_ticket"));
         assert!(!server.is_allowed(&member(&[]), Kind::Tool, "create_ticket"));
     }
@@ -414,6 +505,11 @@ mod tests {
             "tools: [], api_key: $BURGONET_UNSET_VARIABLE",
             "tools: [], api_key_header: X-Key",
             "tools: [], timeout_seconds: 0",
+            "tools: [], api_key: key, oauth: {}",
+            "tools: [], arguments: [{tools: '', argument: a, max: 1}]",
+            "tools: [], arguments: [{tools: a, argument: a}]",
+            "tools: [], suspicious_content: ignore",
+            "tools: [], personal_data: {url: 'http://127.0.0.1:1'}",
         ] {
             assert!(server(settings).is_err(), "{settings}");
         }
@@ -424,7 +520,7 @@ mod tests {
             ("a", "example.eu"),
         ] {
             let conf = serde_yaml::from_str(&format!("{{name: {name}, url: '{url}', tools: []}}"));
-            assert!(McpServer::new(&conf.unwrap()).is_err(), "{name} {url}");
+            assert!(McpServer::new(&conf.unwrap(), None).is_err(), "{name} {url}");
         }
         let key = server("tools: [], api_key: \"secret\\n\"").err().unwrap();
         assert!(!format!("{key:?}").contains("secret"));

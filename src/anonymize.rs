@@ -276,9 +276,36 @@ impl Policy {
         provider: Provider,
         request: &mut Value,
     ) -> Result<Outcome, Refusal> {
+        let json_answer = expects_json(request);
+        let values = self.replace(request, walk_request, HashSet::new()).await?;
+        if !values.is_empty() && self.conf.instruction {
+            add_instruction(provider, request);
+        }
+        Ok(Outcome { values: Arc::new(values), json_answer })
+    }
+
+    /// Replaces the personal data of the parameters or of the result of an MCP
+    /// request. The placeholders of `known` are not given to other values.
+    pub async fn analyze_message(
+        &self,
+        message: &mut Value,
+        known: Option<&Outcome>,
+    ) -> Result<Outcome, Refusal> {
+        let reserved = known.iter().flat_map(|known| known.values.keys().cloned()).collect();
+        let values = self.replace(message, walk_message, reserved).await?;
+        Ok(Outcome { values: Arc::new(values), json_answer: false })
+    }
+
+    /// Returns the values replaced, by placeholder. `walk` visits the texts.
+    async fn replace(
+        &self,
+        request: &mut Value,
+        walk: fn(&mut Value, &mut dyn Visitor),
+        mut reserved: HashSet<String>,
+    ) -> Result<BTreeMap<String, String>, Refusal> {
         let deadline = Instant::now() + Duration::from_secs(self.conf.timeout_seconds);
         let mut collector = Collector::default();
-        walk_request(request, &mut collector);
+        walk(request, &mut collector);
         if let Some(kind) = collector.attachment
             && self.conf.attachments == Attachments::Block
         {
@@ -286,7 +313,7 @@ impl Policy {
         }
         let texts: Vec<_> = collector.texts.into_iter().collect();
         if texts.is_empty() {
-            return Ok(Outcome::default());
+            return Ok(BTreeMap::new());
         }
 
         let labels = self.labels(&self.client, remaining(deadline)).await.map_err(|e| match e {
@@ -294,7 +321,6 @@ impl Policy {
             LabelsError::Configuration(e) => unavailable(&format!("wrong configuration: {e}")),
         })?;
         let types: HashSet<_> = labels.iter().map(|label| type_name(label)).collect();
-        let mut reserved = HashSet::new();
         let mut found = HashMap::new();
         let mut blocked = BTreeSet::new();
         let mut known = KnownValues::default();
@@ -329,7 +355,6 @@ impl Policy {
             return Err(Refusal::Blocked(blocked.into_iter().collect()));
         }
 
-        let json_answer = expects_json(request);
         let mut replacer = Replacer {
             types,
             found,
@@ -337,15 +362,11 @@ impl Policy {
             table: Table { reserved, ..Table::default() },
             missed: false,
         };
-        walk_request(request, &mut replacer);
+        walk(request, &mut replacer);
         if replacer.missed {
             return Err(unavailable("a text was not analysed"));
         }
-        let values = replacer.table.values;
-        if !values.is_empty() && self.conf.instruction {
-            add_instruction(provider, request);
-        }
-        Ok(Outcome { values: Arc::new(values), json_answer })
+        Ok(replacer.table.values)
     }
 
     async fn detect(
@@ -908,6 +929,71 @@ fn walk_request(request: &mut Value, visitor: &mut dyn Visitor) {
     }
 }
 
+/// Fields of the Model Context Protocol whose value is defined by it, or opaque.
+const MESSAGE_SKIPPED: &str = "name, cursor, nextCursor, requestState, resultType, cacheScope, \
+    ttlMs, protocolVersion, level, mode, action, method, code, requestId, progressToken, \
+    elicitationId";
+
+/// Visits the parameters of an MCP request, its result, or its error. Everything
+/// is analysed but the fields of the protocol, where it defines them.
+fn walk_message(value: &mut Value, visitor: &mut dyn Visitor) {
+    each_field(value, visitor, |name, value, visitor| match name {
+        _ if split_list(MESSAGE_SKIPPED).any(|skipped| skipped == name) && !is_container(value) => {
+        }
+        "capabilities" | "clientInfo" | "notifications" => {}
+        "_meta" => each_field(value, visitor, |name, value, visitor| match name {
+            "progressToken" | "traceparent" | "tracestate" => {}
+            name if name.starts_with("io.modelcontextprotocol/") => {}
+            _ => data(value, Some(name), visitor),
+        }),
+        "content" | "contents" | "messages" | "resources" => {
+            each(value, |item| block(item, visitor));
+        }
+        "requestedSchema" => schema(value, visitor),
+        // By name: requests of the server, and answers of the client
+        "inputRequests" | "inputResponses" => each_field(value, visitor, |_, value, visitor| {
+            walk_message(value, visitor);
+        }),
+        "params" => walk_message(value, visitor),
+        // Definitions of the protocol
+        "ref" => other(value, None, "type, name", visitor),
+        "arguments" | "structuredContent" => data(value, None, visitor),
+        _ => data(value, Some(name), visitor),
+    });
+}
+
+/// Content of a result or of a message, or resource.
+fn block(value: &mut Value, visitor: &mut dyn Visitor) {
+    let is_known = match value["type"].as_str() {
+        Some(kind) => matches!(
+            kind,
+            "text" | "image" | "audio" | "resource" | "resource_link" | "tool_use" | "tool_result"
+        ),
+        None => value["role"].is_string() || value["uri"].is_string(),
+    };
+    if !is_known {
+        // The answers of a form have the same name as the blocks.
+        return data(value, None, visitor);
+    }
+    let file = match value["type"].as_str() {
+        Some("image") => Some("an image"),
+        Some("audio") => Some("audio"),
+        _ if value["blob"].is_string() => Some("a file"),
+        _ => None,
+    };
+    if let Some(file) = file {
+        visitor.attachment(file);
+    }
+    each_field(value, visitor, |name, value, visitor| match name {
+        "type" | "role" | "mimeType" | "toolUseId" if !is_container(value) => {}
+        "data" | "blob" if file.is_some() && !is_container(value) => {}
+        "content" => each(value, |item| block(item, visitor)),
+        "resource" => block(value, visitor),
+        "text" => text(value, None, visitor),
+        _ => data(value, Some(name), visitor),
+    });
+}
+
 fn is_container(value: &Value) -> bool {
     value.is_array() || value.is_object()
 }
@@ -1435,6 +1521,24 @@ impl Outcome {
     pub fn restore(&self, response: &mut Value) {
         if !self.is_empty() {
             self.restore_value(response, "", false);
+        }
+    }
+
+    /// Restores the values in the result of a tool, which may contain JSON.
+    pub fn restore_message(&self, message: &mut Value) {
+        match message {
+            _ if self.is_empty() => {}
+            Value::String(text) => {
+                let is_json = text.trim_start().starts_with(['{', '['])
+                    && serde_json::from_str::<IgnoredAny>(text).is_ok();
+                *text = restore(&self.values, text, is_json, true).0;
+            }
+            Value::Array(items) => items.iter_mut().for_each(|item| self.restore_message(item)),
+            Value::Object(fields) => {
+                fields.values_mut().for_each(|value| self.restore_message(value));
+                self.restore_names(fields);
+            }
+            _ => {}
         }
     }
 

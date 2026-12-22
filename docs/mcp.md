@@ -1,6 +1,6 @@
 # MCP servers
 
-The gateway gives access to remote servers of the [Model Context Protocol](https://modelcontextprotocol.io): AI assistants use their tools with the token, groups and audit of the gateway, and never see the credentials of the servers.
+The gateway gives access to remote servers of the [Model Context Protocol](https://modelcontextprotocol.io): AI assistants use their tools with the token, groups and audit of the gateway, and never see the credentials of the servers. Users can also link [their own accounts](#personal-accounts).
 
 ```yaml
 mcp_servers:
@@ -37,11 +37,15 @@ Then **an admin approves the tools** in the *MCP* page of the web UI: they are h
 | `url` | required | Address of the server, over Streamable HTTP |
 | `api_key` | none | Credentials shared by all the users. `$VARIABLE` is read from the environment |
 | `api_key_header` | `Authorization` | Header that contains the key, sent as it is. By default: `Authorization: Bearer <key>` |
+| `oauth` | none | [Personal accounts](#personal-accounts), instead of `api_key` |
 | `disabled_groups` | none | Groups that have no access to the server, as for the models |
 | `tools` | required | [Rights](#rights). `[]` gives no tool |
 | `prompts`, `resources` | none | Same rules, by name and by URI. Closed if they are not set |
 | `approval` | `manual` | `automatic` trusts the server: see [Approval](#approval) |
 | `quotas` | none | [Quotas](#quotas) of calls |
+| `arguments` | none | [Rules](#rules-on-the-arguments) on the arguments of the tools |
+| `personal_data` | none | [Personal data](#personal-data) in the calls and results |
+| `suspicious_content` | `flag` | `block` refuses [suspicious contents](#suspicious-contents) |
 | `timeout_seconds` | `300` | How long the server can stay silent during a request |
 
 Unknown settings are refused at startup. Web pages can only use the MCP servers if their origin is listed:
@@ -69,6 +73,95 @@ A URI that contains `..`, `\` or control characters, even escaped, is refused by
 
 Resources and prompts are closed by default, because they are not approved one by one: open them for the servers that you trust.
 
+## Personal accounts
+
+With `api_key`, the server sees the same account for everybody. With `oauth`, each user links their own account, and the server applies its own rights to each of them:
+
+```yaml
+mcp_accounts:
+  encryption_key: $MCP_ACCOUNTS_KEY   # openssl rand -base64 32
+
+mcp_servers:
+  - name: mail
+    url: https://mail.example.com/mcp
+    oauth:
+      issuer: https://auth.example.com
+      client_id: burgonet
+      client_secret: $MAIL_CLIENT_SECRET
+    tools:
+      - allow: "search, read_*"
+```
+
+`admin_auth` must have `oidc` and `public_url`: the users log in to the web UI with your identity provider, then link and unlink their accounts in the *Accounts* page. A client whose user has no account gets an error with the address of this page.
+
+!!! warning
+    The user of the web session (`username_claim`) must have the same name as the user of the tokens and of the trusted headers. Two different people must never have the same name.
+
+| Setting of `oauth` | Default | Description |
+|---------|---------|-------------|
+| `issuer` | given by the server | Authorization server, exactly as it names itself. Required with `client_id` |
+| `client_id`, `client_secret` | none | Client registered at the authorization server. Without secret, it is a public client |
+| `scopes` | asked by the server | Rights to ask for, and never others |
+
+| Setting of `mcp_accounts` | Default | Description |
+|---------|---------|-------------|
+| `encryption_key` | required | 32 random bytes in base64 |
+| `previous_keys` | none | See [below](#encryption-of-the-tokens) |
+| `private_networks` | none | Private addresses that can be reached, such as `["10.1.2.0/24"]`. By default, only those of the internet |
+
+### Client of the gateway
+
+The authorization server must know the gateway. In this order:
+
+1. **`client_id`**: register a client there, with the redirect URI `https://<public_url>/mcp/accounts/callback/<name of the server>`, the grants `authorization_code` and `refresh_token`, and PKCE.
+2. **Without `client_id`** (`oauth: {}`): the gateway gives the address of its own description, `https://<public_url>/mcp/clients/<name>`, if the authorization server accepts it ([Client ID Metadata Documents](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization)). It must be able to reach this address, which needs no login and has nothing secret.
+
+The gateway doesn't register itself dynamically: the protocol has deprecated it, and each start could leave another client behind. If it is the only way, do it once, with the `registration_endpoint` of the authorization server, then copy the `client_id` that it returns:
+
+```bash
+curl https://auth.example.com/register -H "Content-Type: application/json" -d '{
+  "client_name": "Burgonet Gateway",
+  "redirect_uris": ["https://burgonet-admin.example.com/mcp/accounts/callback/mail"],
+  "grant_types": ["authorization_code", "refresh_token"],
+  "response_types": ["code"],
+  "token_endpoint_auth_method": "none"}'
+```
+
+### Rights
+
+Without `scopes`, the gateway asks for those that the server names when it refuses a request without account, or else for all those of its description, and for `offline_access` if the authorization server has it, to renew the tokens. If the server later needs more, the call is refused, and the *Accounts* page offers to link the account again with these rights too.
+
+### Unlinking
+
+The gateway deletes the tokens, then asks the provider to revoke them. The page says if the provider has not confirmed it: the user should then remove the access there. Admins and auditors see who has linked what, and admins can revoke, but nobody sees a token. A revoked user can link an account again: use `disabled_groups` to prevent it. Someone who leaves loses the access to the gateway, but their account stays linked until an admin revokes it.
+
+The sessions of the user on this server are closed. Streams that are already open and calls in progress go on until their end, one hour at most.
+
+After a change of `url`, `issuer` or `client_id`, the accounts have to be linked again: a token is never sent to another server.
+
+### Encryption of the tokens
+
+The tokens are encrypted in the database with AES-256-GCM, and bound to their user and server: a row copied to another user can't be read. They never appear in the log, the audit, the API or the errors.
+
+To change the key, set the new one, move the former one to `previous_keys`, and restart: everything is encrypted again. Then remove `previous_keys`. If the key is lost, the users link their accounts again.
+
+The key protects a copy of the database, not a gateway whose memory or environment can be read. Pages of the database that are no longer used, and your backups, can still contain former tokens, encrypted with the former key: if a key has leaked, revoke the accounts.
+
+### Addresses
+
+The addresses of the authorization server are given by the MCP server, who could use them to reach your network through the gateway. They must use HTTPS, and lead to a public address, checked when the connection is made. Redirections are not followed, answers are limited to 256 KB and 10 seconds. The `url` of the server follows the same rule at the time of the link. These requests don't use the proxy of the environment (`HTTPS_PROXY`).
+
+HTTP is only possible on the machine itself, if `private_networks` allows it.
+
+### Definitions seen by several users
+
+Each user has their own list of tools, but **the approvals are those of the server**: there is one approved version and one pending version of each tool.
+
+- With `approval: manual`, if a server gives a different definition to each user, only those who get exactly the approved one can use the tool. The others don't see it, and their version waits: approving it withdraws the previous one. What a user sees never approves anything for somebody else.
+- With `approval: automatic`, each version is accepted, and each change is recorded. If the definitions contain the name of the user, this makes a record each time that another user lists the tools.
+
+Admins therefore see the names and definitions of tools that a server only offers to some users.
+
 ## Approval
 
 The definition of a tool is read by the models, which may follow what it says. A server, or somebody who controls it, can change it after you have accepted it, to steal data for example.
@@ -85,7 +178,7 @@ Definitions are also checked at the time of each call, whatever the client has l
 !!! warning
     - A server that changes a definition without announcing it can be called for 60 seconds with the previous approval, as long as nobody lists its tools.
     - A server can change what a tool *does* without changing its definition. No gateway can see it: only use servers that you trust, and give them the smallest credentials.
-    - The results of the tools, their errors, the prompts and the resources are not approved: they can also contain instructions for the models.
+    - The results of the tools, their errors, the prompts and the resources are not approved: they can also contain instructions for the models: see [Suspicious contents](#suspicious-contents).
 
 Admins approve, auditors can read, users have no access. `admin_auth` is required, because the approval is recorded with its author.
 
@@ -102,9 +195,84 @@ Admins approve, auditors can read, users have no access. `admin_auth` is require
 
 Calls of tools, prompts, resources and completions are counted. The counters are in memory, as the `max_requests` of the models. When a quota is exceeded, the client gets a JSON-RPC error whose code is 429.
 
+## Rules on the arguments
+
+```yaml
+    arguments:
+      - tools: "create_*"
+        argument: project
+        values: [web, mobile]
+      - tools: transfer
+        argument: [order, amount]   # amount, in the object order
+        min: 0
+        max: 500
+      - tools: read_files
+        argument: paths
+        items: true                 # a list, each item follows the rule
+        prefix: "/srv/docs/"
+        optional: true
+```
+
+All the rules of a tool apply. A call that breaks one is refused before it reaches the server.
+
+- `values`: exact values, with their type: `5` is not `"5"`.
+- `prefix`: a text that starts with it. `..`, `\` and control characters are refused, even escaped. After `https://`, the prefix must have a `/` after the host.
+- `min`, `max`: a number, not a text that contains one.
+- The argument is required, unless `optional` is set: the server would then choose the value. An empty list is accepted with `items`.
+- An argument whose name only differs by its case is refused, because the server could read that one.
+
+The rules only see the argument that they name. They don't know what the tool does with another one, nor how it reads a text: a prefix can't replace the rights of the server on its files.
+
+## Personal data
+
+Calls and results can be analysed by [piiserver](pii-protection.md), with the same types as for the models:
+
+```yaml
+    personal_data:
+      url: "http://127.0.0.1:8000"
+      arguments:
+        default: block
+        types: {CITY: allow}
+      results:
+        default: anonymize
+        types: {CREDITCARDNUMBER: block}
+```
+
+`arguments` is what the users send, `results` what the server sends. Each one is optional, and its `default` must be chosen, because no action suits all the tools:
+
+- **`block` is the safe choice for the arguments.** With `anonymize`, the server receives `[EMAIL_1]`: an e-mail can't be sent there, and a search finds nothing, or worse, the tool writes the placeholder somewhere. Use it for tools that only transform a text (translation, summary): the values are restored in the result.
+- `allow` is right for the types that the tools need: a calendar needs names.
+- For the results, `anonymize` protects the people named in the documents from the provider of the model. These values are **not** restored, because the client gives the result to its model as it is. The model can't use them in a next call either: the numbers start again in each message. A result that no longer follows the output schema of its tool can be refused by the client: large integers become texts.
+
+| Setting | Default | Description |
+|---------|---------|-------------|
+| `attachments` | `block` | `allow` lets images, audio and files through without analysis |
+| `timeout_seconds` | `60` | Time left to piiserver |
+
+If piiserver doesn't answer, everything is refused. When a result is refused, **the tool has already done its work**: the error says so by naming the answer, not the request.
+
+Errors, notifications, questions of the server and answers of the user to them are analysed too. A question or a notification that is refused is dropped, with a warning in the log. An answer of the user with personal data is refused unless its type is allowed. These are not analysed:
+
+- the definitions of the tools, prompts and templates, and the instructions, written by the developers of the server;
+- the names of tools and prompts, and the values defined by the protocol, such as `requestState`;
+- numbers, except integers of 7 digits or more.
+
+The audit follows the same rules as for the models: it has the placeholders, and nothing of the messages refused for their personal data. The URI of a resource is only recorded once it has been analysed.
+
+## Suspicious contents
+
+The gateway looks for hidden Unicode characters, and for some sentences known in attacks ("ignore previous instructions", "do not tell the user"), in the definitions, results, errors and questions of the servers. What it finds is written in the log and in the audit (`mcp_suspicious`), and shown next to the definition that waits for an approval.
+
+With `suspicious_content: block`, such a result is refused too, and such a definition waits for an admin even with `approval: automatic`.
+
+!!! warning
+    **This detection is easy to avoid.** Other words, another language, an image or base64 are enough, and an honest document about these attacks is found suspicious. It catches crude attempts and mistakes, and doesn't make a server safe. What limits the damage are the rights of the tools, the rules on the arguments, and the confirmations asked by the client.
+
 ## Audit
 
 Each message is [recorded](audit.md) with the `mcp_request` event: user, `server`, `method`, `target` (name of the tool or prompt, or URI of the resource), status, duration and refusal. Streams are recorded when they end. Accepted `ping` are not recorded.
+
+Accounts that are linked and unlinked are recorded with `mcp_link` and `mcp_unlink`: `user` did it, on the account of `target`.
 
 The arguments and results are only stored with `content: full`, and never written in the text log.
 
@@ -141,4 +309,4 @@ With several gateways behind a load balancer, send each user to the same one.
 - A message is limited to 16 MB, an exchange to one hour. The streams of notifications are then opened again by the clients, with the current rights of the user.
 - Notifications about resources that a user can't read are removed from the streams.
 
-The credentials are shared: the server doesn't know which user calls it, and cannot apply its own rights to each of them. Give the gateway an account that only has what all the allowed users can see.
+With `api_key`, the credentials are shared: the server doesn't know which user calls it, and cannot apply its own rights to each of them. Give the gateway an account that only has what all the allowed users can see, or use personal accounts.

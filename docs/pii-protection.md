@@ -88,6 +88,8 @@ These are deliberately left as they are:
 - the names of fields in the data of tools if they look like identifiers (`first_name`), unless the value was found elsewhere;
 - the tokens of remote MCP servers, that the provider needs.
 
+For the calls and results of the MCP servers, see [MCP servers](mcp.md#personal-data).
+
 ### Attachments
 
 Images, audio, videos, PDF and other files, remote files, and prompts given as token ids can't be analysed. They are refused by default. With `attachments: allow`, **they are sent as they are**, whatever they contain. Their names and descriptions are analysed in both cases. A text that contains a file encoded in base64 is an attachment too.

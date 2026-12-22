@@ -14,9 +14,12 @@ mod upstream;
 use super::gateway::{BurgonetGateway, GatewayContext, read_body};
 use super::relay::client_gone;
 use super::reply::Failure;
+use crate::anonymize::Outcome;
 use crate::audit;
 use crate::config::ServerConf;
 use crate::groups::Consumer;
+use crate::mcp::accounts::Accounts;
+use crate::mcp::content;
 use crate::mcp::definitions::Offered;
 use crate::mcp::message::{self, INVALID_PARAMS, INVALID_REQUEST, METHOD_NOT_FOUND};
 use crate::mcp::message::{Message, Rejection};
@@ -28,10 +31,12 @@ use http::{HeaderMap, HeaderName, HeaderValue, Method, header};
 use log::warn;
 use pingora::http::ResponseHeader;
 use pingora::prelude::{Error, Result, Session as HttpSession};
+use redb::Database;
 use serde_json::{Map, Value, json};
 use std::sync::Arc;
 use std::time::Duration;
 use url::Url;
+use uuid::Uuid;
 
 pub const PREFIX: &str = "/mcp/";
 
@@ -54,10 +59,16 @@ pub struct Mcp {
     allowed_origins: Vec<String>,
     sessions: Sessions,
     states: StateKey,
+    accounts: Option<Arc<Accounts>>,
 }
 
 impl Mcp {
-    pub fn new(conf: &ServerConf) -> anyhow::Result<Self> {
+    pub fn new(conf: &ServerConf, db: Arc<Database>) -> anyhow::Result<Self> {
+        // The users must be known by the page where they link their accounts.
+        let admin_auth = conf.admin_auth.as_ref().filter(|auth| auth.oidc.is_some());
+        let public_url = admin_auth.and_then(|auth| auth.public_url.as_deref());
+        let accounts =
+            Accounts::new(db, conf.mcp_accounts.as_ref(), &conf.mcp_servers, public_url)?;
         let mut servers: Vec<McpServer> = Vec::new();
         for server in &conf.mcp_servers {
             let name = &server.name;
@@ -70,7 +81,8 @@ impl Mcp {
                 conf.models.iter().all(|model| model.location != location),
                 "MCP server {name}: {location} is the location of a model"
             );
-            servers.push(McpServer::new(server).with_context(|| format!("MCP server {name}"))?);
+            let server = McpServer::new(server, accounts.clone());
+            servers.push(server.with_context(|| format!("MCP server {name}"))?);
         }
         for origin in &conf.mcp_allowed_origins {
             let is_origin =
@@ -82,7 +94,26 @@ impl Mcp {
             allowed_origins: conf.mcp_allowed_origins.clone(),
             sessions: Sessions::default(),
             states: StateKey::new(),
+            accounts,
         })
+    }
+
+    pub fn accounts(&self) -> Option<&Arc<Accounts>> {
+        self.accounts.as_ref()
+    }
+
+    /// Servers where a user can link an account.
+    pub fn linkable<'a>(&'a self, consumer: &'a Consumer) -> impl Iterator<Item = &'a str> {
+        let servers = self.servers.iter().filter(|server| server.accounts().is_some());
+        servers.filter(|s| !s.is_disabled_for(consumer)).map(|server| server.conf.name.as_str())
+    }
+
+    /// Forgets what a server has said to an account that is no longer the same.
+    pub fn forget_account(&self, server: &str, user: &str) {
+        self.sessions.close_all(user, server);
+        if let Some(server) = self.servers.iter().find(|other| other.conf.name == server) {
+            server.forget_offered(user);
+        }
     }
 }
 
@@ -129,6 +160,7 @@ impl From<Failure> for Stop {
 
 /// A message of a client, and the answer that it waits for.
 struct Exchange<'a> {
+    request_id: Uuid,
     server: &'a McpServer,
     consumer: &'a Consumer,
     /// `None` for the revision without sessions, and for `initialize`
@@ -138,12 +170,17 @@ struct Exchange<'a> {
     id: Value,
     method: &'a str,
     target: Option<String>,
+    /// Personal data replaced in the request, to restore in the answer
+    anonymized: Option<Outcome>,
 }
 
 impl Exchange<'_> {
     /// Tools offered to the client. They may depend on its session.
-    fn offered(&self) -> &Offered {
-        self.session.as_ref().map_or(&self.server.offered, |session| &session.offered)
+    fn offered(&self) -> Arc<Offered> {
+        match &self.session {
+            Some(session) => session.offered.clone(),
+            None => self.server.offered(&self.consumer.user),
+        }
     }
 
     /// What a state given by the server is about.
@@ -292,6 +329,8 @@ impl BurgonetGateway {
         if server.is_disabled_for(&consumer) {
             return Err(unknown(audit::Refusal::Group).into());
         }
+        ctx.anonymized = server.personal_data.is_some();
+        let arguments_policy = server.personal_data.as_ref().and_then(|p| p.arguments.as_ref());
 
         match session.req_header().method {
             Method::POST => {}
@@ -313,12 +352,15 @@ impl BurgonetGateway {
         }
         let body = read_body(session, MAX_MESSAGE_BYTES).await?;
         let message = message::parse(&body);
-        ctx.request_body = body;
+        if arguments_policy.is_none() {
+            ctx.request_body = body;
+        }
         match message? {
             Message::Request { id: requested, method, mut params } => {
                 *id = requested;
                 ctx.mcp_trace().method = Some(shorten(&method));
                 let mut exchange = Exchange {
+                    request_id: ctx.request_id,
                     server,
                     consumer: &consumer,
                     session: None,
@@ -326,6 +368,7 @@ impl BurgonetGateway {
                     id: id.clone(),
                     method: &method,
                     target: None,
+                    anonymized: None,
                 };
                 let client = &session.req_header().headers;
                 let headers = if exchange.is_stateless {
@@ -341,7 +384,7 @@ impl BurgonetGateway {
                 };
                 self.exchange(session, ctx, &exchange, params, headers).await
             }
-            Message::Notification { method, params } => {
+            Message::Notification { method, mut params } => {
                 let headers = &session.req_header().headers;
                 ctx.mcp_trace().method = Some(shorten(&method));
                 let is_stateless = message::is_stateless(headers, &params);
@@ -370,15 +413,28 @@ impl BurgonetGateway {
                     }
                 };
                 if let Some(own) = relayed {
+                    if let Some(policy) = arguments_policy {
+                        let mut value = Value::Object(params);
+                        content::protect(policy, &mut value, None).await?;
+                        params = value.as_object_mut().map(std::mem::take).unwrap_or_default();
+                    }
                     let message = json!({"jsonrpc": "2.0", "method": method, "params": params});
                     self.notify(session, ctx, server, &consumer, &own, message).await?;
                 }
                 let header = self.mcp_header(session, 202, None)?;
                 Ok(self.mcp_send(session, header, &Value::Null).await?)
             }
-            Message::Response { id: answered, content: (kind, content) } => {
+            Message::Response { id: answered, content: (kind, mut content) } => {
                 ctx.mcp_trace().method = Some("response".to_owned());
                 let own = self.mcp_session(&session.req_header().headers, server, &consumer)?;
+                if let Some(policy) = arguments_policy
+                    && !content::protect(policy, &mut content, None).await?.is_empty()
+                {
+                    // Nothing could restore the values in what the server does with it.
+                    let refusal = audit::Refusal::Pii;
+                    let message = "Personal data found in the response";
+                    return Err(Rejection::refusal(403, INVALID_REQUEST, refusal, message).into());
+                }
                 if !own.take_answer(&answered) {
                     let message = "The server did not ask for this response";
                     return Err(Rejection::invalid(INVALID_REQUEST, message).into());
@@ -428,6 +484,15 @@ impl BurgonetGateway {
     ) -> Result<(), Rejection> {
         let Exchange { server, consumer, is_stateless, method, .. } = *exchange;
         let conf = &server.conf;
+        // Until it is analysed, a name can hold personal data: it is not recorded.
+        let is_analysed = server.personal_data.as_ref().is_some_and(|p| p.arguments.is_some());
+        let refuse = |name: &str| {
+            let mut rejection = not_allowed(name);
+            if is_analysed {
+                rejection.detail = Some("Not allowed".to_owned());
+            }
+            rejection
+        };
         // Of the client in the server, not shared with others
         let has_own_session =
             exchange.session.as_ref().is_some_and(|session| session.upstream_id.is_some());
@@ -462,13 +527,15 @@ impl BurgonetGateway {
                     _ => return Err(Rejection::invalid(INVALID_PARAMS, "Unknown type of ref")),
                 };
                 exchange.target = Some(shorten(name));
-                ctx.mcp_trace().target = exchange.target.clone();
+                if !is_analysed {
+                    ctx.mcp_trace().target = exchange.target.clone();
+                }
                 let is_allowed = match kind {
                     Kind::Resource => server.is_template_allowed(consumer, name),
                     _ => server.is_allowed(consumer, kind, name),
                 };
                 if !is_allowed {
-                    return Err(not_allowed(name));
+                    return Err(refuse(name));
                 }
                 server.count_call(consumer, None)?;
                 None
@@ -498,12 +565,18 @@ impl BurgonetGateway {
         if let Some((kind, field)) = checked {
             let name = string(params, field)?;
             exchange.target = Some(name.to_owned());
-            ctx.mcp_trace().target = Some(shorten(name));
-            if !server.is_allowed(consumer, kind, name) {
-                return Err(not_allowed(name));
+            let is_allowed = server.is_allowed(consumer, kind, name);
+            if !is_analysed || is_allowed && kind != Kind::Resource {
+                ctx.mcp_trace().target = Some(shorten(name));
+            }
+            if !is_allowed {
+                return Err(refuse(name));
             }
             if !matches!(method, "resources/subscribe" | "resources/unsubscribe") {
                 server.count_call(consumer, (kind == Kind::Tool).then_some(name))?;
+            }
+            if kind == Kind::Tool {
+                server.check_arguments(name, params.get("arguments"))?;
             }
         }
         if let Some(state) = params.get_mut("requestState") {
@@ -513,6 +586,37 @@ impl BurgonetGateway {
                 .ok_or_else(|| Rejection::invalid(INVALID_PARAMS, "Invalid requestState"))?;
             *state = original.into();
         }
+        self.protect_request(exchange, params).await?;
+        ctx.mcp_trace().target = exchange.target.as_deref().map(shorten);
+        Ok(())
+    }
+
+    /// Applies the rules on personal data to what the server will receive.
+    async fn protect_request(
+        &self,
+        exchange: &mut Exchange<'_>,
+        params: &mut Map<String, Value>,
+    ) -> Result<(), Rejection> {
+        let server = exchange.server;
+        let policy = server.personal_data.as_ref().and_then(|p| p.arguments.as_ref());
+        let Some(policy) = policy else { return Ok(()) };
+        let named = [params.get("uri").cloned(), params.get("ref").cloned()];
+        let mut message = Value::Object(std::mem::take(params));
+        let outcome = content::protect(policy, &mut message, None).await?;
+        *params = message.as_object_mut().map(std::mem::take).unwrap_or_default();
+        if outcome.is_empty() {
+            return Ok(());
+        }
+        if [params.get("uri"), params.get("ref")] != named.each_ref().map(Option::as_ref) {
+            // It would name another resource, that nobody has checked.
+            let message = "Personal data found in the URI of the resource";
+            return Err(Rejection::refusal(200, INVALID_PARAMS, audit::Refusal::Pii, message));
+        }
+        if let ("tools/call", Some(name)) = (exchange.method, &exchange.target) {
+            // The server receives the placeholders.
+            server.check_arguments(name, params.get("arguments"))?;
+        }
+        exchange.anonymized = Some(outcome);
         Ok(())
     }
 

@@ -53,9 +53,12 @@ sequenceDiagram
 |------|---|
 | `gateway.rs` | Path of a request: authentication, choice of the model, checks, fallback |
 | `mcp.rs`, `mcp/` | Same path for the MCP servers: checks of the requests, exchanges with the servers, checks of the answers |
+| `admin.rs`, `admin/` | Admin service: API and web pages |
 | `upstream.rs` | Connections and requests to the providers |
 | `relay.rs` | Response to the client, streamed or not |
 | `reply.rs` | Errors of the gateway |
+
+`src/mcp/` has what the MCP servers need: rights, definitions, sessions, `accounts/` (OAuth client, encryption of the tokens, protected requests), rules on the arguments, checks of the contents.
 
 `streaming.rs` reads the usage and the text of each provider, `convert.rs` converts from and to the format of OpenAI.
 

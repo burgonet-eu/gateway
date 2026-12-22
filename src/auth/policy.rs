@@ -4,6 +4,7 @@
 // See the LICENSE file for full license details.
 
 //! Permissions of the admin service: everything that is not listed here is denied.
+use crate::mcp::accounts::CALLBACK_PATH;
 use serde::Serialize;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -56,8 +57,16 @@ pub fn authorize(method: &str, path: &str, identity: &Identity) -> Access {
     match (identity.role, method) {
         (Role::Admin, _) => Access::All,
         (_, "GET") if is_page(path) => Access::ReadAll,
+        // Their own accounts, whatever the role
+        (_, "GET" | "POST" | "DELETE") if path == "/mcp/accounts" => own(),
+        (_, "GET") if path.starts_with(CALLBACK_PATH) => own(),
         (Role::Auditor, "GET")
-            if usage || audit || matches!(path, "/tokens" | "/groups" | "/mcp/definitions") =>
+            if usage
+                || audit
+                || matches!(
+                    path,
+                    "/tokens" | "/groups" | "/mcp/definitions" | "/mcp/accounts/all"
+                ) =>
         {
             Access::ReadAll
         }
@@ -128,6 +137,13 @@ mod tests {
             ("GET", "/audit/other", Access::Deny, Access::Deny),
             ("GET", "/mcp/definitions", Access::ReadAll, Access::Deny),
             ("POST", "/mcp/definitions", Access::Deny, Access::Deny),
+            ("GET", "/mcp/accounts", own.clone(), own.clone()),
+            ("POST", "/mcp/accounts", own.clone(), own.clone()),
+            ("DELETE", "/mcp/accounts", own.clone(), own.clone()),
+            ("GET", "/mcp/accounts/callback/mail", own.clone(), own.clone()),
+            ("POST", "/mcp/accounts/callback/mail", Access::Deny, Access::Deny),
+            ("GET", "/mcp/accounts/all", Access::ReadAll, Access::Deny),
+            ("DELETE", "/mcp/accounts/all", Access::Deny, Access::Deny),
             ("DELETE", "/mcp/definitions", Access::Deny, Access::Deny),
             ("GET", "/tokens/", Access::Deny, Access::Deny),
             ("GET", "//tokens", Access::Deny, Access::Deny),

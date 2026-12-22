@@ -103,7 +103,11 @@ fn mock_response(path: &str, headers: &[String], body: &[u8]) -> (u16, &'static 
         }
         "/service/analyze" => {
             let find = |text: &str| -> Vec<Value> {
-                let found = [("Duss\u{e9}", "SURNAME"), ("4111 1111", "CREDITCARDNUMBER")];
+                let found = [
+                    ("Duss\u{e9}", "SURNAME"),
+                    ("Peeters", "SURNAME"),
+                    ("4111 1111", "CREDITCARDNUMBER"),
+                ];
                 let spans = found.iter().filter_map(|(value, label)| {
                     let start = text[..text.find(value)?].chars().count();
                     let end = start + value.chars().count();

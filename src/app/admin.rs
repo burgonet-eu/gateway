@@ -3,7 +3,10 @@
 // This software is provided under the Commons Clause License Condition v1.0.
 // See the LICENSE file for full license details.
 
+mod accounts;
+
 use super::http_util::{json_error, json_response, read_body, static_asset};
+use crate::app::mcp::Mcp;
 use crate::audit::{Audit, Event, Query, Record};
 use crate::auth::{Access, AdminAuth, Caller, protect};
 use crate::cost::Amount;
@@ -41,6 +44,7 @@ pub struct HttpAdminApp {
     pub auth: AdminAuth,
     pub currency: String,
     pub audit: Arc<Audit>,
+    pub mcp: Arc<Mcp>,
 }
 
 async fn blocking<T: Send + 'static>(
@@ -147,6 +151,9 @@ impl HttpServerApp for HttpAdminApp {
                 "/audit" | "/audit/verify" => (self.read_audit(&session, &caller).await, None),
                 "/mcp/definitions" if session.req_header().method != Method::GET => {
                     (self.review_definitions(&mut session, &caller).await, None)
+                }
+                path if accounts::is_endpoint(path) => {
+                    (self.serve_accounts(&mut session, &caller).await, None)
                 }
                 _ => (self.route(&mut session, &caller.access).await, None),
             },

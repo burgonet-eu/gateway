@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.6.0] - 2026-12-22
+
+⚠️ Upgrade notes
+- The configurations of version 0.5 work as they are, but **suspicious contents of the MCP servers are now flagged** in the log and the audit.
+- The errors of the MCP servers are checked as their results: with `suspicious_content: block` or `personal_data`, they can be replaced by an error of the gateway.
+- New values are possible in `event` (`mcp_link`, `mcp_unlink`, `mcp_suspicious`) and `refusal` (`account`, `arguments`, `suspicious`) of the audit. Version 0.5 can't read these records.
+- The database gets a new table, `mcp_accounts`. Version 0.5 ignores it.
+
+✨ New Features
+- Personal accounts on the MCP servers: with `oauth`, each user links their own account in the new *Accounts* page, instead of the shared `api_key`. OAuth 2.1 with PKCE, resource indicators and issuer checks, tokens encrypted in the database, renewed and revoked by the gateway. Admins see who has linked what and can revoke. See [docs/mcp.md](docs/mcp.md#personal-accounts)
+- `personal_data`: personal data in the calls and results of the MCP servers is blocked, anonymized or allowed, by type
+- `arguments`: allowed values, prefix and limits for the arguments of the tools
+- `suspicious_content`: hidden characters and crude instructions for the models are flagged, or blocked. This detection is easy to avoid
+
 ## [0.5.0] - 2026-12-22
 
 ⚠️ Upgrade notes

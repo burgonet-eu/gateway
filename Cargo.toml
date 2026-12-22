@@ -1,6 +1,6 @@
 [package]
 name = "burgonet-gw"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
 rust-version = "1.88"
 description = "AI enterprise gateway: access control, quotas, PII protection and audit for LLM providers"
@@ -23,6 +23,8 @@ log = "0.4"
 log4rs = "1.4"
 mime_guess = "2"
 openidconnect = { version = "4.1", default-features = false, features = ["accept-string-booleans"] }
+# AES-GCM. Already linked by pingora.
+openssl = "0.10"
 pingora = { version = "0.9", features = ["openssl", "proxy"] }
 pingora-limits = "0.9"
 pingora-prometheus = "0.9"
@@ -42,6 +44,5 @@ url = "2"
 uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
-openssl = "0.10"
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "json", "native-tls", "query"] }
 tempfile = "3"

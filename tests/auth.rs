@@ -1,5 +1,8 @@
 //! End-to-end tests of the authentication: run the real binary against a mock
 //! identity provider, whose tokens are really signed.
+#[path = "auth/accounts.rs"]
+mod accounts;
+
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as BASE64URL};
 use openssl::{
     hash::MessageDigest, pkey::PKey, pkey::Private, rsa::Rsa, sha::sha256, sign::Signer,
@@ -239,6 +242,7 @@ fn spawn(dir: &Path, conf: &Value) -> Child {
         .env("RUST_LOG", "info,burgonet_gw=trace")
         .env("ADMIN_SECRET", SECRET)
         .env("CLIENT_SECRET", CLIENT_SECRET)
+        .env("ACCOUNTS_KEY", accounts::KEY)
         .env("NO_PROXY", "127.0.0.1")
         .stdout(Stdio::null())
         .stderr(log)
@@ -320,19 +324,23 @@ impl Gateway {
         let port = |name: &str| conf[name].as_u64().unwrap() as u16;
         let mut gateway =
             Gateway { process, dir, http, port: port("port"), admin_port: port("admin_port") };
+        gateway.wait();
+        gateway
+    }
+
+    fn wait(&mut self) {
         let start = Instant::now();
-        for port in [port("port"), port("admin_port"), port("echo_port")] {
+        for port in [self.port, self.admin_port] {
             while TcpStream::connect(("127.0.0.1", port)).is_err() {
-                let exited = gateway.process.try_wait().unwrap();
+                let exited = self.process.try_wait().unwrap();
                 assert!(
                     exited.is_none() && start.elapsed() < Duration::from_secs(20),
                     "gateway not started: {}",
-                    gateway.log()
+                    self.log()
                 );
                 std::thread::sleep(Duration::from_millis(20));
             }
         }
-        gateway
     }
 
     fn log(&self) -> String {

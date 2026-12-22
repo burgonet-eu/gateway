@@ -5,12 +5,14 @@
 
 //! Answers of the MCP servers, on their way to the client.
 use super::upstream::framing;
-use super::{Exchange, MAX_DURATION, MAX_MESSAGE_BYTES, SESSION_HEADER, Stop};
+use super::{Exchange, MAX_DURATION, MAX_MESSAGE_BYTES, SESSION_HEADER, Stop, shorten};
+use crate::anonymize::Refusal;
 use crate::app::gateway::{BurgonetGateway, GatewayContext};
 use crate::app::relay::{Body, CLIENT_WRITE_TIMEOUT, client_gone};
 use crate::app::upstream::Response;
-use crate::audit;
+use crate::audit::{self, Record};
 use crate::groups::Consumer;
+use crate::mcp::content::{Suspicious, inspect, protect};
 use crate::mcp::definitions::{FRESHNESS, Part};
 use crate::mcp::message::{self, Rejection, ServerMessage, WITH_SESSIONS};
 use crate::mcp::session::Session;
@@ -21,6 +23,7 @@ use http::{HeaderMap, Method, Version, header};
 use log::warn;
 use pingora::prelude::{Result, Session as HttpSession};
 use serde_json::{Map, Value, json};
+use uuid::Uuid;
 
 /// What a server can ask to a client: the user decides there.
 const CLIENT_METHODS: [&str; 3] = ["elicitation/create", "roots/list", "sampling/createMessage"];
@@ -73,6 +76,7 @@ impl BurgonetGateway {
         }
         if own.upstream_id.is_some() {
             let exchange = Exchange {
+                request_id: Uuid::nil(),
                 server,
                 consumer,
                 session: Some(own),
@@ -80,6 +84,7 @@ impl BurgonetGateway {
                 id: Value::Null,
                 method: "",
                 target: None,
+                anonymized: None,
             };
             let (headers, limit) = (HeaderMap::new(), server.timeout());
             // Servers may refuse it. The client can no longer use the session anyway.
@@ -110,6 +115,7 @@ impl BurgonetGateway {
         let own = self.mcp_session(headers, server, consumer)?;
         ctx.mcp_trace().method = Some("stream".to_owned());
         let exchange = Exchange {
+            request_id: ctx.request_id,
             server,
             consumer,
             session: Some(own),
@@ -117,6 +123,7 @@ impl BurgonetGateway {
             id: Value::Null,
             method: "stream",
             target: None,
+            anonymized: None,
         };
         let request =
             self.ask(&exchange, Method::GET, HeaderMap::new(), Bytes::new(), MAX_DURATION);
@@ -261,21 +268,26 @@ impl BurgonetGateway {
                 (Some(self.check_answer(ctx, exchange, content).await), true)
             }
             Some(ServerMessage::Response { .. }) => ignore("unexpected response"),
-            Some(ServerMessage::Request { id, method, params }) => {
+            Some(ServerMessage::Request { id, method, mut params }) => {
                 let is_known = CLIENT_METHODS.contains(&method.as_str()) || method == "ping";
                 // Without session, the servers can't send requests.
-                match session {
-                    Some(own) if is_known && own.expect_answer(&id) => {}
-                    _ => return ignore(&format!("request {method:?}")),
+                let own = session.as_ref().filter(|_| is_known);
+                let Some(own) = own else { return ignore(&format!("request {method:?}")) };
+                if let Err(e) = self.check_content(server, Some(exchange), &mut params).await {
+                    return ignore(&format!("request {method:?} refused ({e})"));
+                }
+                if !own.expect_answer(&id) {
+                    return ignore(&format!("request {method:?}"));
                 }
                 let message =
                     json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
                 (Some(message), false)
             }
-            Some(ServerMessage::Notification { method, params }) => {
+            Some(ServerMessage::Notification { method, mut params }) => {
                 let is_relayed = match method.as_str() {
                     "notifications/tools/list_changed" => {
-                        exchange.offered().0.lock().await.clear();
+                        let offered = exchange.offered();
+                        offered.0.lock().await.clear();
                         true
                     }
                     "notifications/resources/updated" => params["uri"]
@@ -293,6 +305,12 @@ impl BurgonetGateway {
                 if !is_relayed {
                     return ignore(&format!("notification {method:?}"));
                 }
+                if let Err(e) = self.check_content(server, Some(exchange), &mut params).await {
+                    return ignore(&format!("notification {method:?} refused ({e})"));
+                }
+                if let Some(anonymized) = &exchange.anonymized {
+                    anonymized.restore_message(&mut params);
+                }
                 (Some(json!({"jsonrpc": "2.0", "method": method, "params": params})), false)
             }
             None => ignore("invalid message"),
@@ -308,28 +326,104 @@ impl BurgonetGateway {
         answer: Result<Value, Value>,
     ) -> Value {
         let id = &exchange.id;
-        let body = match answer {
-            Ok(result) => match self.check_result(exchange, result).await {
-                Ok(result) => {
-                    if result["isError"] == true {
-                        ctx.detail = Some("The tool returned an error".to_owned());
-                    }
-                    json!({"jsonrpc": "2.0", "id": id, "result": result})
-                }
-                Err(rejection) => {
-                    warn!("Answer of the MCP server {}: {rejection}", exchange.server.conf.name);
-                    ctx.detail = Some(rejection.detail().to_owned());
-                    rejection.body(id)
-                }
-            },
-            Err(error) => {
-                // Its message may quote the arguments.
-                ctx.detail = Some(format!("Error {} of the MCP server", error["code"]));
-                json!({"jsonrpc": "2.0", "id": id, "error": error})
+        let checked = match answer {
+            Ok(result) => {
+                let result = self.check_result(exchange, result).await;
+                result.map(|result| ("result", result))
+            }
+            Err(error) => Ok(("error", error)),
+        };
+        // The definitions and the instructions have been reviewed.
+        let is_reviewed =
+            matches!(exchange.method, "tools/list" | "initialize" | "server/discover");
+        let checked = match checked {
+            Ok((kind, mut content)) if kind == "error" || !is_reviewed => {
+                let check = self.check_content(exchange.server, Some(exchange), &mut content);
+                check.await.map(|()| (kind, content))
+            }
+            checked => checked,
+        };
+        let (kind, content) = match checked {
+            Ok(checked) => checked,
+            Err(rejection) => {
+                warn!("Answer of the MCP server {}: {rejection}", exchange.server.conf.name);
+                ctx.refusal = rejection.reason;
+                ctx.detail = Some(rejection.detail().to_owned());
+                let body = rejection.body(id);
+                ctx.audit_response(body.to_string().as_bytes());
+                return body;
             }
         };
+        if kind == "error" {
+            // Its message may quote the arguments.
+            let code = content["code"].as_i64().unwrap_or_default();
+            ctx.detail = Some(format!("Error {code} of the MCP server"));
+        } else if content["isError"] == true {
+            ctx.detail = Some("The tool returned an error".to_owned());
+        }
+        let mut body = json!({"jsonrpc": "2.0", "id": id, kind: content});
+        // Before the personal data is restored
         ctx.audit_response(body.to_string().as_bytes());
+        if let Some(anonymized) = &exchange.anonymized {
+            anonymized.restore_message(&mut body[kind]);
+        }
         body
+    }
+
+    /// Looks for suspicious texts and personal data in what a server sends.
+    pub(super) async fn check_content(
+        &self,
+        server: &McpServer,
+        exchange: Option<&Exchange<'_>>,
+        content: &mut Value,
+    ) -> Result<(), Rejection> {
+        let name = &server.conf.name;
+        if let Some(what) = inspect(content) {
+            let method = exchange.map(|exchange| exchange.method.to_owned());
+            let target = exchange.and_then(|exchange| exchange.target.as_deref()).map(shorten);
+            warn!("MCP server {name}: suspicious content for {method:?} {target:?}: {what}");
+            self.audit.record(Record {
+                event: audit::Event::McpSuspicious,
+                request_id: exchange.map_or(Uuid::nil(), |e| e.request_id).to_string(),
+                user: exchange.map(|exchange| exchange.consumer.user.clone()),
+                location: format!("{}{name}", super::PREFIX),
+                server: Some(name.clone()),
+                method,
+                target,
+                detail: Some(what.clone()),
+                status: 200,
+                ..Default::default()
+            });
+            if server.conf.suspicious_content == Suspicious::Block {
+                let message = format!("The MCP server sent suspicious content: {what}");
+                let refusal = audit::Refusal::Suspicious;
+                return Err(Rejection::refusal(200, message::INTERNAL_ERROR, refusal, &message));
+            }
+        }
+        let policy = server.personal_data.as_ref().and_then(|p| p.results.as_ref());
+        let Some(policy) = policy else { return Ok(()) };
+        let known = exchange.and_then(|exchange| exchange.anonymized.as_ref());
+        // Written by the developers of the server, with the names that it expects
+        if ["prompts", "resourceTemplates"].iter().any(|list| content[list].is_array())
+            && exchange.is_some_and(|e| e.method.ends_with("/list"))
+        {
+            return Ok(());
+        }
+        match protect(policy, content, known).await {
+            Ok(_) => Ok(()),
+            Err(refusal) => {
+                let reason = match &refusal {
+                    Refusal::Blocked(types) => format!("personal data found, {}", types.join(", ")),
+                    Refusal::Attachment(kind) => {
+                        format!("it contains {kind}, which can't be checked for personal data")
+                    }
+                    refusal => refusal.to_string(),
+                };
+                // The tool may have done what it was asked.
+                let message = format!("The answer of the MCP server can't be shown: {reason}");
+                Err(Rejection { message, ..refusal.into() })
+            }
+        }
     }
 
     async fn check_result(
@@ -397,7 +491,8 @@ impl BurgonetGateway {
                     }
                     offered.push((tool.name, tool.tool));
                 }
-                exchange.offered().0.lock().await.add(offered);
+                let own = exchange.offered();
+                own.0.lock().await.add(offered);
                 fields.insert("tools".to_owned(), visible.into());
             }
             "prompts/list" => filter(fields, "prompts", "name", |name| {

@@ -21,6 +21,7 @@ mod streaming;
 mod token_limit;
 mod tokens;
 
+use crate::app::admin::HttpAdminApp;
 use crate::app::gateway::BurgonetGateway;
 use crate::app::mcp::Mcp;
 use crate::audit::Audit;
@@ -99,7 +100,7 @@ fn main() -> Result<()> {
         }
     }
 
-    let mcp = Mcp::new(&conf)?;
+    let mcp = Arc::new(Mcp::new(&conf, db.clone())?);
 
     let audit = Arc::new(Audit::open(&conf.audit, &conf.audit_directory())?);
     if conf.audit.content.is_none() {
@@ -130,7 +131,7 @@ fn main() -> Result<()> {
             db: db.clone(),
             audit: audit.clone(),
             anonymizers,
-            mcp,
+            mcp: mcp.clone(),
             connector: Connector::new(Some(ConnectorOptions::from_server_conf(
                 &server.configuration,
             ))),
@@ -155,8 +156,13 @@ fn main() -> Result<()> {
     server.add_service(chat);
     info!("Chat: http://{}:{}", conf.chat_host, conf.chat_port);
 
-    let mut admin =
-        service::admin::admin_service_http(db, admin_auth, conf.currency.clone(), audit.clone());
+    let mut admin = service::admin::admin_service_http(HttpAdminApp {
+        db,
+        auth: admin_auth,
+        currency: conf.currency.clone(),
+        audit: audit.clone(),
+        mcp,
+    });
     admin.add_tcp(&format!("{}:{}", conf.admin_host, conf.admin_port));
     server.add_service(admin);
     info!("Admin: http://{}:{}", conf.admin_host, conf.admin_port);

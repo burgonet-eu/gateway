@@ -7,6 +7,7 @@ use crate::anonymize::AnonymizationConf;
 use crate::auth::{AdminAuthConf, TrustedProxy};
 use crate::cost::{Amount, Prices};
 use crate::mcp::McpServerConf;
+use crate::mcp::accounts::AccountsConf;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -149,6 +150,9 @@ pub struct ServerConf {
     /// See docs/mcp.md
     #[serde(default)]
     pub mcp_servers: Vec<McpServerConf>,
+    /// Required by the MCP servers with `oauth`.
+    #[serde(default, skip_serializing)]
+    pub mcp_accounts: Option<AccountsConf>,
     /// Web pages that can use the MCP servers, e.g. `https://chat.example.com`.
     #[serde(default)]
     pub mcp_allowed_origins: Vec<String>,

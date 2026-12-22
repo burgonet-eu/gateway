@@ -11,13 +11,15 @@ use crate::app::relay::{Body, client_gone};
 use crate::app::upstream::{self, Response};
 use crate::audit::{self, Record};
 use crate::groups::Consumer;
-use crate::mcp::McpServer;
+use crate::mcp::accounts::challenge;
+use crate::mcp::content::inspect;
 use crate::mcp::definitions::{self, Part, Review, Tool};
 use crate::mcp::message::{self, Rejection, STATELESS, ServerMessage};
 use crate::mcp::session::Session;
+use crate::mcp::{Approval, McpServer};
 use crate::streaming::{Decoder, Frame, Framing};
 use bytes::Bytes;
-use http::{HeaderMap, HeaderValue, Method, header};
+use http::{HeaderMap, HeaderName, HeaderValue, Method, header};
 use log::{error, warn};
 use pingora::http::{RequestHeader, ResponseHeader};
 use pingora::prelude::{Result, Session as HttpSession};
@@ -40,6 +42,9 @@ fn failed(server: &McpServer, status: u16, body: &[u8]) -> Rejection {
     let name = &server.conf.name;
     warn!("MCP server {name}: status {status}");
     match status {
+        401 | 403 | 407 if server.accounts().is_some() => {
+            return Rejection::failure(502, "The MCP server refused this to your account");
+        }
         401 | 403 | 407 => {
             // The client would think that its own token is refused.
             error!("MCP server {name} refused the credentials of the gateway");
@@ -76,21 +81,57 @@ impl BurgonetGateway {
         limit: Duration,
     ) -> Result<Response, Rejection> {
         let Exchange { server, consumer, session, .. } = exchange;
-        let session = session.as_deref();
-        let header = self.mcp_request(server, consumer, session, method, headers, &body).await?;
-        self.send_to_server(server, header, body, limit).await
+        self.call(server, consumer, session.as_deref(), method, headers, body, limit).await
     }
 
-    async fn mcp_request(
+    /// Sends a message with the credentials of the user, renewed if the server
+    /// refuses them.
+    #[allow(clippy::too_many_arguments)]
+    async fn call(
         &self,
         server: &McpServer,
         consumer: &Consumer,
         session: Option<&Session>,
         method: Method,
         headers: HeaderMap,
+        body: Bytes,
+        limit: Duration,
+    ) -> Result<Response, Rejection> {
+        let mut rejected: Option<HeaderValue> = None;
+        loop {
+            let credentials = server.credentials(consumer, rejected.as_ref()).await?;
+            let used = credentials.as_ref().map(|(_, value)| value.clone());
+            let header =
+                self.mcp_request(server, credentials, session, method.clone(), &headers, &body)?;
+            let response = self.send_to_server(server, header, body.clone(), limit).await?;
+            let Some(accounts) = server.accounts() else { return Ok(response) };
+            let (name, user) = (&server.conf.name, &consumer.user);
+            match response.header.status.as_u16() {
+                // The server has not done anything: the message can be sent again, once.
+                401 if rejected.is_none() => rejected = used,
+                401 => return Err(accounts.refuse(name, "is refused by this server")),
+                403 => {
+                    let challenge = challenge(&response.header.headers);
+                    let is_scope = challenge.error.as_deref() == Some("insufficient_scope");
+                    match challenge.scope.filter(|_| is_scope) {
+                        Some(scopes) => return Err(accounts.ask_scopes(name, user, &scopes).await),
+                        None => return Ok(response),
+                    }
+                }
+                _ => return Ok(response),
+            }
+        }
+    }
+
+    fn mcp_request(
+        &self,
+        server: &McpServer,
+        credentials: Option<(HeaderName, HeaderValue)>,
+        session: Option<&Session>,
+        method: Method,
+        headers: &HeaderMap,
         body: &Bytes,
     ) -> Result<RequestHeader, Rejection> {
-        let credentials = server.credentials(consumer).await?;
         let build = || -> Result<RequestHeader> {
             let url = &server.url;
             let path = &url[Position::BeforePath..Position::AfterQuery];
@@ -110,7 +151,7 @@ impl BurgonetGateway {
                     request.insert_header(SESSION_HEADER, id)?;
                 }
             }
-            for (name, value) in &headers {
+            for (name, value) in headers {
                 request.insert_header(name, value)?;
             }
             if let Some((name, value)) = credentials {
@@ -174,7 +215,18 @@ impl BurgonetGateway {
         }
         let status = response.header.status;
         response.release(&self.connector).await;
-        if status.is_success() { Ok(body) } else { Err(failed(server, status.as_u16(), &body)) }
+        if status.is_success() {
+            return Ok(body);
+        }
+        let mut rejection = failed(server, status.as_u16(), &body);
+        // Written by the server, unlike the other messages
+        let mut texts = json!({"message": rejection.message, "data": rejection.data});
+        self.check_content(server, None, &mut texts).await?;
+        if let Value::String(message) = texts["message"].take() {
+            rejection.message = message;
+        }
+        rejection.data = Some(texts["data"].take()).filter(|data| !data.is_null()).map(Box::new);
+        Err(rejection)
     }
 
     /// Waits for the answer to a request. The other messages are ignored.
@@ -225,10 +277,9 @@ impl BurgonetGateway {
         let body = Bytes::from(message.to_string());
         ctx.request_body = body.clone();
         let send = async {
-            let header = self
-                .mcp_request(server, consumer, Some(own), Method::POST, HeaderMap::new(), &body)
-                .await?;
-            let response = self.send_to_server(server, header, body, server.timeout()).await?;
+            let (headers, limit) = (HeaderMap::new(), server.timeout());
+            let sent = self.call(server, consumer, Some(own), Method::POST, headers, body, limit);
+            let response = sent.await?;
             if response.header.status.is_success() {
                 return Ok(());
             }
@@ -249,7 +300,8 @@ impl BurgonetGateway {
         exchange: &Exchange<'_>,
         name: &str,
     ) -> Result<Tool, Rejection> {
-        let mut offered = exchange.offered().0.lock().await;
+        let offered = exchange.offered();
+        let mut offered = offered.0.lock().await;
         let found = match offered.get(name) {
             Some(found) => found,
             None => {
@@ -269,6 +321,11 @@ impl BurgonetGateway {
             refuse(audit::Refusal::Access, "not offered by the server, or invalid")
         })?;
         // Read again at each call: an admin may have removed the approval.
+        // Without the choice of an admin, the last definition recorded may be the
+        // one offered to another user.
+        if tool.approval == Approval::Automatic && exchange.server.accounts().is_some() {
+            return Ok(tool);
+        }
         let server = &exchange.server.conf.name;
         if !definitions::is_approved(&self.db, server, name, &tool.fingerprint)? {
             return Err(refuse(audit::Refusal::Approval, "definition not approved"));
@@ -325,19 +382,25 @@ impl BurgonetGateway {
         part: Part,
         definitions: Vec<(String, Value)>,
     ) -> Result<Vec<(String, Value, Review)>, Rejection> {
-        let (db, name, approval) =
-            (self.db.clone(), server.conf.name.clone(), server.conf.approval);
+        let (db, name) = (self.db.clone(), server.conf.name.clone());
+        let suspicious: Vec<_> =
+            definitions.iter().map(|(_, definition)| inspect(definition)).collect();
+        let approvals: Vec<_> =
+            suspicious.iter().map(|found| server.approval_of(found.is_some())).collect();
         // May wait for the disk.
         let reviewed = tokio::task::spawn_blocking(move || {
-            let items: Vec<_> =
-                definitions.iter().map(|(name, item)| (name.as_str(), item)).collect();
-            let reviews = definitions::review(&db, &name, approval, part, &items)?;
+            let items = definitions.iter().zip(approvals);
+            let items: Vec<_> = items.map(|((n, item), a)| (n.as_str(), item, a)).collect();
+            let reviews = definitions::review(&db, &name, part, &items)?;
             let items = definitions.into_iter().zip(reviews);
             Ok::<_, anyhow::Error>(items.map(|((n, d), review)| (n, d, review)).collect::<Vec<_>>())
         });
         let reviewed = reviewed.await.map_err(anyhow::Error::from)??;
-        for (name, _, Review { news, .. }) in &reviewed {
-            let Some(news) = news else { continue };
+        for ((name, _, Review { news, .. }), suspicious) in reviewed.iter().zip(suspicious) {
+            let Some(mut news) = news.clone() else { continue };
+            if let Some(what) = suspicious {
+                news.push_str(&format!(", suspicious: {what}"));
+            }
             warn!("MCP server {}: {part} {name:?}: {news}", server.conf.name);
             self.audit.record(Record {
                 event: audit::Event::McpDefinition,
@@ -345,7 +408,7 @@ impl BurgonetGateway {
                 location: format!("{}{}", super::PREFIX, server.conf.name),
                 server: Some(server.conf.name.clone()),
                 target: Some(if name.is_empty() { part.to_string() } else { shorten(name) }),
-                detail: Some(news.clone()),
+                detail: Some(news),
                 status: 200,
                 ..Default::default()
             });
@@ -388,6 +451,7 @@ impl BurgonetGateway {
             name,
             tool: Some(Tool {
                 fingerprint: review.fingerprint,
+                approval: review.approval,
                 mirrored: definitions::mirrored_arguments(&definition).unwrap_or_default(),
             }),
             definition,

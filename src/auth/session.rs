@@ -20,6 +20,8 @@ pub struct Session {
     pub identity: Identity,
     /// To be sent in the `X-CSRF-Token` header of the requests that change something.
     pub csrf_token: String,
+    /// Logged in with the identity provider, not with the shared secret.
+    pub is_person: bool,
 }
 
 /// Values stored under a random id for a limited time.

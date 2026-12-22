@@ -105,6 +105,22 @@ The requests of a user count for each of their groups: don't add the usage of gr
 
 `GET /audit`, `GET /audit/export` and `GET /audit/verify` are described in [Audit](audit.md#api).
 
+### MCP accounts
+
+[Personal accounts](mcp.md#personal-accounts) on the MCP servers. No token is ever returned.
+
+| Request | Body | |
+|---------|------|---|
+| `GET /mcp/accounts` | | Own accounts, linked or not |
+| `POST /mcp/accounts` | `{"server": "mail"}` | Returns in `redirect` the page of the provider. Only in a session opened with the identity provider, which has to finish within 10 minutes |
+| `DELETE /mcp/accounts` | `{"server": "mail"}` | `revoked` says whether the provider has confirmed |
+| `GET /mcp/accounts/all` | | Accounts of all the users |
+| `DELETE /mcp/accounts/all` | `{"server": "mail", "user": "alice"}` | Revokes the account of a user |
+| `GET /mcp/accounts/callback/<server>` | | Return from the provider |
+| `GET /mcp/clients/<server>` | | Description of the gateway for the authorization servers, without login |
+
+`status` is `not_linked`, `linked`, `missing_scopes` (the server needs `missing_scopes` too) or `expired` (to be linked again).
+
 ### MCP definitions
 
 Definitions given by the [MCP servers](mcp.md#approval).

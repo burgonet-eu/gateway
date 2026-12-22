@@ -49,6 +49,7 @@
         <a href="groups.html" data-roles="admin auditor">Groups</a>
         <a href="usage.html">Usage</a>
         <a href="mcp.html" data-roles="admin auditor">MCP</a>
+        <a href="accounts.html">Accounts</a>
         <a href="audit.html" data-roles="admin auditor">Audit</a>
     </div>
     <div class="content">
@@ -184,7 +185,14 @@
             state.textContent = row.approved
                 ? `Changed, seen on ${row.pending.time}. The approved version is still accepted if the server offers it.`
                 : `New, seen on ${row.pending.time}`;
-            section.append(title, state, showDefinition(row.pending, row.approved));
+            section.append(title, state);
+            if (row.suspicious) {
+                const warning = document.createElement('p');
+                warning.className = 'error';
+                warning.textContent = `Suspicious: ${row.suspicious}`;
+                section.append(warning);
+            }
+            section.append(showDefinition(row.pending, row.approved));
             if (canEdit) {
                 addButton(section, 'Approve', async () => {
                     await request('POST', [choose(row)]);
