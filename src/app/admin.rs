@@ -8,6 +8,7 @@ use crate::audit::{Audit, Event, Query, Record};
 use crate::auth::{Access, AdminAuth, Caller, protect};
 use crate::cost::Amount;
 use crate::db::{GROUPS, MODEL_COST, MODEL_USAGE, TOKENS, USAGE};
+use crate::mcp::definitions::{self, Choice};
 use crate::{groups, tokens};
 use anyhow::Result;
 use async_trait::async_trait;
@@ -72,6 +73,11 @@ struct NewGroups {
 #[derive(Deserialize)]
 struct DeletedGroups {
     users: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct ChosenDefinitions {
+    definitions: Vec<Choice>,
 }
 
 #[derive(Serialize)]
@@ -139,6 +145,9 @@ impl HttpServerApp for HttpAdminApp {
                     Err(response) => (response, None),
                 },
                 "/audit" | "/audit/verify" => (self.read_audit(&session, &caller).await, None),
+                "/mcp/definitions" if session.req_header().method != Method::GET => {
+                    (self.review_definitions(&mut session, &caller).await, None)
+                }
                 _ => (self.route(&mut session, &caller.access).await, None),
             },
         };
@@ -257,6 +266,71 @@ impl HttpAdminApp {
         })
     }
 
+    /// Approves the definitions of MCP servers, or removes them. Recorded before it is done.
+    async fn review_definitions(
+        &self,
+        session: &mut ServerSession,
+        caller: &Caller,
+    ) -> Response<Vec<u8>> {
+        let is_approval = match session.req_header().method {
+            Method::POST => true,
+            Method::DELETE => false,
+            _ => return json_error(StatusCode::NOT_FOUND, "Not Found"),
+        };
+        let Some(admin) = caller.user.clone() else {
+            return json_error(
+                StatusCode::FORBIDDEN,
+                "Definitions can only be approved when admin_auth is configured",
+            );
+        };
+        let body = match read_body(session).await {
+            Ok(body) => body,
+            Err(response) => return response,
+        };
+        let Ok(ChosenDefinitions { definitions }) = serde_json::from_slice(&body) else {
+            return bad_request("Invalid JSON");
+        };
+        if definitions.is_empty() {
+            return bad_request("No definition");
+        }
+
+        let event = if is_approval { Event::McpApproval } else { Event::McpRemoval };
+        let client = session.client_addr().and_then(|a| a.as_inet()).map(|a| a.ip());
+        let record = |Choice { server, part, name, fingerprint }: &Choice| Record {
+            event,
+            request_id: Uuid::new_v4().to_string(),
+            user: Some(admin.clone()),
+            location: "/mcp/definitions".to_owned(),
+            server: Some(server.clone()),
+            target: Some(if name.is_empty() { part.to_string() } else { name.clone() }),
+            detail: is_approval.then(|| fingerprint.clone()),
+            status: 200,
+            client,
+            ..Default::default()
+        };
+        let records = definitions.iter().map(record).collect();
+        let (db, audit, admin) = (self.db.clone(), self.audit.clone(), admin.clone());
+        let result = blocking(move || {
+            let record = || audit.record_all(records);
+            if is_approval {
+                definitions::approve(&db, &definitions, &admin, record)
+            } else {
+                definitions::remove(&db, &definitions, record).map(|()| true)
+            }
+        });
+        match result.await {
+            Ok(true) => ok(),
+            Ok(false) => json_error(
+                StatusCode::CONFLICT,
+                "A definition has changed since you read it, read it again",
+            ),
+            Err(e) => {
+                error!("Definitions not changed: {e:#}");
+                json_error(StatusCode::INTERNAL_SERVER_ERROR, "Internal server error")
+            }
+        }
+    }
+
     async fn start_export(
         &self,
         session: &ServerSession,
@@ -290,6 +364,9 @@ impl HttpAdminApp {
                 Err(response) => return response,
             },
             ("GET", "/groups") => self.list_groups(),
+            ("GET", "/mcp/definitions") => {
+                definitions::list(&self.db).map(|rows| json_response(StatusCode::OK, &rows))
+            }
             ("POST", "/groups") => match read_body(session).await {
                 Ok(body) => self.set_groups(&body),
                 Err(response) => return response,

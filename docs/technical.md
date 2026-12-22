@@ -52,7 +52,7 @@ sequenceDiagram
 | File in `src/app` | |
 |------|---|
 | `gateway.rs` | Path of a request: authentication, choice of the model, checks, fallback |
-| `hooks.rs` | Where other modules can change an accepted request, and record a finished one |
+| `mcp.rs`, `mcp/` | Same path for the MCP servers: checks of the requests, exchanges with the servers, checks of the answers |
 | `upstream.rs` | Connections and requests to the providers |
 | `relay.rs` | Response to the client, streamed or not |
 | `reply.rs` | Errors of the gateway |

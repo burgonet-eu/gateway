@@ -3,7 +3,7 @@
 // This software is provided under the Commons Clause License Condition v1.0.
 // See the LICENSE file for full license details.
 
-//! Requests to the providers.
+//! Requests to the providers, and connections.
 use super::gateway::Outgoing;
 use super::reply::Api;
 use crate::config::ServerConf;
@@ -152,27 +152,28 @@ pub fn request_header(
     Ok(request)
 }
 
+/// `timeout`: how long the other side can stay silent.
 pub async fn connect(
     connector: &Connector,
-    outgoing: &Outgoing<'_>,
+    url: &Url,
+    timeout: Duration,
 ) -> pingora::Result<Connection> {
-    let url = &outgoing.url;
     let (Some(host), Some(port)) = (url.host_str(), url.port_or_known_default()) else {
-        return Error::e_explain(ErrorType::ConnectError, "No host or port in proxy_pass");
+        return Error::e_explain(ErrorType::ConnectError, "No host or port in the URL");
     };
     // Resolved here because HttpPeer::new panics when the lookup fails.
-    let address = timeout(CONNECTION_TIMEOUT, tokio::net::lookup_host((host, port)))
-        .await
-        .ok()
-        .and_then(|addresses| addresses.ok()?.next())
-        .ok_or_else(|| {
-            Error::explain(ErrorType::ConnectError, format!("Unable to resolve {host}"))
-        })?;
+    let address =
+        pingora::prelude::timeout(CONNECTION_TIMEOUT, tokio::net::lookup_host((host, port)))
+            .await
+            .ok()
+            .and_then(|addresses| addresses.ok()?.next())
+            .ok_or_else(|| {
+                Error::explain(ErrorType::ConnectError, format!("Unable to resolve {host}"))
+            })?;
     let mut peer = HttpPeer::new(address, url.scheme() == "https", host.to_owned());
     peer.options.connection_timeout = Some(CONNECTION_TIMEOUT);
     peer.options.total_connection_timeout = Some(CONNECTION_TIMEOUT);
 
-    let timeout = Duration::from_secs(outgoing.model.timeout_seconds);
     let (mut session, reused) = connector.get_http_session(&peer).await?;
     session.set_read_timeout(Some(timeout));
     session.set_write_timeout(Some(timeout));

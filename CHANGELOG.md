@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.5.0] - 2026-12-22
+
+⚠️ Upgrade notes
+- **Paths under `/mcp/` now belong to the MCP servers**, except those of your own locations, which take precedence. The others answer with a JSON-RPC error.
+- The CSV export of the audit has three more columns at the end: `server`, `method` and `target`. New values are possible in `event` and `refusal`.
+- The database gets a new table, `mcp_definitions`. Version 0.4 ignores it, but can't read the audit records of the MCP servers.
+
+✨ New Features
+- MCP gateway: `mcp_servers` gives access to remote servers of the Model Context Protocol over Streamable HTTP, with the tokens, groups, trusted proxies and audit of the gateway. Revisions 2026-07-28, 2025-11-25, 2025-06-18 and 2025-03-26. See [docs/mcp.md](docs/mcp.md)
+- Rights per tool and group. What is not allowed is absent from the lists and refused. Resources and prompts are closed by default
+- New or changed tools are hidden and refused until an admin approves them, in a page of the web UI that shows what has changed. A trusted server can be accepted automatically
+- Quotas of calls for each user, group and tool
+- The audit can be searched by MCP server and tool
+
 ## [0.4.0] - 2026-12-22
 
 ⚠️ Upgrade notes

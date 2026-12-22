@@ -25,6 +25,27 @@ audit:
   #directory: audit          # next to db_filepath by default
   #max_body_size: 65536      # only the start and the end of larger bodies are kept
 
+# Remote MCP servers, at /mcp/<name>. See docs/mcp.md
+#mcp_servers:
+#  - name: tickets
+#    url: "https://tickets.example.com/mcp"
+#    api_key: "$TICKETS_KEY"          # shared by the users
+#    #api_key_header: "X-Api-Key"     # Authorization: Bearer by default
+#    disabled_groups: "interns"
+#    tools:                           # nothing else is allowed
+#      - allow: "search, get_*"
+#      - allow: "create_ticket"
+#        groups: "support, it"
+#    #resources:
+#    #  - allow: "file:///handbook/*"
+#    approval: manual                 # an admin approves the new or changed tools, or automatic
+#    quotas:
+#      - max_calls: {minute: 60}
+#      - tools: "create_*"
+#        max_calls: {minute: 5}
+# Web pages that can use the MCP servers
+#mcp_allowed_origins: ["https://chat.example.com"]
+
 # Label of the prices and costs
 #currency: EUR
 

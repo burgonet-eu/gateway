@@ -9,8 +9,9 @@ mod oidc;
 mod policy;
 mod session;
 
-pub use config::{AdminAuthConf, TrustedProxy, is_loopback, is_trusted_peer};
+pub use config::{AdminAuthConf, Secret, TrustedProxy, is_loopback, is_trusted_peer};
 pub use policy::Access;
+pub use session::random_id;
 
 use crate::app::http_util::{is_asset, json_error, json_response, read_body, response};
 use anyhow::{Context, Result, bail};
@@ -21,7 +22,7 @@ use pingora::protocols::http::ServerSession;
 use policy::{Identity, Role, authorize, is_page};
 use serde::Deserialize;
 use serde_json::json;
-use session::{Session, Store, random_id};
+use session::{Session, Store};
 use std::ops::ControlFlow;
 use std::time::Duration;
 use subtle::ConstantTimeEq;

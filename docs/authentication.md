@@ -145,6 +145,8 @@ Create an *OAuth2/OpenID* provider with a signing key: tokens signed with the cl
 | `POST /tokens`, `DELETE /tokens`          | ✅    | ❌      | own tokens only |
 | `GET /groups`                             | ✅    | ✅      | ❌             |
 | `GET /audit`, `/audit/export`, `/audit/verify` | ✅    | ✅      | ❌             |
+| `GET /mcp/definitions`                    | ✅    | ✅      | ❌             |
+| `POST`, `DELETE /mcp/definitions`         | ✅    | ❌      | ❌             |
 | Everything else                           | ✅    | ❌      | ❌             |
 
 ## API of the login

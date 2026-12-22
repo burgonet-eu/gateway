@@ -1,0 +1,256 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="UTF-8">
+    <title>MCP</title>
+    <style>
+        body { font-family: Arial, sans-serif; margin: 0; }
+        .navbar {
+            display: flex;
+            align-items: center;
+            padding: 10px 20px;
+            background-color: #f8f9fa;
+            border-bottom: 1px solid #dee2e6;
+        }
+        .navbar img {
+            height: 40px;
+            margin-right: 20px;
+        }
+        .navbar a {
+            text-decoration: none;
+            color: #007bff;
+            font-weight: bold;
+            margin-right: 20px;
+        }
+        .navbar a:hover {
+            text-decoration: underline;
+        }
+        .content {
+            padding: 20px;
+        }
+        table { border-collapse: collapse; margin: 20px 0; font-size: 14px; }
+        th, td { border: 1px solid #ddd; padding: 6px 8px; text-align: left; }
+        th { background-color: #f2f2f2; }
+        section { border: 1px solid #ddd; margin: 20px 0; padding: 0 15px 15px; }
+        h3 { overflow-wrap: anywhere; }
+        .added { background-color: #e6ffec; }
+        .removed { background-color: #ffebe9; }
+        button { padding: 5px 15px; }
+        pre { max-width: 90vw; max-height: 400px; overflow: auto; white-space: pre-wrap; margin: 4px 0; }
+        .error { color: red; }
+    </style>
+    <script src="auth.js"></script>
+</head>
+<body>
+    <div class="navbar">
+        <img src="logo.png" alt="Burgonet Gateway Logo">
+        <a href="index.html">Home</a>
+        <a href="tokens.html">Tokens</a>
+        <a href="groups.html" data-roles="admin auditor">Groups</a>
+        <a href="usage.html">Usage</a>
+        <a href="mcp.html" data-roles="admin auditor">MCP</a>
+        <a href="audit.html" data-roles="admin auditor">Audit</a>
+    </div>
+    <div class="content">
+        <h1>MCP definitions</h1>
+        <p>The models read the definitions of the tools, and may follow what they say. Read them
+            before you approve them: a tool is hidden and refused until then.</p>
+        <p id="message" role="status"></p>
+
+        <h2>Waiting for an approval</h2>
+        <button id="approve-all" data-roles="admin" hidden>Approve all the definitions below</button>
+        <div id="pending"></div>
+
+        <h2>Approved</h2>
+        <table id="approved" hidden>
+            <thead>
+                <tr>
+                    <th>Server</th>
+                    <th>Definition</th>
+                    <th>Approved by</th>
+                    <th>Time (UTC)</th>
+                    <th></th>
+                </tr>
+            </thead>
+            <tbody></tbody>
+        </table>
+    </div>
+    <script>
+        // These texts are written by third parties: only insert them with textContent.
+        const element = id => document.getElementById(id);
+        /** Larger comparisons would freeze the page. */
+        const MAX_CELLS = 4_000_000;
+        let canEdit = false;
+
+        function showMessage(text, isError = false) {
+            element('message').textContent = text;
+            element('message').className = isError ? 'error' : '';
+        }
+
+        async function request(method, definitions) {
+            const response = await fetch('/mcp/definitions', {
+                method,
+                headers: { 'Content-Type': 'application/json' },
+                body: definitions && JSON.stringify({ definitions })
+            });
+            const data = await response.json();
+            if (!response.ok) {
+                throw new Error(data.error);
+            }
+            return data;
+        }
+
+        /** Lines of a definition. Characters that can't be seen, which could hide something, are escaped. */
+        function toLines(definition) {
+            const sort = (_, value) => value && typeof value === 'object' && !Array.isArray(value)
+                ? Object.fromEntries(Object.entries(value).sort(([a], [b]) => a < b ? -1 : 1))
+                : value;
+            return JSON.stringify(definition, sort, 2).split('\n').map(line => line
+                .replace(/[\p{C}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}]/gu,
+                    c => `\\u{${c.codePointAt(0).toString(16)}}`));
+        }
+
+        /** Lines of both versions: [' ', '-' or '+', text]. */
+        function compare(before, after) {
+            let start = 0;
+            while (start < before.length && before[start] === after[start]) {
+                start++;
+            }
+            const [a, b] = [before.slice(start), after.slice(start)];
+            const lines = before.slice(0, start).map(text => [' ', text]);
+            if (a.length * b.length > MAX_CELLS) {
+                return [...lines, ...a.map(text => ['-', text]), ...b.map(text => ['+', text])];
+            }
+            // Length of the longest common part, from each pair of lines to the end
+            const common = Array.from({ length: a.length + 1 }, () => new Uint32Array(b.length + 1));
+            for (let i = a.length - 1; i >= 0; i--) {
+                for (let j = b.length - 1; j >= 0; j--) {
+                    common[i][j] = a[i] === b[j]
+                        ? common[i + 1][j + 1] + 1
+                        : Math.max(common[i + 1][j], common[i][j + 1]);
+                }
+            }
+            let [i, j] = [0, 0];
+            while (i < a.length || j < b.length) {
+                if (i < a.length && j < b.length && a[i] === b[j]) {
+                    lines.push([' ', a[i++]]);
+                    j++;
+                } else if (j === b.length || i < a.length && common[i + 1][j] >= common[i][j + 1]) {
+                    lines.push(['-', a[i++]]);
+                } else {
+                    lines.push(['+', b[j++]]);
+                }
+            }
+            return lines;
+        }
+
+        function showDefinition(version, previous) {
+            const content = document.createElement('pre');
+            const lines = previous
+                ? compare(toLines(previous.definition), toLines(version.definition))
+                : toLines(version.definition).map(text => [' ', text]);
+            for (const [sign, text] of lines) {
+                const line = document.createElement('div');
+                line.textContent = previous ? `${sign} ${text}` : text;
+                line.className = { '-': 'removed', '+': 'added' }[sign] ?? '';
+                content.append(line);
+            }
+            return content;
+        }
+
+        const describe = ({ part, name }) => part === 'tool' ? toLines(name)[0] : part;
+        const choose = ({ server, part, name, pending, approved }) =>
+            ({ server, part, name, fingerprint: (pending ?? approved).fingerprint });
+
+        function addButton(parent, text, action) {
+            const button = document.createElement('button');
+            button.textContent = text;
+            button.onclick = () => run(action);
+            parent.append(button, ' ');
+        }
+
+        async function forget(row) {
+            if (confirm(`Forget ${describe(row)} of ${row.server}? It will be refused until it is approved again.`)) {
+                await request('DELETE', [choose(row)]);
+                await load();
+            }
+        }
+
+        function addPending(row) {
+            const section = document.createElement('section');
+            const title = document.createElement('h3');
+            title.textContent = `${row.server}: ${describe(row)}`;
+            const state = document.createElement('p');
+            state.textContent = row.approved
+                ? `Changed, seen on ${row.pending.time}. The approved version is still accepted if the server offers it.`
+                : `New, seen on ${row.pending.time}`;
+            section.append(title, state, showDefinition(row.pending, row.approved));
+            if (canEdit) {
+                addButton(section, 'Approve', async () => {
+                    await request('POST', [choose(row)]);
+                    await load();
+                });
+                addButton(section, 'Forget', () => forget(row));
+            }
+            element('pending').append(section);
+        }
+
+        function addApproved(row) {
+            const line = element('approved').tBodies[0].insertRow();
+            const { by, time } = row.approved;
+            for (const value of [row.server, describe(row), by ?? 'automatic', time]) {
+                line.insertCell().textContent = value;
+            }
+            const actions = line.insertCell();
+            addButton(actions, 'Show', () => {
+                if (line.nextSibling?.className === 'details') {
+                    line.nextSibling.remove();
+                    return;
+                }
+                const details = document.createElement('tr');
+                details.className = 'details';
+                const cell = details.insertCell();
+                cell.colSpan = line.cells.length;
+                cell.append(showDefinition(row.approved));
+                line.after(details);
+            });
+            if (canEdit) {
+                addButton(actions, 'Forget', () => forget(row));
+            }
+        }
+
+        async function load() {
+            const rows = await request('GET');
+            const pending = rows.filter(row => row.pending);
+            const approved = rows.filter(row => row.approved);
+            element('pending').replaceChildren();
+            element('approved').tBodies[0].replaceChildren();
+            pending.forEach(addPending);
+            approved.forEach(addApproved);
+            element('approved').hidden = !approved.length;
+            element('approve-all').hidden = !canEdit || pending.length < 2;
+            element('approve-all').onclick = () => run(async () => {
+                if (confirm(`Approve ${pending.length} definitions?`)) {
+                    await request('POST', pending.map(choose));
+                    await load();
+                }
+            });
+            showMessage(pending.length ? '' : 'Nothing is waiting for an approval. ' +
+                'The definitions appear when a user, or a client, first lists the tools of a server.');
+        }
+
+        async function run(action) {
+            try {
+                await action();
+            } catch (error) {
+                showMessage(error.message, true);
+            }
+        }
+
+        run(async () => {
+            canEdit = (await window.auth).role === 'admin';
+            await load();
+        });
+    </script>
+</body>
+</html>

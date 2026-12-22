@@ -47,6 +47,7 @@
         <a href="tokens.html">Tokens</a>
         <a href="groups.html" data-roles="admin auditor">Groups</a>
         <a href="usage.html">Usage</a>
+        <a href="mcp.html" data-roles="admin auditor">MCP</a>
         <a href="audit.html" data-roles="admin auditor">Audit</a>
     </div>
     <div class="content">
@@ -58,6 +59,8 @@
             <label>To (included) <input type="date" name="to"></label>
             <label>User <input name="user"></label>
             <label>Model <input name="model"></label>
+            <label>MCP server <input name="server"></label>
+            <label>MCP tool <input name="target"></label>
             <label>Status <input name="status" placeholder="403 or 4xx" size="10"></label>
             <label>Refusal
                 <select name="refusal">
@@ -74,11 +77,20 @@
                     <option>blacklist</option>
                     <option>pii</option>
                     <option>check_unavailable</option>
+                    <option>origin</option>
+                    <option>session</option>
+                    <option>method</option>
+                    <option>access</option>
+                    <option>approval</option>
                 </select>
             </label>
             <label>Event
                 <select name="event">
                     <option value="request">requests</option>
+                    <option value="mcp_request">requests to MCP servers</option>
+                    <option value="mcp_definition">new definitions of MCP servers</option>
+                    <option value="mcp_approval">approvals of definitions</option>
+                    <option value="mcp_removal">removals of definitions</option>
                     <option value="audit_search">searches in the audit</option>
                     <option value="audit_export">exports of the audit</option>
                     <option value="audit_verify">verifications of the audit</option>
@@ -99,7 +111,7 @@
                     <th>Time</th>
                     <th>User</th>
                     <th>Location</th>
-                    <th>Model</th>
+                    <th>Model or tool</th>
                     <th>Status</th>
                     <th>Tokens (in / out)</th>
                     <th>Cost</th>
@@ -166,12 +178,13 @@
 
         function addRecord(record) {
             const row = element('records').tBodies[0].insertRow();
-            const { requested_model: requested, model } = record;
+            const { requested_model: requested, model, method, target } = record;
+            const used = requested && model && requested !== model ? `${requested} → ${model}` : model ?? requested;
             for (const value of [
                 record.time.replace('T', ' ').replace('Z', ''),
                 record.user,
                 record.location,
-                requested && model && requested !== model ? `${requested} → ${model}` : model ?? requested,
+                used ?? [method, target].filter(text => text).join(' '),
                 record.refusal ? `${record.status} ${record.refusal}` : record.status,
                 `${record.input_tokens} / ${record.output_tokens}`,
                 record.cost,

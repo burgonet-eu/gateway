@@ -8,6 +8,7 @@ pub mod chat;
 pub mod echo;
 pub mod gateway;
 pub mod http_util;
+pub mod mcp;
 mod relay;
 pub mod reply;
 mod upstream;

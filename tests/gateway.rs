@@ -1,5 +1,8 @@
 //! End-to-end tests: run the real binary against a local mock of the provider
 //! and of the PII service.
+#[path = "gateway/mcp.rs"]
+mod mcp;
+
 use base64::{Engine, engine::general_purpose::STANDARD};
 use flate2::{Compression, read::GzDecoder, write::GzEncoder};
 use reqwest::blocking::{Client, RequestBuilder, Response};

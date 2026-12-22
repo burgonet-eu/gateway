@@ -24,19 +24,19 @@ use std::time::Duration;
 const MODEL_HEADER: &str = "X-Burgonet-Model";
 
 /// A client that stops reading keeps a connection to the provider busy.
-const CLIENT_WRITE_TIMEOUT: Duration = Duration::from_secs(60);
+pub const CLIENT_WRITE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Decompresses as the data comes. Some providers compress their responses
 /// whatever Accept-Encoding says.
-struct Body(Option<MultiGzDecoder<Vec<u8>>>);
+pub struct Body(Option<MultiGzDecoder<Vec<u8>>>);
 
 impl Body {
-    fn new(header: &ResponseHeader) -> Self {
+    pub fn new(header: &ResponseHeader) -> Self {
         let gzip = header.headers.get(header::CONTENT_ENCODING).is_some_and(|v| v == "gzip");
         Self(gzip.then(|| MultiGzDecoder::new(Vec::new())))
     }
 
-    fn decode(&mut self, chunk: Bytes) -> Result<Bytes> {
+    pub fn decode(&mut self, chunk: Bytes) -> Result<Bytes> {
         let Some(decoder) = &mut self.0 else { return Ok(chunk) };
         decoder
             .write_all(&chunk)

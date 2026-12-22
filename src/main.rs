@@ -12,6 +12,7 @@ mod convert;
 mod cost;
 mod db;
 mod groups;
+mod mcp;
 mod model_access;
 mod pii_protection;
 mod rate_limit;
@@ -21,6 +22,7 @@ mod token_limit;
 mod tokens;
 
 use crate::app::gateway::BurgonetGateway;
+use crate::app::mcp::Mcp;
 use crate::audit::Audit;
 use crate::auth::{AdminAuth, is_loopback};
 use anonymize::Policy;
@@ -97,6 +99,8 @@ fn main() -> Result<()> {
         }
     }
 
+    let mcp = Mcp::new(&conf)?;
+
     let audit = Arc::new(Audit::open(&conf.audit, &conf.audit_directory())?);
     if conf.audit.content.is_none() {
         warn!(
@@ -126,6 +130,7 @@ fn main() -> Result<()> {
             db: db.clone(),
             audit: audit.clone(),
             anonymizers,
+            mcp,
             connector: Connector::new(Some(ConnectorOptions::from_server_conf(
                 &server.configuration,
             ))),

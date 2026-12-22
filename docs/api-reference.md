@@ -104,3 +104,19 @@ The requests of a user count for each of their groups: don't add the usage of gr
 ### Audit
 
 `GET /audit`, `GET /audit/export` and `GET /audit/verify` are described in [Audit](audit.md#api).
+
+### MCP definitions
+
+Definitions given by the [MCP servers](mcp.md#approval).
+
+| Request | Body |
+|---------|------|
+| `GET /mcp/definitions` | |
+| `POST /mcp/definitions` | `{"definitions": [{"server": "tickets", "part": "tool", "name": "search", "fingerprint": "d863..."}]}` |
+| `DELETE /mcp/definitions` | Same, `fingerprint` is not needed |
+
+`GET` returns the `approved` and `pending` versions, each with its `fingerprint`, `definition`, `time` and, if an admin approved it, `by`. `part` is `tool`, or `instructions`, whose name is empty.
+
+`POST` approves the pending versions. If one of them no longer has this fingerprint, nothing is approved and the answer is a 409. `DELETE` forgets the definitions: they have to be approved again.
+
+Both require `admin_auth`, and answer 403 otherwise.

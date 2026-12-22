@@ -94,6 +94,13 @@ pub enum Event {
     AuditSearch,
     AuditExport,
     AuditVerify,
+    /// A message to an MCP server.
+    McpRequest,
+    /// A server offers something new.
+    McpDefinition,
+    /// An admin approved a definition, or removed one.
+    McpApproval,
+    McpRemoval,
 }
 
 /// Why the gateway refused a request. The failures of the provider or of the gateway are not
@@ -118,6 +125,16 @@ pub enum Refusal {
     Pii,
     /// The service in charge of a check doesn't answer.
     CheckUnavailable,
+    /// Web page that is not allowed to use the MCP servers.
+    Origin,
+    /// Missing, unknown, or of another user.
+    Session,
+    /// Not relayed.
+    Method,
+    /// Tool, prompt or resource that is not allowed, or doesn't exist.
+    Access,
+    /// The definition of the tool is not approved.
+    Approval,
 }
 
 /// Bodies of an exchange, as the provider saw them.
@@ -154,6 +171,13 @@ pub struct Record {
     /// Model used to answer.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// MCP server, method of the protocol, and name of the tool or prompt, or URI of the resource.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub server: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub method: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
     /// Status sent to the client, 0 if it left before.
     pub status: u16,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -231,6 +255,8 @@ pub struct Filter {
     pub user: Option<String>,
     /// Requested or used model.
     pub model: Option<String>,
+    pub server: Option<String>,
+    pub target: Option<String>,
     /// First and last status.
     pub status: Option<(u16, u16)>,
     pub refusal: Option<RefusalFilter>,
@@ -384,9 +410,22 @@ impl Audit {
     /// Records that somebody reads the audit. Fails if it can't be written on the disk: the
     /// audit must then not be shown. Blocks.
     pub fn record_access(&self, record: Record) -> Result<()> {
-        let (sender, written) = sync_channel(1);
-        self.enqueue(Utc::now(), record, Some(sender));
-        written.recv_timeout(FLUSH_TIMEOUT).context("The access to the audit can't be recorded")
+        self.record_all(vec![record]).context("The access to the audit can't be recorded")
+    }
+
+    /// Records what must have a trace before it is done. Blocks, and fails if a record can't be
+    /// written on the disk.
+    pub fn record_all(&self, records: Vec<Record>) -> Result<()> {
+        let written: Vec<_> = records
+            .into_iter()
+            .map(|record| {
+                let (sender, written) = sync_channel(1);
+                self.enqueue(Utc::now(), record, Some(sender));
+                written
+            })
+            .collect();
+        written.iter().try_for_each(|written| written.recv_timeout(FLUSH_TIMEOUT))?;
+        Ok(())
     }
 
     fn enqueue(&self, time: DateTime<Utc>, mut record: Record, written: Option<SyncSender<()>>) {
@@ -995,6 +1034,8 @@ impl Filter {
             && is(&self.request_id, &[Some(&record.request_id)])
             && is(&self.user, &[record.user.as_deref()])
             && is(&self.model, &[record.model.as_deref(), record.requested_model.as_deref()])
+            && is(&self.server, &[record.server.as_deref()])
+            && is(&self.target, &[record.target.as_deref()])
             && self.status.is_none_or(|(min, max)| (min..=max).contains(&record.status))
             && self.refusal.is_none_or(|refusal| match refusal {
                 RefusalFilter::Any => record.refusal.is_some(),
@@ -1097,6 +1138,8 @@ impl Query {
                 "request_id" => set(&mut filter.request_id, text()),
                 "user" => set(&mut filter.user, text()),
                 "model" => set(&mut filter.model, text()),
+                "server" => set(&mut filter.server, text()),
+                "target" => set(&mut filter.target, text()),
                 "status" => set(&mut filter.status, parse_status(&value)),
                 "refusal" if value == "any" => set(&mut filter.refusal, Some(RefusalFilter::Any)),
                 "refusal" => set(&mut filter.refusal, parse_name(&value).map(RefusalFilter::Only)),
@@ -1158,7 +1201,8 @@ impl Format {
     pub fn header(self) -> String {
         const COLUMNS: &str = "id,time,event,request_id,user,groups,location,requested_model,\
             model,status,refusal,detail,input_tokens,output_tokens,cost,duration_ms,client,\
-            request_bytes,response_bytes,anonymized,bodies_lost,request,response\r\n";
+            request_bytes,response_bytes,anonymized,bodies_lost,request,response,\
+            server,method,target\r\n";
         if self == Format::Csv { COLUMNS.to_string() } else { String::new() }
     }
 
@@ -1217,6 +1261,9 @@ fn write_csv(output: &mut String, row: &Row) {
         record.bodies_lost.to_string(),
         text(&row.request),
         text(&row.response),
+        text(&record.server),
+        text(&record.method),
+        text(&record.target),
     ];
     output.push_str(&cells.join(","));
     output.push_str("\r\n");
@@ -1591,7 +1638,7 @@ mod tests {
             line,
             "1,2030-01-01T00:00:00.000Z,request,\"\",\"'=HYPERLINK(\"\"http://evil\"\")\",\"\",\
              \"/chat\",\"\",\"m\",200,rate_limit,\"a \"\"b\"\",\r\nc\",0,0,,0,::1,0,0,false,false,\
-             \"' @SUM(A1)\",\"\"\r\n"
+             \"' @SUM(A1)\",\"\",\"\",\"\",\"\"\r\n"
         );
         let cells = |line: &str| line.matches(',').count();
         // One comma is in the detail.

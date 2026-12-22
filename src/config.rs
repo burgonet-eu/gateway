@@ -6,6 +6,7 @@
 use crate::anonymize::AnonymizationConf;
 use crate::auth::{AdminAuthConf, TrustedProxy};
 use crate::cost::{Amount, Prices};
+use crate::mcp::McpServerConf;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -145,6 +146,12 @@ pub struct ServerConf {
     pub currency: String,
     #[serde(default)]
     pub audit: AuditConf,
+    /// See docs/mcp.md
+    #[serde(default)]
+    pub mcp_servers: Vec<McpServerConf>,
+    /// Web pages that can use the MCP servers, e.g. `https://chat.example.com`.
+    #[serde(default)]
+    pub mcp_allowed_origins: Vec<String>,
 }
 
 /// Iterates over the items of a comma separated list.

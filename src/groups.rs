@@ -26,6 +26,10 @@ impl Consumer {
         Ok(Consumer { user, groups: groups.unwrap_or_default() })
     }
 
+    pub fn is_in(&self, group: &str) -> bool {
+        self.groups.iter().any(|own| own == group)
+    }
+
     /// The user, then each of their groups.
     pub fn owners(&self) -> impl Iterator<Item = Owner<'_>> {
         let groups = self.groups.iter().map(|group| ("group", group.as_str()));

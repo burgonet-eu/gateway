@@ -5,13 +5,14 @@
 
 //! Requests of the users: who sends them, which model answers them, and what is
 //! checked before they leave.
+use super::mcp::{self, Mcp};
 use super::relay;
 use super::reply::{Api, Failure, Refusal, insert_cors_headers, send};
 use super::upstream::{self, Response};
 use crate::anonymize::{Outcome, Policy};
 use crate::audit::{self, Audit, Content, Record};
 use crate::auth::is_trusted_peer;
-use crate::config::{ModelConfig, ServerConf, split_list};
+use crate::config::{ContentMode, ModelConfig, ServerConf, split_list};
 use crate::convert::request_to_provider;
 use crate::cost::Amount;
 use crate::groups::Consumer;
@@ -33,7 +34,7 @@ use redb::Database;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use url::Url;
 use uuid::Uuid;
 
@@ -46,8 +47,7 @@ fn find_blacklisted_word<'a>(text: &[u8], words: &'a str) -> Option<&'a str> {
 }
 
 fn is_in_disabled_group(consumer: &Consumer, model: &ModelConfig) -> bool {
-    split_list(&model.disabled_groups)
-        .any(|disabled| consumer.groups.iter().any(|group| group == disabled))
+    split_list(&model.disabled_groups).any(|disabled| consumer.is_in(disabled))
 }
 
 /// `None` for the echo service, whose responses have no usage.
@@ -100,13 +100,13 @@ fn unescape(body: &Bytes, json: &Value) -> Bytes {
 
 /// Reads the whole body: it is checked before anything is sent to a provider,
 /// and may be sent again to a fallback model.
-async fn read_body(session: &mut Session) -> Result<Bytes, Failure> {
+pub async fn read_body(session: &mut Session, max: usize) -> Result<Bytes, Failure> {
     if session.req_header().headers.contains_key(header::EXPECT) {
         session.write_continue_response().await?;
     }
     let mut body = Vec::new();
     while let Some(chunk) = session.read_request_body().await? {
-        if body.len() + chunk.len() > MAX_REQUEST_BYTES {
+        if body.len() + chunk.len() > max {
             return Err(Refusal::new(413, "request_too_large", "Request body too large").into());
         }
         body.extend_from_slice(&chunk);
@@ -123,6 +123,7 @@ pub struct BurgonetGateway {
     pub audit: Arc<Audit>,
     /// By location
     pub anonymizers: HashMap<String, Policy>,
+    pub mcp: Mcp,
     pub connector: Connector,
 }
 
@@ -130,24 +131,30 @@ pub struct GatewayContext {
     request_id: Uuid,
     time: chrono::DateTime<chrono::Utc>,
     start: Instant,
-    consumer: Option<Consumer>,
+    pub consumer: Option<Consumer>,
     /// Model requested, then the one really used.
     model: Option<ModelConfig>,
     requested_model: Option<String>,
-    refusal: Option<audit::Refusal>,
+    pub refusal: Option<audit::Refusal>,
     /// Message of the refusal
-    detail: Option<String>,
+    pub detail: Option<String>,
     /// For the audit: what the provider received, or what the client sent if the
     /// request was refused.
-    request_body: Bytes,
+    pub request_body: Bytes,
     /// For the audit: what the provider answered.
     response_body: Vec<u8>,
     anonymized: bool,
     keep_response: bool,
     pub tally: Tally,
+    /// Set for the requests to the MCP servers.
+    pub mcp: Option<mcp::Trace>,
 }
 
 impl GatewayContext {
+    pub fn mcp_trace(&mut self) -> &mut mcp::Trace {
+        self.mcp.get_or_insert_default()
+    }
+
     /// Keeps a part of the response, before the personal data is restored.
     pub fn audit_response(&mut self, chunk: &[u8]) {
         if self.keep_response {
@@ -172,7 +179,7 @@ pub struct Outgoing<'a> {
 
 impl BurgonetGateway {
     /// Identifies the user from the bearer token, or else from a trusted header.
-    fn authenticate(&self, session: &Session) -> anyhow::Result<Option<String>> {
+    pub fn authenticate(&self, session: &Session) -> anyhow::Result<Option<String>> {
         let headers = &session.req_header().headers;
         let header_value = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
 
@@ -244,7 +251,7 @@ impl BurgonetGateway {
             Some(model) => {
                 ctx.model = Some(model.clone());
                 self.check_access(&consumer, model, ctx.time)?;
-                ctx.request_body = read_body(session).await?;
+                ctx.request_body = read_body(session, MAX_REQUEST_BYTES).await?;
                 let json = parse_body(&ctx.request_body)?;
                 ctx.requested_model = named(&json);
                 (model, json)
@@ -258,7 +265,7 @@ impl BurgonetGateway {
                     }
                     _ => return Err(Refusal::new(404, "unknown_url", "Unknown URL").into()),
                 }
-                ctx.request_body = read_body(session).await?;
+                ctx.request_body = read_body(session, MAX_REQUEST_BYTES).await?;
                 let json = parse_body(&ctx.request_body)?;
                 ctx.requested_model = named(&json);
                 let name = json["model"].as_str().ok_or_else(|| {
@@ -440,7 +447,9 @@ impl BurgonetGateway {
     ) -> Result<Result<Response>, Failure> {
         let header = upstream::request_header(outgoing, api, session.req_header(), &self.conf)?;
         loop {
-            let connection = match upstream::connect(&self.connector, outgoing).await {
+            let timeout = Duration::from_secs(outgoing.model.timeout_seconds);
+            let connection = match upstream::connect(&self.connector, &outgoing.url, timeout).await
+            {
                 Ok(connection) => connection,
                 Err(e) => return Ok(Err(e)),
             };
@@ -529,6 +538,7 @@ impl ProxyHttp for BurgonetGateway {
             anonymized: false,
             keep_response: self.audit.wants_content(),
             tally: Tally::default(),
+            mcp: None,
         }
     }
 
@@ -537,6 +547,15 @@ impl ProxyHttp for BurgonetGateway {
     /// Pingora could forward them itself, but it only keeps the first 64 KB of a
     /// request to send it again to another provider.
     async fn request_filter(&self, session: &mut Session, ctx: &mut Self::CTX) -> Result<bool> {
+        let path = session.req_header().uri.path().to_owned();
+        let location = self.conf.models.iter().find(|m| m.location == path);
+        if location.is_none() && path.starts_with(mcp::PREFIX) {
+            // Never in the text log
+            ctx.keep_response = self.conf.audit.content == Some(ContentMode::Full);
+            self.handle_mcp(session, ctx, &path).await?;
+            return Ok(true);
+        }
+
         // CORS preflight
         if session.req_header().method == Method::OPTIONS {
             let mut response = ResponseHeader::build(200, None)?;
@@ -547,14 +566,12 @@ impl ProxyHttp for BurgonetGateway {
             return Ok(true);
         }
 
-        let path = session.req_header().uri.path().to_owned();
         if path == "/" {
             self.respond_locations(session).await?;
             return Ok(true);
         }
 
         // Before the unified API: a location may already have one of its paths.
-        let location = self.conf.models.iter().find(|m| m.location == path);
         let is_unified = location.is_none() && path.starts_with("/v1/");
         let api = if is_unified { Api::OpenAi } else { Api::Native };
         match self.serve(session, ctx, api, location).await {
@@ -587,6 +604,13 @@ impl ProxyHttp for BurgonetGateway {
             return;
         }
 
+        let trace = ctx.mcp.take();
+        // They only keep the sessions open.
+        let is_ping = |trace: &mcp::Trace| trace.method.as_deref() == Some("ping");
+        if ctx.refusal.is_none() && trace.as_ref().is_some_and(is_ping) {
+            return;
+        }
+
         let tally = ctx.tally;
         self.req_metric.inc();
         self.input_tokens.inc_by(tally.input);
@@ -615,11 +639,18 @@ impl ProxyHttp for BurgonetGateway {
         let content = match ctx.refusal {
             // It must not be found in the logs either.
             Some(audit::Refusal::Pii | audit::Refusal::CheckUnavailable) => None,
+            _ if trace.is_some() && self.conf.audit.content.is_none() => None,
             _ if ctx.anonymized => Some(Content::Anonymized { request, response }),
             _ => Some(Content::Original { request, response }),
         };
         let consumer = ctx.consumer.take().unwrap_or_default();
+        let event = if trace.is_some() { audit::Event::McpRequest } else { audit::Event::Request };
+        let trace = trace.unwrap_or_default();
         self.audit.record(Record {
+            event,
+            server: trace.server,
+            method: trace.method,
+            target: trace.target,
             request_id: ctx.request_id.to_string(),
             user: Some(consumer.user).filter(|user| !user.is_empty()),
             groups: consumer.groups,

@@ -8,6 +8,7 @@ nav:
     - Configuration: configuration.md
     - Authentication: authentication.md
     - PII Protection: pii-protection.md
+    - MCP Servers: mcp.md
     - API Reference: api-reference.md
     - Chat Interface: chat-interface.md
   - Technical Documentation:

@@ -26,6 +26,9 @@ pub const MODEL_USAGE: TableDefinition<(&str, &str, &str, &str), (u64, u64)> =
 /// requests, so it doesn't change with the prices.
 pub const MODEL_COST: TableDefinition<(&str, &str, &str, &str), u64> =
     TableDefinition::new("model_cost");
+/// Server, part and name -> definitions, in JSON. See [`crate::mcp::definitions`].
+pub const MCP_DEFINITIONS: TableDefinition<(&str, &str, &str), &[u8]> =
+    TableDefinition::new("mcp_definitions");
 
 /// Token -> user, before version 0.3.
 const PLAINTEXT_TOKENS: TableDefinition<&str, &str> = TableDefinition::new("tokens");
@@ -62,6 +65,7 @@ fn create_tables(db: &Database) -> Result<()> {
     txn.open_table(USAGE)?;
     txn.open_table(MODEL_USAGE)?;
     txn.open_table(MODEL_COST)?;
+    txn.open_table(MCP_DEFINITIONS)?;
     txn.commit()?;
     Ok(())
 }
@@ -125,6 +129,7 @@ fn hash_tokens(path: &Path) -> Result<()> {
         copy_table(&from, &to, USAGE)?;
         copy_table(&from, &to, MODEL_USAGE)?;
         copy_table(&from, &to, MODEL_COST)?;
+        copy_table(&from, &to, MCP_DEFINITIONS)?;
         copy_table(&from, &to, TOKENS)?;
         let plaintext = from.open_table(PLAINTEXT_TOKENS)?;
         {

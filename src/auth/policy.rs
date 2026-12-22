@@ -56,7 +56,9 @@ pub fn authorize(method: &str, path: &str, identity: &Identity) -> Access {
     match (identity.role, method) {
         (Role::Admin, _) => Access::All,
         (_, "GET") if is_page(path) => Access::ReadAll,
-        (Role::Auditor, "GET") if usage || audit || matches!(path, "/tokens" | "/groups") => {
+        (Role::Auditor, "GET")
+            if usage || audit || matches!(path, "/tokens" | "/groups" | "/mcp/definitions") =>
+        {
             Access::ReadAll
         }
         (Role::User, "GET") if is_usage(path.strip_suffix("/models").unwrap_or(path)) => own(),
@@ -124,6 +126,9 @@ mod tests {
             ("GET", "/audit/verify", Access::ReadAll, Access::Deny),
             ("DELETE", "/audit", Access::Deny, Access::Deny),
             ("GET", "/audit/other", Access::Deny, Access::Deny),
+            ("GET", "/mcp/definitions", Access::ReadAll, Access::Deny),
+            ("POST", "/mcp/definitions", Access::Deny, Access::Deny),
+            ("DELETE", "/mcp/definitions", Access::Deny, Access::Deny),
             ("GET", "/tokens/", Access::Deny, Access::Deny),
             ("GET", "//tokens", Access::Deny, Access::Deny),
             ("GET", "/usages", Access::Deny, Access::Deny),
