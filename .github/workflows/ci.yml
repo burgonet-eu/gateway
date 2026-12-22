@@ -14,6 +14,7 @@ env:
 jobs:
   test:
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-24.04, macos-15]
     runs-on: ${{ matrix.os }}
@@ -22,4 +23,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
-      - run: cargo test --locked
+      - run: cargo test --locked 2>&1 | tee test.log
+        shell: bash
+      - name: Annotate failures
+        if: failure()
+        run: |
+          [ -f test.log ] || exit 0
+          grep -A6 'panicked at' test.log | cut -c1-600 | head -60 |
+            awk '{ printf "%s%%0A", $0 } END { print "" }' | sed 's/^/::error title=Test failures::/'
