@@ -7,10 +7,9 @@ The Burgonet Gateway provides a web-based chat interface for interacting with su
 ## Features
 
 - 🗨️ **Conversation History**: View and manage past conversations
-- 🤖 **Model Selection**: Choose from available LLM models
+- 🤖 **Model Selection**: Choose from the models that your token gives access to, whatever their provider
 - 🔑 **Token Management**: Set and save API tokens
 - 🌐 **Server Configuration**: Configure gateway URL
-- 📝 **Message Formatting**: Supports markdown and code blocks
 - ⏱️ **Real-time Responses**: Streamed responses for fast interaction
 
 ## Accessing the Chat Interface
@@ -58,10 +57,10 @@ chat_port: 6190       # Port for chat interface
 
 - **Enter**: Send message (without shift)
 - **Shift+Enter**: New line in message input
-- **Ctrl+Enter**: Send message (alternative)
-- **Esc**: Clear message input
 
 ## Troubleshooting
+
+The page uses the [unified API](api-reference.md#unified-api) of the gateway. The models are loaded when the page opens and when the URL and the token are saved.
 
 **Issue**: Chat interface not loading
 - Verify chat service is running

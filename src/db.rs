@@ -22,6 +22,10 @@ pub const USAGE: TableDefinition<&str, u64> = TableDefinition::new("usage");
 /// -> input and output tokens.
 pub const MODEL_USAGE: TableDefinition<(&str, &str, &str, &str), (u64, u64)> =
     TableDefinition::new("model_usage");
+/// Same keys -> cost, in billionths of the currency. Computed at the time of the
+/// requests, so it doesn't change with the prices.
+pub const MODEL_COST: TableDefinition<(&str, &str, &str, &str), u64> =
+    TableDefinition::new("model_cost");
 
 /// Token -> user, before version 0.3.
 const PLAINTEXT_TOKENS: TableDefinition<&str, &str> = TableDefinition::new("tokens");
@@ -57,6 +61,7 @@ fn create_tables(db: &Database) -> Result<()> {
     txn.open_table(GROUPS)?;
     txn.open_table(USAGE)?;
     txn.open_table(MODEL_USAGE)?;
+    txn.open_table(MODEL_COST)?;
     txn.commit()?;
     Ok(())
 }
@@ -119,6 +124,7 @@ fn hash_tokens(path: &Path) -> Result<()> {
         copy_table(&from, &to, GROUPS)?;
         copy_table(&from, &to, USAGE)?;
         copy_table(&from, &to, MODEL_USAGE)?;
+        copy_table(&from, &to, MODEL_COST)?;
         copy_table(&from, &to, TOKENS)?;
         let plaintext = from.open_table(PLAINTEXT_TOKENS)?;
         {

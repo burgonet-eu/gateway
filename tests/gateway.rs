@@ -8,10 +8,16 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const TOKEN: &str = "0123456789abcdef0123456789abcdef";
+
+const OPENAI: &str = include_str!("fixtures/streams/openai.sse");
+const ANTHROPIC: &str = include_str!("fixtures/streams/anthropic.sse");
+const GEMINI: &str = include_str!("fixtures/streams/gemini.sse");
+const OLLAMA: &str = include_str!("fixtures/streams/ollama.ndjson");
 
 struct Gateway {
     process: Child,
@@ -21,6 +27,36 @@ struct Gateway {
     admin_port: u16,
     metrics_port: u16,
     chat_port: u16,
+    provider: Arc<Provider>,
+}
+
+/// A request received by the mock
+#[derive(Clone)]
+struct Received {
+    path: String,
+    headers: String,
+    body: Value,
+}
+
+/// State of the mock provider
+#[derive(Default)]
+struct Provider {
+    requests: Mutex<Vec<Received>>,
+    /// Lets the `/gated` streams go on after their first event.
+    released: AtomicBool,
+    /// The gateway has closed the connection during a stream.
+    abandoned: AtomicBool,
+}
+
+impl Provider {
+    /// Requests received on a path since the last call
+    fn take(&self, path: &str) -> Vec<Received> {
+        let mut requests = self.requests.lock().unwrap();
+        let (taken, others) =
+            std::mem::take(&mut *requests).into_iter().partition(|r| r.path.starts_with(path));
+        *requests = others;
+        taken
+    }
 }
 
 impl Drop for Gateway {
@@ -45,11 +81,13 @@ fn free_port() -> u16 {
 /// Answers according to the path, and echoes the received headers.
 fn mock_response(path: &str, headers: &[String], body: &[u8]) -> (u16, &'static str, Vec<u8>) {
     let usage = json!({
+        "choices": [{"index": 0, "finish_reason": "stop",
+            "message": {"role": "assistant", "content": "Hello"}}],
         "usage": {"prompt_tokens": 3, "completion_tokens": 5},
         "path": path,
         "headers": headers,
     });
-    match path {
+    match path.split('?').next().unwrap() {
         "/pii" => {
             let request: Value = serde_json::from_slice(body).unwrap();
             let text = STANDARD.decode(request["text"].as_str().unwrap()).unwrap();
@@ -61,9 +99,34 @@ fn mock_response(path: &str, headers: &[String], body: &[u8]) -> (u16, &'static 
                 "usage": {
                     "input_tokens": 3, "output_tokens": 5,
                     "cache_creation_input_tokens": 10, "cache_read_input_tokens": 100},
+                "content": [{"type": "text", "text": "Hello"}],
+                "stop_reason": "end_turn",
                 "headers": headers,
             });
             (200, "", response.to_string().into_bytes())
+        }
+        "/gemini:generateContent" => {
+            let response = json!({
+                "candidates": [{"content": {"parts": [
+                    {"text": "Hmm", "thought": true}, {"text": "Hello"}]}, "finishReason": "STOP"}],
+                "usageMetadata": {
+                    "promptTokenCount": 3, "candidatesTokenCount": 5, "thoughtsTokenCount": 40},
+            });
+            (200, "", response.to_string().into_bytes())
+        }
+        "/ollama" => {
+            let response = json!({
+                "message": {"role": "assistant", "content": "Hello"},
+                "done": true, "done_reason": "stop", "prompt_eval_count": 3, "eval_count": 5});
+            (200, "", response.to_string().into_bytes())
+        }
+        "/invalid" => {
+            (400, "", br#"{"error":{"type":"invalid_request_error","message":"Bad"}}"#.to_vec())
+        }
+        "/broken" => (503, "Retry-After: 7\r\n", b"<html>Maintenance</html>".to_vec()),
+        "/hang" => {
+            std::thread::sleep(Duration::from_secs(30));
+            (200, "", Vec::new())
         }
         "/error" => (429, "", br#"{"error":"provider overloaded"}"#.to_vec()),
         "/gzip" => {
@@ -80,7 +143,7 @@ fn mock_response(path: &str, headers: &[String], body: &[u8]) -> (u16, &'static 
     }
 }
 
-fn mock_connection(mut stream: TcpStream) -> std::io::Result<()> {
+fn mock_connection(mut stream: TcpStream, provider: &Provider) -> std::io::Result<()> {
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut lines = Vec::new();
     loop {
@@ -91,7 +154,9 @@ fn mock_connection(mut stream: TcpStream) -> std::io::Result<()> {
         if line.trim().is_empty() {
             break;
         }
-        lines.push(line.trim().to_lowercase());
+        // The names of the headers have no case, the path does.
+        let line = line.trim();
+        lines.push(if lines.is_empty() { line.to_owned() } else { line.to_lowercase() });
     }
     let mut body = Vec::new();
     if let Some(length) = lines.iter().find_map(|l| l.strip_prefix("content-length: ")) {
@@ -111,6 +176,22 @@ fn mock_connection(mut stream: TcpStream) -> std::io::Result<()> {
         }
     }
     let path = lines[0].split(' ').nth(1).unwrap().to_string();
+    let json: Value = serde_json::from_slice(&body).unwrap_or_default();
+    provider.requests.lock().unwrap().push(Received {
+        path: path.clone(),
+        headers: lines[1..].join("\n"),
+        body: json.clone(),
+    });
+    if mock_stream(&mut stream, &path, &json, provider)? {
+        return Ok(());
+    }
+    if path == "/stale" {
+        // Closes the connection when it receives a second request on it.
+        let usage = r#"{"usage":{"prompt_tokens":3,"completion_tokens":5}}"#;
+        write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{usage}", usage.len())?;
+        reader.read_line(&mut String::new())?;
+        return Ok(());
+    }
     let (status, headers, body) = mock_response(&path, &lines[1..], &body);
     write!(
         stream,
@@ -120,12 +201,86 @@ fn mock_connection(mut stream: TcpStream) -> std::io::Result<()> {
     stream.write_all(&body)
 }
 
-fn start_mock() -> u16 {
+/// Answers with a stream if the path and the request ask for one.
+fn mock_stream(
+    stream: &mut TcpStream,
+    path: &str,
+    request: &Value,
+    provider: &Provider,
+) -> std::io::Result<bool> {
+    let events = |text: &str| -> Vec<Vec<u8>> {
+        text.split_inclusive("\n\n").map(|event| event.as_bytes().to_vec()).collect()
+    };
+    let asked = request["stream"] == true;
+    let usage_asked = request["stream_options"]["include_usage"] == true;
+    let mut openai = events(OPENAI);
+    if !usage_asked {
+        openai.retain(|event| !String::from_utf8_lossy(event).contains(r#""choices":[]"#));
+    }
+    let route = path.trim_start_matches('/').split(['?', '-']).next().unwrap();
+    let (kind, chunks) = match route {
+        "gated" | "cut" | "endless" | "openai" if asked => ("text/event-stream", openai),
+        "gzip" if asked => {
+            let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+            let mut chunks = Vec::new();
+            for event in &openai {
+                encoder.write_all(event)?;
+                encoder.flush()?;
+                chunks.push(std::mem::take(encoder.get_mut()));
+            }
+            chunks.push(encoder.finish()?);
+            ("text/event-stream\r\nContent-Encoding: gzip", chunks)
+        }
+        "anthropic" if asked => ("text/event-stream", events(ANTHROPIC)),
+        "gemini:streamGenerateContent" => ("text/event-stream", events(GEMINI)),
+        // Streams by default
+        "ollama" if request["stream"] != false => {
+            let lines = OLLAMA.split_inclusive('\n').map(|line| line.as_bytes().to_vec());
+            ("application/x-ndjson", lines.collect())
+        }
+        _ => return Ok(false),
+    };
+
+    write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\n\
+         Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+    )?;
+    let mut send = |chunk: &[u8]| -> std::io::Result<()> {
+        write!(stream, "{:x}\r\n", chunk.len())?;
+        stream.write_all(chunk)?;
+        stream.write_all(b"\r\n")
+    };
+    for (i, chunk) in chunks.iter().enumerate() {
+        // The second event has the first text.
+        if i == 2 && (route == "gated" || path.ends_with("gated")) {
+            while !provider.released.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        if i == 3 && route == "cut" {
+            return Ok(true);
+        }
+        if i == 2 && route == "endless" {
+            while send(chunk).is_ok() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            provider.abandoned.store(true, Ordering::SeqCst);
+            return Ok(true);
+        }
+        send(chunk)?;
+    }
+    stream.write_all(b"0\r\n\r\n")?;
+    Ok(true)
+}
+
+fn start_mock(provider: Arc<Provider>) -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
-            std::thread::spawn(move || mock_connection(stream));
+            let provider = provider.clone();
+            std::thread::spawn(move || mock_connection(stream, &provider));
         }
     });
     port
@@ -139,9 +294,11 @@ impl Gateway {
     fn start_with(prepare: impl FnOnce(&Path)) -> Self {
         let dir = tempfile::tempdir().unwrap();
         prepare(dir.path());
-        let mock = start_mock();
+        let provider = Arc::<Provider>::default();
+        let mock = start_mock(provider.clone());
         let [port, admin_port, metrics_port, chat_port, echo_port] =
             std::array::from_fn(|_| free_port());
+        let provider_url = |path: &str| format!("http://127.0.0.1:{mock}/{path}");
         let model = |name: &str, extra: Value| {
             let mut model = json!({
                 "location": format!("/{name}"),
@@ -185,6 +342,52 @@ impl Gateway {
                 model("many-models", json!({"allowed_models": "small, large"})),
                 model("any-model", json!({"allowed_models": "*"})),
                 model("anthropic", json!({"parser": "anthropic"})),
+                model("stale", json!({})),
+                model("gated", json!({})),
+                model("gated-gzip", json!({"proxy_pass": provider_url("gzip-gated")})),
+                model("gated-ollama", json!({
+                    "parser": "ollama", "proxy_pass": provider_url("ollama-gated")})),
+                model("cut", json!({})),
+                model("endless", json!({})),
+                model("quota-stream", json!({
+                    "proxy_pass": provider_url("endless"),
+                    "quotas": [{"max_tokens": {"month": 1}}]})),
+                model("ollama", json!({"parser": "ollama"})),
+                model("gemini", json!({
+                    "parser": "gemini",
+                    "proxy_pass": provider_url("gemini:generateContent?key=$PROVIDER_KEY")})),
+                model("gemini-native", json!({
+                    "parser": "gemini",
+                    "proxy_pass": provider_url("gemini:streamGenerateContent?alt=sse")})),
+                model("llamacpp", json!({"parser": "llamacpp"})),
+                // A second location with the same model, open to other groups
+                model("open-location", json!({"model_name": "no-it", "disabled_groups": "sales"})),
+                model("invalid", json!({"parser": "anthropic"})),
+                model("fallback-status", json!({
+                    "proxy_pass": provider_url("broken"),
+                    "fallback_models": "error, finance-only, no-pii, anthropic"})),
+                model("fallback-down", json!({
+                    "proxy_pass": "http://127.0.0.1:1/", "fallback_models": "openai"})),
+                model("fallback-timeout", json!({
+                    "proxy_pass": provider_url("hang"),
+                    "timeout_seconds": 1, "fallback_models": "openai"})),
+                model("fallback-refused", json!({
+                    "proxy_pass": provider_url("broken"),
+                    "fallback_models": "finance-only, no-pii, quota"})),
+                model("fallback-invalid", json!({
+                    "parser": "anthropic",
+                    "proxy_pass": provider_url("invalid"), "fallback_models": "openai"})),
+                model("finance-only", json!({"disabled_groups": "it"})),
+                model("no-pii", json!({
+                    "pii_protection_url": provider_url("pii"), "blacklist_words": "mycorp"})),
+                model("priced", json!({
+                    "prices": {"input": 2, "output": 8.5},
+                    "quotas": [{"max_cost": {"month": 0.00009}}]})),
+                model("priced-anthropic", json!({
+                    "parser": "anthropic",
+                    "proxy_pass": provider_url("anthropic"),
+                    "prices": {"input": 3, "output": 15, "cached_input": 0.3},
+                    "quotas": [{"group": "it", "max_cost": {"day": 0.00001}}]})),
                 model("echo", json!({
                     "parser": "echo",
                     "proxy_pass": format!("http://127.0.0.1:{echo_port}/echo")})),
@@ -204,7 +407,8 @@ impl Gateway {
             .spawn()
             .unwrap();
         let http = Client::builder().no_proxy().timeout(Duration::from_secs(10)).build().unwrap();
-        let mut gateway = Gateway { process, dir, http, port, admin_port, metrics_port, chat_port };
+        let mut gateway =
+            Gateway { process, dir, http, port, admin_port, metrics_port, chat_port, provider };
         let start = Instant::now();
         for port in [port, admin_port, metrics_port, chat_port, echo_port] {
             while TcpStream::connect(("127.0.0.1", port)).is_err() {
@@ -232,6 +436,14 @@ impl Gateway {
     fn chat(&self, path: &str, message: &str) -> Response {
         let body = json!({"messages": [{"role": "user", "content": message}]});
         self.request(path).bearer_auth("your_token_here").json(&body).send().unwrap()
+    }
+
+    /// Sends a request to the unified API as alice.
+    fn unified(&self, model: &str, extra: Value) -> Response {
+        let mut body = json!({"model": model, "messages": [{"role": "user", "content": "Hi"}]});
+        body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        let request = self.request("/v1/chat/completions").bearer_auth("your_token_here");
+        request.json(&body).send().unwrap()
     }
 
     fn admin(&self, path: &str) -> String {
@@ -455,13 +667,13 @@ fn anthropic() {
     };
     let headers = request(None);
     assert!(headers.contains("authorization: bearer provider-secret"), "{headers}");
-    assert!(headers.contains("anthropic-version: 2026-10-21"), "{headers}");
+    assert!(headers.contains("anthropic-version: 2023-06-01"), "{headers}");
     for private in ["x-api-key", "key-of-the-user", "your_token_here", "origin"] {
         assert!(!headers.contains(private), "{private}: {headers}");
     }
-    let headers = request(Some("2023-06-01"));
-    assert!(headers.contains("anthropic-version: 2023-06-01"), "{headers}");
-    assert!(!headers.contains("2026-10-21"), "{headers}");
+    let headers = request(Some("2026-10-21"));
+    assert!(headers.contains("anthropic-version: 2026-10-21"), "{headers}");
+    assert!(!headers.contains("2023-06-01"), "{headers}");
 
     // Tokens written to and read from the cache are input tokens.
     gateway.wait_for_usage("daily", ":alice:in", 226);
@@ -606,7 +818,7 @@ fn web_pages_and_model_list() {
         (gateway.admin_port, "/logo.png", "image/png"),
         (gateway.admin_port, "/style.css", "text/css"),
         (gateway.chat_port, "/", "text/html"),
-        (gateway.chat_port, "/parsers.js", "text/javascript"),
+        (gateway.admin_port, "/chart.js", "text/javascript"),
     ] {
         let response = get(port, path);
         assert_eq!(response.status(), 200, "{path}");
@@ -638,4 +850,454 @@ fn migrates_databases_of_version_0_1() {
     assert!(usage.as_array().unwrap().contains(&json!({"W:202651:alice:in": 0})), "{usage}");
     let backup = std::fs::read(gateway.dir.path().join("data.redb.v2.bak")).unwrap();
     assert!(backup == old);
+}
+
+/// Payloads of the events of a stream
+fn events(stream: &str) -> Vec<Value> {
+    let data = stream.lines().filter_map(|line| line.strip_prefix("data: "));
+    data.filter(|data| *data != "[DONE]").map(|data| serde_json::from_str(data).unwrap()).collect()
+}
+
+/// Generated text of OpenAI chunks
+fn text(stream: &str) -> String {
+    let events = events(stream);
+    let deltas = events.iter().map(|event| &event["choices"][0]["delta"]["content"]);
+    deltas.filter_map(Value::as_str).collect()
+}
+
+/// Reads until some text has been received.
+fn read_until(response: &mut Response, text: &str) -> String {
+    let mut received = Vec::new();
+    let mut buffer = [0; 1024];
+    loop {
+        let read = response.read(&mut buffer).unwrap();
+        received.extend_from_slice(&buffer[..read]);
+        let decoded = String::from_utf8_lossy(&received);
+        if decoded.contains(text) {
+            return decoded.into_owned();
+        }
+        assert!(read > 0, "{decoded}");
+    }
+}
+
+#[test]
+fn streams_arrive_while_they_are_generated() {
+    // The provider only goes on once the client has received the beginning.
+    for (path, model, unified) in [
+        ("/gated", "gated", false),
+        ("/v1/chat/completions", "gated", true),
+        ("/v1/chat/completions", "gated-gzip", true),
+        ("/v1/chat/completions", "gated-ollama", true),
+    ] {
+        let gateway = Gateway::start();
+        let body = json!({"model": model, "stream": true,
+            "messages": [{"role": "user", "content": "Hi"}]});
+        let request = gateway.request(path).bearer_auth("your_token_here").json(&body);
+        let mut response = request.send().unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.headers()["content-type"], "text/event-stream");
+        assert_eq!(response.headers()["x-burgonet-model"], model);
+        let first = if model == "gated-ollama" { "Need" } else { "Héllo" };
+        let mut received = read_until(&mut response, first);
+        assert!(!received.contains("[DONE]"));
+        gateway.provider.released.store(true, Ordering::SeqCst);
+        response.read_to_string(&mut received).unwrap();
+        assert!(received.ends_with("data: [DONE]\n\n"), "{unified} {received}");
+        let expected = if model == "gated-ollama" { (26, 28) } else { (19, 10) };
+        gateway.wait_for_usage("daily", ":alice:in", expected.0);
+        gateway.wait_for_usage("daily", ":alice:out", expected.1);
+    }
+}
+
+#[test]
+fn native_streams() {
+    let gateway = Gateway::start();
+    let stream = |path: &str, body: Value| {
+        let request = gateway.request(path).bearer_auth("your_token_here").json(&body);
+        request.send().unwrap().text().unwrap()
+    };
+    // The usage is always asked for, but only given to those who want it.
+    let hidden = stream("/openai", json!({"stream": true}));
+    assert!(!hidden.contains(r#""choices":[]"#), "{hidden}");
+    assert!(hidden.ends_with("data: [DONE]\n\n"));
+    let asked = json!({"stream": true, "stream_options": {"include_usage": true}});
+    assert_eq!(stream("/openai", asked), OPENAI);
+    assert_eq!(gateway.provider.take("/openai")[0].body["stream_options"]["include_usage"], true);
+    gateway.wait_for_usage("daily", ":alice:in", 38);
+    gateway.wait_for_usage("daily", ":alice:out", 20);
+
+    let body = r#"{ "model": "ollama",  "messages": [] }"#;
+    let request = gateway.request("/ollama").bearer_auth("your_token_here").body(body);
+    assert_eq!(request.send().unwrap().text().unwrap(), OLLAMA);
+    assert_eq!(stream("/anthropic", json!({"stream": true})), ANTHROPIC);
+    assert_eq!(stream("/gemini-native", json!({"contents": []})), GEMINI);
+    // The thoughts of Gemini are counted.
+    gateway.wait_for_usage("daily", ":alice:in", 38 + 26 + 600 + 8);
+    gateway.wait_for_usage("daily", ":alice:out", 20 + 28 + 89 + 43);
+}
+
+#[test]
+fn interrupted_streams_are_counted() {
+    let gateway = Gateway::start();
+    // By the provider: the client must not take it for a complete response.
+    assert!(gateway.unified("cut", json!({"stream": true})).text().is_err());
+    let total = |direction: &str| {
+        let usage = gateway.get_admin("/usage/daily");
+        let entries = usage.as_array().unwrap().iter().flat_map(|e| e.as_object().unwrap());
+        let suffix = format!(":alice:{direction}");
+        entries.filter(|(key, _)| key.ends_with(&suffix)).map(|(_, v)| v.as_u64().unwrap()).sum()
+    };
+    let wait_for_more = |direction: &str, than: u64| -> u64 {
+        let start = Instant::now();
+        while total(direction) <= than {
+            assert!(start.elapsed() < Duration::from_secs(5), "{direction} not counted");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        total(direction)
+    };
+    let input = wait_for_more("in", 0);
+    let output = wait_for_more("out", 0);
+
+    // By the client
+    let mut response = gateway.unified("endless", json!({"stream": true}));
+    read_until(&mut response, "wörld");
+    drop(response);
+    wait_for_more("in", input);
+    wait_for_more("out", output);
+    let start = Instant::now();
+    while !gateway.provider.abandoned.load(Ordering::SeqCst) {
+        assert!(start.elapsed() < Duration::from_secs(5), "the provider is still generating");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // Even before the first byte of the response
+    let input = total("in");
+    let impatient = Client::builder().timeout(Duration::from_millis(300)).build().unwrap();
+    let url = format!("http://127.0.0.1:{}/slow", gateway.port);
+    let body = json!({"messages": [{"role": "user", "content": "Hi"}]});
+    let request = impatient.post(url).bearer_auth("your_token_here").json(&body);
+    assert!(request.send().unwrap_err().is_timeout());
+    wait_for_more("in", input);
+}
+
+#[test]
+fn unified_api_converts_for_each_provider() {
+    let gateway = Gateway::start();
+    let extra = json!({"temperature": 0.5, "user": "alice@mycorp.eu"});
+    let mut expected = (0, 0);
+    for (model, path, (input, output)) in [
+        ("openai", "/openai", (3, 5)),
+        ("anthropic", "/anthropic", (113, 5)),
+        ("gemini", "/gemini", (3, 45)),
+        ("ollama", "/ollama", (3, 5)),
+    ] {
+        let response = gateway.unified(model, extra.clone());
+        assert_eq!(response.status(), 200, "{model}");
+        assert_eq!(response.headers()["x-burgonet-model"], model);
+        assert_eq!(response.headers()["content-type"], "application/json");
+        let response: Value = response.json().unwrap();
+        assert_eq!(response["choices"][0]["message"]["content"], "Hello", "{model}");
+        assert_eq!(response["choices"][0]["finish_reason"], "stop", "{model}");
+        assert_eq!(response["usage"]["prompt_tokens"], input, "{model}");
+        assert_eq!(response["usage"]["completion_tokens"], output, "{model}");
+        expected = (expected.0 + input, expected.1 + output);
+
+        let received = &gateway.provider.take(path)[0];
+        assert!(!received.headers.contains("your_token_here"), "{}", received.headers);
+        match model {
+            "anthropic" => {
+                assert!(received.headers.contains("authorization: bearer provider-secret"));
+                assert!(received.headers.contains("anthropic-version: 2023-06-01"));
+                assert_eq!(received.body["temperature"], 0.5);
+                assert_eq!(received.body["messages"][0]["content"][0]["text"], "Hi");
+            }
+            "gemini" => {
+                assert_eq!(received.path, "/gemini:generateContent?key=provider-secret");
+                assert!(!received.headers.contains("authorization"), "{}", received.headers);
+                assert_eq!(received.body["contents"][0]["parts"][0]["text"], "Hi");
+                assert!(!received.body.to_string().contains("alice"));
+            }
+            "ollama" => {
+                assert_eq!(received.body["stream"], false);
+                assert_eq!(received.body["options"]["temperature"], 0.5);
+                assert!(!received.body.to_string().contains("alice"));
+            }
+            _ => assert_eq!(received.body["user"], "alice@mycorp.eu"),
+        }
+    }
+    gateway.wait_for_usage("daily", ":alice:in", expected.0);
+    gateway.wait_for_usage("daily", ":alice:out", expected.1);
+
+    for (model, answer, (input, output)) in [
+        ("openai", "Héllo 👋 wörld", (19, 10)),
+        ("anthropic", "Okay, let's check ☀️:", (600, 89)),
+        ("gemini", "Let me chéck 🌍", (8, 43)),
+        ("ollama", "Let me chéck 🌍", (26, 28)),
+    ] {
+        let response = gateway.unified(model, json!({"stream": true}));
+        assert_eq!(response.headers()["content-type"], "text/event-stream");
+        let stream = response.text().unwrap();
+        assert_eq!(text(&stream), answer, "{model}");
+        assert!(stream.ends_with("data: [DONE]\n\n"), "{model}: {stream}");
+        assert!(events(&stream).iter().all(|e| e["choices"] != json!([])), "{stream}");
+        expected = (expected.0 + input, expected.1 + output);
+        if model == "gemini" {
+            let path = &gateway.provider.take("/gemini")[0].path;
+            assert_eq!(path, "/gemini:streamGenerateContent?alt=sse&key=provider-secret");
+        }
+    }
+    let asked = json!({"stream": true, "stream_options": {"include_usage": true}});
+    let stream = gateway.unified("ollama", asked).text().unwrap();
+    assert_eq!(events(&stream).last().unwrap()["usage"]["total_tokens"], 54);
+    gateway.wait_for_usage("daily", ":alice:in", expected.0 + 26);
+    gateway.wait_for_usage("daily", ":alice:out", expected.1 + 28);
+}
+
+#[test]
+fn unified_api_errors() {
+    let gateway = Gateway::start();
+    let check = |response: Response, status: u16, code: Value| {
+        assert_eq!(response.status(), status);
+        assert_eq!(response.headers()["content-type"], "application/json");
+        assert_eq!(response.headers()["access-control-allow-origin"], "*");
+        let error = response.json::<Value>().unwrap()["error"].take();
+        assert!(error["message"].is_string() && error["type"].is_string(), "{error}");
+        assert_eq!(error["code"], code, "{error}");
+    };
+    let post = |path: &str, body: &str| {
+        let request = gateway.request(path).bearer_auth("your_token_here");
+        request.body(body.to_string()).send().unwrap()
+    };
+    let url = "/v1/chat/completions";
+    check(gateway.request(url).body("{}").send().unwrap(), 401, json!("invalid_api_key"));
+    check(post(url, "not JSON"), 400, json!("invalid_body"));
+    check(post(url, "[]"), 400, json!("invalid_body"));
+    check(post(url, "{}"), 400, json!("missing_required_parameter"));
+    check(post(url, r#"{"model": "no-it", "model": "openai"}"#), 400, json!("invalid_body"));
+    check(post("/v1/embeddings", "{}"), 404, json!("unknown_url"));
+    // These have no messages.
+    for model in ["unknown", "echo", "llamacpp", "/openai"] {
+        check(gateway.unified(model, json!({})), 404, json!("model_not_found"));
+    }
+    check(gateway.unified("anthropic", json!({"n": 2})), 400, Value::Null);
+    check(gateway.unified("unresolvable", json!({})), 502, json!("provider_unavailable"));
+    // Errors of the providers
+    check(gateway.unified("invalid", json!({})), 400, Value::Null);
+    check(gateway.unified("error", json!({})), 429, Value::Null);
+    check(gateway.unified("stream", json!({})), 500, json!("bad_response"));
+}
+
+#[test]
+fn unified_api_has_the_same_checks() {
+    let gateway = Gateway::start();
+    let say = |model: &str, content: &str| {
+        let messages = json!([{"role": "user", "content": content}]);
+        gateway.unified(model, json!({"messages": messages})).status().as_u16()
+    };
+    assert_eq!(say("guarded", "Hi"), 200);
+    assert_eq!(say("guarded", "Report Confidential-Finance"), 403);
+    assert_eq!(say("guarded", "I am Jean-Claude Dusse"), 403);
+    assert_eq!(say("pii-down", "Hi"), 500);
+    // Alternatives of OpenRouter
+    assert_eq!(gateway.unified("openai", json!({"models": ["expensive"]})).status(), 403);
+
+    // The quotas are shared with the locations.
+    assert_eq!(say("rate", "Hi"), 200);
+    assert_eq!(gateway.chat("/rate", "Hi").status(), 200);
+    let limited = gateway.unified("rate", json!({"stream": true}));
+    assert_eq!(limited.status(), 429);
+    assert_eq!(limited.headers()["x-rate-limit-limit"], "2");
+    assert_eq!(limited.json::<Value>().unwrap()["error"]["code"], "rate_limit_exceeded");
+
+    gateway.wait_for_usage("daily", ":alice:in", 9);
+    assert_eq!(say("quota", "Hi"), 200);
+    gateway.wait_for_usage("daily", ":alice:in", 12);
+    assert_eq!(say("quota", "Hi"), 200);
+    gateway.wait_for_usage("daily", ":alice:in", 15);
+    assert_eq!(gateway.chat("/quota", "Hi").status(), 429);
+    let limited = gateway.unified("quota", json!({}));
+    assert_eq!(limited.headers()["x-token-limit-limit"], "10");
+    assert_eq!(limited.json::<Value>().unwrap()["error"]["code"], "insufficient_quota");
+
+    // Hanging up is not a way to save quota.
+    let mut response = gateway.unified("quota-stream", json!({"stream": true}));
+    read_until(&mut response, "Héllo");
+    drop(response);
+    let start = Instant::now();
+    while say("quota-stream", "Hi") != 429 {
+        assert!(start.elapsed() < Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn unified_api_respects_the_groups() {
+    let gateway = Gateway::start();
+    gateway.create_token(TOKEN, "bob");
+    gateway.post_admin("/groups", json!({"groups": {"bob": ["it", "sales"]}}));
+    let models = |token: &str| -> Vec<String> {
+        let url = format!("http://127.0.0.1:{}/v1/models", gateway.port);
+        let list: Value = gateway.http.get(url).bearer_auth(token).send().unwrap().json().unwrap();
+        assert_eq!(list["object"], "list");
+        let ids = list["data"].as_array().unwrap().iter().map(|m| m["id"].as_str().unwrap());
+        ids.map(str::to_owned).collect()
+    };
+    let (alice, bob) = (models("your_token_here"), models(TOKEN));
+    assert!(alice.contains(&"no-it".to_owned()) && !bob.contains(&"no-it".to_owned()));
+    for hidden in ["finance-only", "echo", "llamacpp", "many-models"] {
+        assert!(!alice.contains(&hidden.to_owned()), "{hidden}");
+    }
+    assert!(bob.contains(&"any-model".to_owned()) && bob.contains(&"openai".to_owned()));
+    let mut unique = alice.clone();
+    unique.dedup();
+    assert_eq!(unique, alice);
+
+    // Alice is refused on /no-it, but not on the other location of this model.
+    gateway.provider.take("/");
+    assert_eq!(gateway.unified("no-it", json!({})).status(), 200);
+    assert_eq!(gateway.provider.take("/")[0].path, "/open-location");
+    let request = gateway.request("/v1/chat/completions").bearer_auth(TOKEN);
+    let refused = request.json(&json!({"model": "no-it", "messages": []})).send().unwrap();
+    assert_eq!(refused.status(), 404);
+    assert_eq!(gateway.unified("finance-only", json!({})).status(), 404);
+    assert!(gateway.provider.take("/").is_empty());
+}
+
+#[test]
+fn fallback() {
+    let gateway = Gateway::start();
+    let used =
+        |response: &Response| response.headers()["x-burgonet-model"].to_str().unwrap().to_owned();
+
+    // Too large for what Pingora keeps of a request
+    let content = "x".repeat(300_000);
+    let messages = json!([{"role": "user", "content": content}]);
+    for model in ["fallback-down", "fallback-timeout"] {
+        let response = gateway.unified(model, json!({"messages": messages}));
+        assert_eq!(response.status(), 200, "{model}");
+        assert_eq!(used(&response), "openai");
+        let received = &gateway.provider.take("/openai")[0];
+        assert_eq!(received.body["model"], "openai");
+        assert_eq!(received.body["messages"], messages);
+    }
+    assert_eq!(gateway.provider.take("/hang").len(), 1);
+
+    // The first fallback is overloaded, alice can't use the second one.
+    let response = gateway.unified("fallback-status", json!({}));
+    assert_eq!(used(&response), "no-pii");
+    assert_eq!(gateway.provider.take("/no-pii").len(), 1);
+    assert_eq!(gateway.provider.take("/broken").len(), 1);
+    assert_eq!(gateway.provider.take("/error").len(), 1);
+    assert!(gateway.provider.take("/finance-only").is_empty());
+
+    // The third one refuses the content, the last one has another format.
+    let messages = json!([{"role": "user", "content": "I am Dusse"}]);
+    let response =
+        gateway.unified("fallback-status", json!({"messages": messages, "stream": true}));
+    assert_eq!(used(&response), "anthropic");
+    assert_eq!(text(&response.text().unwrap()), "Okay, let's check ☀️:");
+    assert!(gateway.provider.take("/no-pii").is_empty());
+
+    // Usage goes to the model that answered.
+    gateway.wait_for_usage("daily", ":alice:in", 3 + 3 + 3 + 600);
+    let usage = gateway.get_admin("/usage/daily/models");
+    let models: Vec<_> =
+        usage.as_array().unwrap().iter().map(|e| e["model"].as_str().unwrap()).collect();
+    assert!(models.contains(&"no-pii") && models.contains(&"anthropic"));
+    assert!(!models.iter().any(|model| model.starts_with("fallback") || *model == "error"));
+
+    // Errors that another provider would give too
+    assert_eq!(gateway.unified("fallback-invalid", json!({})).status(), 400);
+    assert!(gateway.provider.take("/openai").is_empty());
+}
+
+#[test]
+fn fallback_does_not_bypass_the_checks() {
+    let gateway = Gateway::start();
+    for used in [3, 6] {
+        assert_eq!(gateway.chat("/quota", "Hi").status(), 200);
+        gateway.wait_for_usage("daily", ":alice:in", used);
+    }
+    gateway.provider.take("/");
+    // Excluded group, then blacklisted word, then exceeded quota: the error of
+    // the requested model is returned.
+    let messages = json!([{"role": "user", "content": "About MyCorp"}]);
+    let response = gateway.unified("fallback-refused", json!({"messages": messages}));
+    assert_eq!(response.status(), 503);
+    assert_eq!(response.headers()["retry-after"], "7");
+    assert_eq!(response.headers()["x-burgonet-model"], "fallback-refused");
+    assert_eq!(response.json::<Value>().unwrap()["error"]["type"], "api_error");
+    let paths: Vec<_> = gateway.provider.take("/").into_iter().map(|r| r.path).collect();
+    assert_eq!(paths, ["/broken"]);
+}
+
+#[test]
+fn native_locations_fall_back_to_the_same_format() {
+    let gateway = Gateway::start();
+    // The parser is openai: the Anthropic model is left out.
+    let response = gateway.chat("/fallback-status", "I am Dusse");
+    assert_eq!(response.status(), 429);
+    assert!(gateway.provider.take("/anthropic").is_empty());
+
+    let request = gateway.request("/fallback-down").bearer_auth("your_token_here");
+    let response = request.json(&json!({"model": "fallback-down", "stream": true})).send().unwrap();
+    assert_eq!(response.headers()["x-burgonet-model"], "openai");
+    assert!(response.text().unwrap().ends_with("data: [DONE]\n\n"));
+    assert_eq!(gateway.provider.take("/openai")[0].body["model"], "openai");
+}
+
+#[test]
+fn connections_closed_by_the_provider_are_replaced() {
+    let gateway = Gateway::start();
+    for _ in 0..4 {
+        assert_eq!(gateway.chat("/stale", "Hi").status(), 200);
+    }
+    assert_eq!(gateway.provider.take("/stale").len(), 4);
+}
+
+#[test]
+fn costs() {
+    let gateway = Gateway::start();
+    let cost = |model: &str| {
+        let usage = gateway.get_admin("/usage/monthly/models");
+        let mut entries = usage.as_array().unwrap().iter();
+        let entry = entries.rfind(|e| e["model"] == model && e["name"] == "alice");
+        entry.map(|entry| (entry["cost"].clone(), entry["currency"].clone()))
+    };
+    // 3 x 2 + 5 x 8.5 = 48.5 millionths
+    assert_eq!(gateway.chat("/priced", "Hi").status(), 200);
+    gateway.wait_for_usage("daily", ":alice:in", 3);
+    assert_eq!(cost("priced"), Some((json!(0.0000485), json!("EUR"))));
+    assert_eq!(gateway.unified("priced", json!({})).status(), 200);
+    gateway.wait_for_usage("daily", ":alice:in", 6);
+    for limited in [gateway.chat("/priced", "Hi"), gateway.unified("priced", json!({}))] {
+        assert_eq!(limited.status(), 429);
+        assert_eq!(limited.headers()["x-cost-limit-limit"], "0.00009");
+        assert_eq!(limited.headers()["x-cost-limit-reset"], "2592000");
+    }
+
+    // 13 x 3 + 100 x 0.3 + 5 x 15 = 144 millionths, shared by the group
+    assert_eq!(gateway.unified("priced-anthropic", json!({})).status(), 200);
+    gateway.wait_for_usage("daily", ":alice:in", 119);
+    assert_eq!(cost("priced-anthropic"), Some((json!(0.000144), json!("EUR"))));
+    gateway.create_token(TOKEN, "bob");
+    assert_eq!(gateway.status("/priced-anthropic", TOKEN), 200);
+    gateway.post_admin("/groups", json!({"groups": {"bob": ["it"]}}));
+    assert_eq!(gateway.status("/priced-anthropic", TOKEN), 429);
+
+    assert_eq!(gateway.chat("/openai", "Hi").status(), 200);
+    gateway.wait_for_usage("daily", ":alice:in", 122);
+    assert_eq!(cost("openai"), Some((json!(0.0), json!("EUR"))));
+}
+
+#[test]
+fn credentials_of_the_users_stay_in_the_gateway() {
+    let gateway = Gateway::start();
+    let request = gateway.request("/openai").bearer_auth("your_token_here");
+    let names = ["x-api-key", "api-key", "x-goog-api-key", "cookie", "proxy-authorization"];
+    let request = names.iter().fold(request, |request, name| request.header(*name, "private"));
+    assert_eq!(request.header("openai-beta", "kept").body("{}").send().unwrap().status(), 200);
+    let headers = &gateway.provider.take("/openai")[0].headers;
+    assert!(!headers.contains("private") && !headers.contains("your_token_here"), "{headers}");
+    assert!(headers.contains("openai-beta: kept"), "{headers}");
 }

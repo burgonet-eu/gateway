@@ -32,16 +32,30 @@ sequenceDiagram
     🤓 User->>🛡️ Gateway: API Request
     🛡️ Gateway->>💿 Database: Validate token
     💿 Database-->>🛡️ Gateway: Token status
-    🛡️ Gateway->>🛡️ Gateway: Check rate limits
-    🛡️ Gateway->>🛡️ Gateway: Check token quotas
     🛡️ Gateway->>🛡️ Gateway: Verify group access
+    🛡️ Gateway->>🛡️ Gateway: Check rate limits
+    🛡️ Gateway->>🛡️ Gateway: Check token and cost quotas
     🛡️ Gateway->>🛡️ Gateway: Check requested model
-    🛡️ Gateway->>🛡️ Gateway: Scan for PII
     🛡️ Gateway->>🛡️ Gateway: Check blacklisted words
-    🛡️ Gateway->>🛡️ Gateway: Forward request
+    🛡️ Gateway->>🛡️ Gateway: Scan for PII
+    🛡️ Gateway->>🛡️ Gateway: Convert (unified API)
+    🛡️ Gateway->>💬 Provider: Forward request
+    Note over 🛡️ Gateway,💬 Provider: On failure, same checks with the next fallback model
     💬 Provider-->>🛡️ Gateway: Response
-    🛡️ Gateway->>💿 Database: Log usage metrics
+    🛡️ Gateway-->>🤓 User: Return response, chunk by chunk if streamed
+    🛡️ Gateway->>💿 Database: Record tokens and cost
     🛡️ Gateway->>Prometheus: Export metrics
-    🛡️ Gateway-->>🤓 User: Return response
 ```
+
+## Source code
+
+| File in `src/app` | |
+|------|---|
+| `gateway.rs` | Path of a request: authentication, choice of the model, checks, fallback |
+| `hooks.rs` | Where other modules can change an accepted request, and record a finished one |
+| `upstream.rs` | Connections and requests to the providers |
+| `relay.rs` | Response to the client, streamed or not |
+| `reply.rs` | Errors of the gateway |
+
+`streaming.rs` reads the usage and the text of each provider, `convert.rs` converts from and to the format of OpenAI.
 

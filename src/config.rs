@@ -4,25 +4,28 @@
 // See the LICENSE file for full license details.
 
 use crate::auth::{AdminAuthConf, TrustedProxy};
-use anyhow::{Context, Result};
+use crate::cost::{Amount, Prices};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::Path;
 
+/// Limit for each period, none where it is zero.
 #[derive(Debug, Default, Deserialize, Serialize, Clone)]
-pub struct QuotaPeriod {
+#[serde(bound(deserialize = "T: Deserialize<'de> + Default"))]
+pub struct QuotaPeriod<T = u64> {
     #[serde(default)]
-    pub second: u64,
+    pub second: T,
     #[serde(default)]
-    pub minute: u64,
+    pub minute: T,
     #[serde(default)]
-    pub hour: u64,
+    pub hour: T,
     #[serde(default)]
-    pub day: u64,
+    pub day: T,
     #[serde(default)]
-    pub week: u64,
+    pub week: T,
     #[serde(default)]
-    pub month: u64,
+    pub month: T,
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
@@ -31,6 +34,8 @@ pub struct Quota {
     pub group: Option<String>,
     pub max_tokens: Option<QuotaPeriod>,
     pub max_requests: Option<QuotaPeriod>,
+    /// In `currency`, requires the prices of the model.
+    pub max_cost: Option<QuotaPeriod<Amount>>,
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
@@ -56,6 +61,15 @@ pub struct ModelConfig {
     pub parser: String,
     #[serde(default)]
     pub quotas: Option<Vec<Quota>>,
+    #[serde(default)]
+    pub prices: Option<Prices>,
+    /// `model_name` of the models to try in turn when the provider of this one
+    /// is unreachable, too slow, overloaded or broken.
+    #[serde(default)]
+    pub fallback_models: String,
+    /// How long the provider can stay silent.
+    #[serde(default = "default_timeout_seconds")]
+    pub timeout_seconds: u64,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -92,6 +106,9 @@ pub struct ServerConf {
     pub admin_auth: Option<AdminAuthConf>,
     #[serde(default = "default_log_config_file")]
     pub log_config_file: String,
+    /// Label of the prices and costs.
+    #[serde(default = "default_currency")]
+    pub currency: String,
 }
 
 /// Iterates over the items of a comma separated list.
@@ -101,6 +118,15 @@ pub fn split_list(list: &str) -> impl Iterator<Item = &str> {
 
 fn default_authorization_header() -> bool {
     true
+}
+
+/// Same as the SDKs of OpenAI and Anthropic.
+fn default_timeout_seconds() -> u64 {
+    600
+}
+
+fn default_currency() -> String {
+    "EUR".to_string()
 }
 
 fn default_trust_headers() -> Vec<String> {
@@ -169,7 +195,24 @@ impl ServerConf {
         for model in &mut conf.models {
             model.resolve_api_key(|name| std::env::var(name).ok());
         }
+        conf.check()?;
         Ok(conf)
+    }
+
+    /// Refuses the settings that would silently have no effect.
+    fn check(&self) -> Result<()> {
+        for model in &self.models {
+            let quotas = model.quotas.as_deref().unwrap_or_default();
+            if model.prices.is_none() && quotas.iter().any(|quota| quota.max_cost.is_some()) {
+                bail!("Location {}: max_cost requires prices", model.location);
+            }
+            if let Some(unknown) = split_list(&model.fallback_models)
+                .find(|name| !self.models.iter().any(|model| model.model_name == *name))
+            {
+                bail!("Location {}: unknown fallback model {unknown}", model.location);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -207,6 +250,21 @@ mod tests {
         locations.sort();
         locations.dedup();
         assert_eq!(locations.len(), conf.models.len(), "duplicate locations are unreachable");
+        conf.check().unwrap();
+    }
+
+    #[test]
+    fn settings_without_effect_are_refused() {
+        let check = |settings: &str| {
+            let yaml =
+                format!("models: [{{location: /m, model_name: m, proxy_pass: '', {settings}}}]");
+            serde_yaml::from_str::<ServerConf>(&yaml).unwrap().check().map_err(|e| e.to_string())
+        };
+        let quotas = "quotas: [{max_cost: {month: 0.5}}]";
+        assert_eq!(check(&format!("{quotas}, prices: {{input: 1, output: 2}}")), Ok(()));
+        assert!(check(quotas).unwrap_err().contains("requires prices"));
+        assert_eq!(check("fallback_models: 'm'"), Ok(()));
+        assert!(check("fallback_models: 'm, other'").unwrap_err().ends_with("model other"));
     }
 
     #[test]

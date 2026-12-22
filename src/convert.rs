@@ -6,12 +6,10 @@
 //! Conversion between the OpenAI Chat Completions format and the native formats
 //! of Anthropic Messages, Gemini generateContent and Ollama /api/chat.
 //!
-//! What has no equivalent is refused. The only exception is the
-//! `reasoning_content` of previous assistant messages: Anthropic and Gemini only
-//! take back signed reasoning, and clients return it without knowing.
-
-// Goes away with the wiring in gateway.rs.
-#![allow(dead_code)]
+//! What has no equivalent is refused, except:
+//! - the `reasoning_content` of previous assistant messages: Anthropic and Gemini
+//!   only take back signed reasoning, and clients return it without knowing
+//! - the fields that only identify the end user, for Gemini and Ollama
 
 use crate::streaming::{
     Decoder, Frame, Framing, Provider, Rewriter, Tally, TextFilter, Usage, UsageMeter,
@@ -23,8 +21,13 @@ use std::fmt;
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
-/// Value of the `anthropic-version` header for the converted requests. Later
-/// versions refuse `temperature` and `top_p`.
+/// Value of the `anthropic-version` header for the converted requests, and for
+/// the others that don't set it.
+///
+/// Not the latest one: 2026-10-21 refuses `temperature`, `top_p` and `top_k`,
+/// even with their default value, and OpenAI clients often send them. Nothing
+/// else that matters here differs.
+/// <https://platform.claude.com/docs/en/api/migration-2026-10-21>
 pub const ANTHROPIC_VERSION: &str = "2023-06-01";
 
 /// Anthropic requires `max_tokens`, that OpenAI clients usually omit. Reaching
@@ -53,7 +56,7 @@ impl std::error::Error for ConvertError {}
 
 type Converted<T> = Result<T, ConvertError>;
 
-fn error_body(message: &str, kind: &str, param: Value, code: Value) -> Value {
+pub fn error_body(message: &str, kind: &str, param: Value, code: Value) -> Value {
     json!({"error": {"message": message, "type": kind, "param": param, "code": code}})
 }
 
@@ -280,6 +283,7 @@ impl<'a> Chat<'a> {
             "response_format",
             "reasoning_effort",
             "user",
+            "safety_identifier",
         ];
         known.extend(
             defaults
@@ -326,7 +330,13 @@ impl<'a> Chat<'a> {
                 .unwrap_or(true),
             format: parse_format(request, provider)?,
             reasoning_effort: typed(request, "", "reasoning_effort", Value::as_str)?,
-            user: typed(request, "", "user", Value::as_str)?,
+            // The second one replaces the first one at OpenAI.
+            user: typed(request, "", "safety_identifier", Value::as_str)?.or(typed(
+                request,
+                "",
+                "user",
+                Value::as_str,
+            )?),
         })
     }
 
@@ -733,10 +743,6 @@ fn anthropic_request(chat: &Chat, model: &str) -> Converted<Value> {
 
 fn gemini_request(chat: &Chat, model: &str) -> Converted<Value> {
     let provider = Provider::Gemini;
-    if chat.user.is_some() {
-        return Err(unsupported("user", provider));
-    }
-
     let mut contents = Vec::new();
     for message in &chat.messages {
         let (role, parts): (_, Vec<Value>) = match message {
@@ -870,10 +876,6 @@ fn gemini_request(chat: &Chat, model: &str) -> Converted<Value> {
 
 fn ollama_request(chat: &Chat, model: &str) -> Converted<Value> {
     let provider = Provider::Ollama;
-    if chat.user.is_some() {
-        return Err(unsupported("user", provider));
-    }
-
     let mut messages = Vec::new();
     for message in &chat.messages {
         match message {
@@ -1707,7 +1709,7 @@ mod tests {
         ];
         for (provider, stream, message, (input, output, cached, reasoning)) in cases {
             let (out, tally) = run(unified(provider), &[stream.as_bytes()]);
-            assert_eq!(tally, Tally { input, output, estimated: false });
+            assert_eq!((tally.input, tally.output, tally.estimated), (input, output, false));
 
             let payloads = payloads(&out);
             assert_eq!(assemble(&payloads), message, "{provider:?}");
@@ -1773,7 +1775,7 @@ mod tests {
         let last = payloads(&out).pop().unwrap();
         assert_eq!(last["error"]["type"], "overloaded_error");
         assert_eq!(last["error"]["message"], "Overloaded");
-        assert_eq!(tally, Tally { input: 600, output: 6, estimated: true });
+        assert_eq!(tally, Tally { input: 600, output: 6, cached: 28, estimated: true });
 
         let error = b"{\"error\":\"the model failed\"}\n";
         let (out, _) = run(unified(Provider::Ollama), &[error]);
@@ -1796,7 +1798,7 @@ mod tests {
         let native = ResponseStream::native(Provider::OpenAi, Framing::Sse, 7, false);
         let (out, tally) = run(native, &[b"data: oops oops oops\n\n"]);
         assert_eq!(out, "data: oops oops oops\n\n");
-        assert_eq!(tally, Tally { input: 7, output: 5, estimated: true });
+        assert_eq!(tally, Tally { input: 7, output: 5, estimated: true, ..Default::default() });
     }
 
     #[test]
@@ -1921,6 +1923,63 @@ mod tests {
             text.extend(tail.and_then(Value::as_str));
             assert_eq!(text, "a Dussé <", "{out}");
             assert!(out.contains("[\"B\"]"), "{out}");
+        }
+    }
+
+    /// Models generate the properties in the order of the schema.
+    #[test]
+    fn schemas_keep_their_order() {
+        let schema = r#"{"properties":{"reasoning":{},"answer":{},"confidence":{}}}"#;
+        let request = format!(
+            r#"{{"messages":[{{"role":"user","content":"Hi"}}],"tools":[{{"type":"function",
+            "function":{{"name":"f","parameters":{schema}}}}}]}}"#
+        );
+        let request = serde_json::from_str(&request).unwrap();
+        for provider in NATIVE {
+            let body = request_to_provider(provider, &request, "m").unwrap().to_string();
+            assert!(body.contains(schema), "{body}");
+        }
+    }
+
+    #[test]
+    fn complete_responses_can_be_filtered() {
+        let text = "Hi M. <X>, 1 <";
+        let call = json!({"function": {"name": "f", "arguments": "{\"a\":\"<X>\"}"}});
+        let args = json!({"function": {"name": "f", "arguments": {"a": ["b"]}}});
+        let cases = [
+            (
+                Provider::OpenAi,
+                json!({"choices": [{"message": {"content": text, "tool_calls": [call]},
+                    "finish_reason": "stop"}]}),
+                "/choices/0/message/content",
+                "{\\\"a\\\":\\\"Dussé\\\"}",
+            ),
+            (
+                Provider::Anthropic,
+                json!({"content": [{"type": "text", "text": text},
+                    {"type": "tool_use", "input": {"a": ["b"]}}]}),
+                "/content/0/text",
+                "[\"B\"]",
+            ),
+            (
+                Provider::Gemini,
+                json!({"candidates": [{"content": {"parts": [{"text": text}]}}]}),
+                "/candidates/0/content/parts/0/text",
+                "Dussé",
+            ),
+            (
+                Provider::Ollama,
+                json!({"message": {"content": text, "tool_calls": [args]}, "done": true}),
+                "/message/content",
+                "[\"B\"]",
+            ),
+        ];
+        for (provider, response, pointer, other) in cases {
+            let mut rewriter = Rewriter::new(provider, Box::<Restore>::default());
+            let response = rewriter.apply_complete(response);
+            let filtered = response.pointer(pointer).unwrap().as_str().unwrap();
+            assert!(filtered.starts_with("Hi M. Dussé, 1 "), "{response}");
+            assert!(response.to_string().contains(other), "{response}");
         }
     }
 
@@ -2203,8 +2262,6 @@ mod tests {
             (Provider::Anthropic, "temperature", json!(1.5)),
             (Provider::Anthropic, "frequency_penalty", json!(0.5)),
             (Provider::Anthropic, "reasoning_effort", json!("none")),
-            (Provider::Gemini, "user", json!("alice")),
-            (Provider::Ollama, "user", json!("alice")),
         ];
         let check = |provider, field: &str, value: &Value, param: &str| {
             let mut request = conversation();
@@ -2221,6 +2278,16 @@ mod tests {
         }
         for (provider, field, value) in specific {
             check(provider, field, &value, field);
+        }
+
+        // These only say who asks.
+        for field in ["user", "safety_identifier"] {
+            for provider in [Provider::Gemini, Provider::Ollama] {
+                let mut request = conversation();
+                let body = request_to_provider(provider, &request, "m").unwrap();
+                request[field] = json!("alice");
+                assert_eq!(request_to_provider(provider, &request, "m").unwrap(), body);
+            }
         }
 
         // Only Anthropic can fetch images.
@@ -2403,6 +2470,6 @@ mod tests {
         );
         let (out, tally) = run(stream, &[GEMINI.as_bytes()]);
         assert!(out.ends_with("data: [DONE]\n\n"));
-        assert_eq!(tally, Tally { input: 8, output: 43, estimated: false });
+        assert_eq!(tally, Tally { input: 8, output: 43, estimated: false, ..Default::default() });
     }
 }

@@ -7,4 +7,8 @@ pub mod admin;
 pub mod chat;
 pub mod echo;
 pub mod gateway;
+mod hooks;
 pub mod http_util;
+mod relay;
+pub mod reply;
+mod upstream;

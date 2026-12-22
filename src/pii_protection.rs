@@ -3,10 +3,10 @@
 // This software is provided under the Commons Clause License Condition v1.0.
 // See the LICENSE file for full license details.
 
+use crate::app::reply::Refusal;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use log::error;
-use pingora::prelude::*;
 use std::sync::LazyLock;
 use std::time::Duration;
 
@@ -22,20 +22,20 @@ static CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
 /// Asks the PII service whether the body can be forwarded.
 ///
 /// Fails closed: the request is rejected if the service can't give an answer.
-pub async fn check_pii_protection(pii_url: &str, request_body: &[u8]) -> Result<()> {
+pub async fn check_pii_protection(pii_url: &str, request_body: &[u8]) -> Result<(), Refusal> {
     let payload = serde_json::json!({ "text": STANDARD.encode(request_body) });
 
     let response = CLIENT.post(pii_url).json(&payload).send().await.map_err(|e| {
         error!("Failed to contact PII protection service: {e}");
-        Error::explain(HTTPStatus(500), "Failed to contact PII protection service")
+        Refusal::new(500, "pii_service_error", "Failed to contact PII protection service")
     })?;
 
     match response.status().as_u16() {
         200 => Ok(()),
-        400 => Error::e_explain(HTTPStatus(403), "PII found in request body"),
+        400 => Err(Refusal::new(403, "pii_found", "PII found in request body")),
         status => {
             error!("PII protection service answered with status {status}");
-            Error::e_explain(HTTPStatus(403), "PII protection service error")
+            Err(Refusal::new(403, "pii_service_error", "PII protection service error"))
         }
     }
 }

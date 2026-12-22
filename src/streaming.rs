@@ -5,9 +5,6 @@
 
 //! Incremental decoding of provider streams, and accounting of their tokens.
 
-// Goes away with the wiring in gateway.rs.
-#![allow(dead_code)]
-
 use anyhow::{Result, bail};
 use serde_json::{Map, Value, json};
 
@@ -240,14 +237,24 @@ impl Usage {
             Provider::Anthropic => {
                 // In the message of `message_start`, at the top level elsewhere.
                 let usage = json.pointer("/message/usage").or_else(|| json.get("usage"));
-                let get = |name: &str| usage?.get(name)?.as_u64();
-                let cached = get("cache_read_input_tokens");
-                let written = get("cache_creation_input_tokens");
+                let main = usage.map(Self::anthropic).unwrap_or_default();
+                // Details every model call of the request, if present. The main
+                // counts leave out some of them: compaction, advisor, refused
+                // attempts.
+                let iterations = usage.and_then(|usage| usage["iterations"].as_array());
+                let all = iterations.into_iter().flatten().map(Self::anthropic).fold(
+                    Self::default(),
+                    |all, call| Self {
+                        input: sum(all.input, call.input),
+                        output: sum(all.output, call.output),
+                        cached: sum(all.cached, call.cached),
+                        reasoning: None,
+                    },
+                );
                 Self {
-                    input: get("input_tokens")
-                        .map(|input| input + cached.unwrap_or(0) + written.unwrap_or(0)),
-                    output: get("output_tokens"),
-                    cached,
+                    input: main.input.max(all.input),
+                    output: main.output.max(all.output),
+                    cached: main.cached.max(all.cached),
                     reasoning: usage
                         .and_then(|u| u.pointer("/output_tokens_details/thinking_tokens"))
                         .and_then(Value::as_u64),
@@ -280,6 +287,20 @@ impl Usage {
         }
     }
 
+    /// All input tokens count, whether they were written to the cache, read from
+    /// it or neither: `input_tokens` only contains the latter.
+    fn anthropic(usage: &Value) -> Self {
+        let get = |name: &str| usage.get(name).and_then(Value::as_u64);
+        let cached = get("cache_read_input_tokens");
+        let written = get("cache_creation_input_tokens").unwrap_or(0);
+        Self {
+            input: get("input_tokens").map(|input| input + cached.unwrap_or(0) + written),
+            output: get("output_tokens"),
+            cached,
+            reasoning: None,
+        }
+    }
+
     /// Counts are cumulative: the latest ones replace the previous ones.
     fn update(&mut self, latest: Self) {
         self.input = latest.input.or(self.input);
@@ -294,10 +315,12 @@ fn sum(a: Option<u64>, b: Option<u64>) -> Option<u64> {
 }
 
 /// What a request costs to the quotas of the user.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Tally {
     pub input: u64,
     pub output: u64,
+    /// Part of `input` read from a cache, which some providers sell cheaper.
+    pub cached: u64,
     /// The provider did not report everything.
     pub estimated: bool,
 }
@@ -335,7 +358,8 @@ impl UsageMeter {
     pub fn observe(&mut self, event: &Value) {
         let content = match self.provider {
             Provider::OpenAi | Provider::DeepSeek => &["choices"][..],
-            Provider::Anthropic => &["content_block", "delta"],
+            // `content` is the one of a complete response.
+            Provider::Anthropic => &["content_block", "delta", "content"],
             Provider::Gemini => &["candidates"],
             Provider::Ollama => &["message", "response", "thinking"],
             Provider::LlamaCpp => &["content"],
@@ -367,14 +391,16 @@ impl UsageMeter {
 
     /// Can be called at any time, and in particular when the client is gone.
     pub fn tally(&self) -> Tally {
-        let Usage { input, output, .. } = self.usage;
+        let Usage { input, output, cached, .. } = self.usage;
         if self.failed && self.received_bytes == 0 && input.is_none() && output.is_none() {
             // Refused by the provider: same as an HTTP error.
-            return Tally { input: 0, output: 0, estimated: false };
+            return Tally::default();
         }
         let received = self.received_bytes.div_ceil(BYTES_PER_TOKEN);
+        let input_tokens = input.unwrap_or(self.estimated_input);
         Tally {
-            input: input.unwrap_or(self.estimated_input),
+            input: input_tokens,
+            cached: cached.unwrap_or(0).min(input_tokens),
             output: match output {
                 Some(output) if self.settled => output,
                 output => output.unwrap_or(0).max(received),
@@ -577,6 +603,49 @@ impl Rewriter {
         vec![event]
     }
 
+    /// Filters a complete response.
+    pub fn apply_complete(&mut self, mut response: Value) -> Value {
+        match self.provider {
+            Provider::OpenAi | Provider::DeepSeek => {
+                for (position, choice) in items(response.get_mut("choices")).enumerate() {
+                    let number = position as u64;
+                    self.whole(choice, "text", TextKind::Answer, number, 0);
+                    let Some(message) = choice.get_mut("message") else { continue };
+                    self.whole(message, "content", TextKind::Answer, number, 0);
+                    self.whole(message, "refusal", TextKind::Refusal, number, 0);
+                    self.whole(message, "reasoning_content", TextKind::Reasoning, number, 0);
+                    self.whole(message, "reasoning", TextKind::Reasoning, number, 1);
+                    for (index, call) in items(message.get_mut("tool_calls")).enumerate() {
+                        let (kind, index) = (TextKind::ToolArguments, index as u64);
+                        if let Some(function) = call.get_mut("function") {
+                            self.whole(function, "arguments", kind, number, index);
+                        }
+                    }
+                }
+            }
+            Provider::Anthropic => {
+                for (index, block) in items(response.get_mut("content")).enumerate() {
+                    self.whole(block, "text", TextKind::Answer, 0, index as u64);
+                    self.values(block.get_mut("input"), 0);
+                }
+            }
+            // Same format as the events of a stream, in a single one.
+            Provider::Gemini | Provider::Ollama | Provider::LlamaCpp => {
+                return self.apply(response).into_iter().next().unwrap_or_default();
+            }
+        }
+        response
+    }
+
+    /// Filters a field that holds all the text of its channel.
+    fn whole(&mut self, holder: &mut Value, name: &str, kind: TextKind, choice: u64, index: u64) {
+        if let Some(Value::String(text)) = holder.get_mut(name) {
+            let channel = Channel { kind, choice, index };
+            *text = self.filter.text(channel, text);
+            text.push_str(&self.filter.end(channel));
+        }
+    }
+
     fn openai_choice(&mut self, choice: &mut Value, position: u64) {
         let number = choice["index"].as_u64().unwrap_or(position);
         // Legacy completions
@@ -753,7 +822,8 @@ mod tests {
         Frame::Event { name: name.map(str::to_owned), data: data.to_owned() }
     }
 
-    fn tally(provider: Provider, framing: Framing, stream: &str) -> Tally {
+    /// Input, output, and whether they are estimated
+    fn tally(provider: Provider, framing: Framing, stream: &str) -> (u64, u64, bool) {
         let mut meter = UsageMeter::new(provider, 1000);
         for frame in decode(framing, &[stream.as_bytes()]) {
             if let Frame::Event { data, .. } = frame
@@ -762,7 +832,8 @@ mod tests {
                 meter.observe(&event);
             }
         }
-        meter.tally()
+        let Tally { input, output, estimated, .. } = meter.tally();
+        (input, output, estimated)
     }
 
     #[test]
@@ -845,12 +916,56 @@ mod tests {
         ];
         for (provider, stream, input, output) in cases {
             let framing = if provider == Provider::Ollama { Framing::NdJson } else { Framing::Sse };
-            assert_eq!(
-                tally(provider, framing, stream),
-                Tally { input, output, estimated: false },
-                "{provider:?}"
-            );
+            assert_eq!(tally(provider, framing, stream), (input, output, false), "{provider:?}");
         }
+    }
+
+    #[test]
+    fn reads_the_usage_of_complete_responses() {
+        let read = |provider, response: Value| {
+            let Usage { input, output, cached, .. } = Usage::read(provider, &response);
+            (input, output, cached)
+        };
+        let openai = json!({"usage": {
+            "prompt_tokens": 3, "completion_tokens": 5,
+            "prompt_tokens_details": {"cached_tokens": 2}}});
+        assert_eq!(read(Provider::OpenAi, openai), (Some(3), Some(5), Some(2)));
+        let ollama = json!({"prompt_eval_count": 3, "eval_count": 5});
+        assert_eq!(read(Provider::Ollama, ollama), (Some(3), Some(5), None));
+        let llamacpp = json!({"tokens_evaluated": 3, "tokens_predicted": 5});
+        assert_eq!(read(Provider::LlamaCpp, llamacpp), (Some(3), Some(5), None));
+        let gemini = json!({"usageMetadata": {
+            "promptTokenCount": 3, "candidatesTokenCount": 5, "thoughtsTokenCount": 40}});
+        assert_eq!(read(Provider::Gemini, gemini), (Some(3), Some(45), None));
+        assert_eq!(read(Provider::Gemini, json!({})), (None, None, None));
+    }
+
+    #[test]
+    fn anthropic_counts_cache_and_all_iterations() {
+        let read = |usage: Value| {
+            let usage = Usage::read(Provider::Anthropic, &json!({ "usage": usage }));
+            (usage.input, usage.output, usage.cached)
+        };
+        assert_eq!(read(json!({"input_tokens": 3, "output_tokens": 5})), (Some(3), Some(5), None));
+        let cached = json!({
+            "input_tokens": 50, "output_tokens": 5,
+            "cache_read_input_tokens": 100_000, "cache_creation_input_tokens": 248,
+            "iterations": [{
+                "type": "message", "input_tokens": 50, "output_tokens": 5,
+                "cache_read_input_tokens": 100_000, "cache_creation_input_tokens": 248}],
+        });
+        assert_eq!(read(cached), (Some(100_298), Some(5), Some(100_000)));
+        let nullable = json!({
+            "input_tokens": 3, "output_tokens": 5,
+            "cache_read_input_tokens": null, "iterations": null});
+        assert_eq!(read(nullable), (Some(3), Some(5), None));
+        let compacted = json!({
+            "input_tokens": 23_000, "output_tokens": 1_000,
+            "iterations": [
+                {"type": "compaction", "input_tokens": 180_000, "output_tokens": 3_500},
+                {"type": "message", "input_tokens": 23_000, "output_tokens": 1_000}],
+        });
+        assert_eq!(read(compacted), (Some(203_000), Some(4_500), None));
     }
 
     #[test]
@@ -860,28 +975,16 @@ mod tests {
         let text = "Héllo 👋 wörld".len() as u64;
         assert_eq!(
             tally(Provider::OpenAi, Framing::Sse, &OPENAI[..cut]),
-            Tally { input: 1000, output: text.div_ceil(3), estimated: true }
+            (1000, text.div_ceil(3), true)
         );
         // The input is known from the start, but the output of message_start is not enough.
-        assert_eq!(
-            tally(Provider::Anthropic, Framing::Sse, ANTHROPIC_ERROR),
-            Tally { input: 600, output: 6, estimated: true }
-        );
+        assert_eq!(tally(Provider::Anthropic, Framing::Sse, ANTHROPIC_ERROR), (600, 6, true));
         // Cumulative usage in every event: a cut costs what was generated so far.
         let first = &GEMINI[..GEMINI.find("\n\n").unwrap()];
-        assert_eq!(
-            tally(Provider::Gemini, Framing::Sse, first),
-            Tally { input: 8, output: 12, estimated: false }
-        );
-        assert_eq!(
-            tally(Provider::OpenAi, Framing::Sse, ""),
-            Tally { input: 1000, output: 0, estimated: true }
-        );
+        assert_eq!(tally(Provider::Gemini, Framing::Sse, first), (8, 12, false));
+        assert_eq!(tally(Provider::OpenAi, Framing::Sse, ""), (1000, 0, true));
         let refused = r#"data: {"type":"error","error":{"type":"overloaded_error"}}"#;
-        assert_eq!(
-            tally(Provider::Anthropic, Framing::Sse, refused),
-            Tally { input: 0, output: 0, estimated: false }
-        );
+        assert_eq!(tally(Provider::Anthropic, Framing::Sse, refused), (0, 0, false));
     }
 
     #[test]

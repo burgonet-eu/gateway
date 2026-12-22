@@ -20,6 +20,9 @@ cloud based LLM providers or self-hosted models via that single entrypoint, it c
 - 🔑 **Token Management**: Generate and delete API tokens, stored hashed, with an optional expiry
 - 🎯 **Quota Management**: Set token and request quotas per model, for each user or shared by a group
 - 🧭 **Model Control**: Restrict the models that requests can name
+- 🔀 **Unified API**: All the providers behind one OpenAI-compatible API, with streaming
+- 🛟 **Fallback**: Other models answer when a provider is down or overloaded
+- 💶 **Budgets**: Set the prices of the models, and limit what users and groups spend
 - 📊 **Usage Monitoring**: Real-time usage tracking and analytics
 - 🤖 **Provider Management**: Configure multiple LLM providers (OpenAI, Claude, DeepSeek, Ollama, etc.)
 - ⏱️ **Rate Limiting**: Built-in rate limiting with configurable thresholds
@@ -109,7 +112,24 @@ PII detection is provided by [piiserver](https://github.com/burgonet-eu/piiserve
 docker run -p 8001:8000 ghcr.io/burgonet-eu/piiserver
 ```
 
-Streaming (`"stream": true`) is not supported yet: tokens are counted from complete JSON responses.
+### Unified API
+
+All the models are also available with the API of OpenAI, whatever their provider. Use the official SDKs, with a token of the gateway:
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://localhost:6191/v1", api_key="YOUR_API_KEY")
+stream = client.chat.completions.create(
+    model="claude-haiku-5-5",       # model_name in conf.yml
+    messages=[{"role": "user", "content": "Bonjour le monde"}],
+    stream=True,
+)
+for chunk in stream:
+    print(chunk.choices[0].delta.content or "", end="")
+```
+
+Streaming is supported on this API and on the locations of the models.
 
 ## Development
 
