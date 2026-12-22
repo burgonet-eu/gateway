@@ -38,9 +38,9 @@ Changing `content` doesn't change the records already stored.
 | `location` | Location of the model |
 | `requested_model`, `model` | Model named by the request, and model used |
 | `status` | HTTP status sent to the client |
-| `refusal` | Why the gateway refused the request: `authentication`, `location`, `group`, `rate_limit`, `token_limit`, `quota`, `model`, `invalid_body`, `blacklist`, `pii` or `check_unavailable` |
-| `detail` | Detail of the refusal, or parameters of a search in the audit |
-| `input_tokens`, `output_tokens`, `cost` | `cost` is an integer, absent if the price is not known |
+| `refusal` | Why the gateway refused the request: `authentication`, `location`, `group`, `rate_limit`, `token_limit`, `quota`, `model`, `invalid_body`, `blacklist`, `pii` or `check_unavailable`. `token_limit` is a quota of tokens, `quota` a quota of cost. Absent for the errors of the provider: use `status` |
+| `detail` | Detail of the refusal or failure, or parameters of a search in the audit |
+| `input_tokens`, `output_tokens`, `cost` | `cost` is an integer, in billionths of the `currency` of the configuration, absent if the price is not known |
 | `duration_ms` | |
 | `request_bytes`, `response_bytes` | Size of the bodies, even if they are not stored |
 | `anonymized` | The stored bodies are the anonymized ones |
