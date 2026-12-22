@@ -121,14 +121,23 @@ fn matches(list: &str, name: &str) -> bool {
     })
 }
 
+/// How many times the characters of a URI can be escaped again.
+const MAX_ESCAPE_LAYERS: usize = 4;
+
 /// Whether the server could understand a URI as one that has another prefix:
 /// `file:///public/../private`, or the same with escaped characters.
 fn is_ambiguous(uri: &str) -> bool {
     let mut uri = uri.as_bytes().to_vec();
+    let mut layers = 0;
     loop {
         let decoded = percent_decode(&uri);
         if decoded == uri {
             break;
+        }
+        // Nobody needs so many, and each one costs a pass over the whole URI.
+        layers += 1;
+        if layers > MAX_ESCAPE_LAYERS {
+            return true;
         }
         uri = decoded;
     }
@@ -316,6 +325,15 @@ mod tests {
     fn member(groups: &[&str]) -> Consumer {
         let groups = groups.iter().map(|group| group.to_string()).collect();
         Consumer { user: "alice".to_owned(), groups }
+    }
+
+    #[test]
+    fn uris_escaped_many_times() {
+        assert!(!is_ambiguous("file:///public/a%2520b"));
+        assert!(is_ambiguous("file:///public/%25252e%25252e/private"));
+        let start = std::time::Instant::now();
+        assert!(is_ambiguous(&format!("file:///public/%{}41", "25".repeat(500_000))));
+        assert!(start.elapsed() < Duration::from_secs(5));
     }
 
     #[test]
