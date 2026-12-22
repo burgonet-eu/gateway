@@ -42,7 +42,7 @@ fn free_port() -> u16 {
     }
 }
 
-/// Answers according to the path, and echoes the received headers in `/openai`.
+/// Answers according to the path, and echoes the received headers.
 fn mock_response(path: &str, headers: &[String], body: &[u8]) -> (u16, &'static str, Vec<u8>) {
     let usage = json!({
         "usage": {"prompt_tokens": 3, "completion_tokens": 5},
@@ -55,6 +55,15 @@ fn mock_response(path: &str, headers: &[String], body: &[u8]) -> (u16, &'static 
             let text = STANDARD.decode(request["text"].as_str().unwrap()).unwrap();
             let found = String::from_utf8(text).unwrap().contains("Dusse");
             (if found { 400 } else { 200 }, "", b"{}".to_vec())
+        }
+        "/anthropic" => {
+            let response = json!({
+                "usage": {
+                    "input_tokens": 3, "output_tokens": 5,
+                    "cache_creation_input_tokens": 10, "cache_read_input_tokens": 100},
+                "headers": headers,
+            });
+            (200, "", response.to_string().into_bytes())
         }
         "/error" => (429, "", br#"{"error":"provider overloaded"}"#.to_vec()),
         "/gzip" => {
@@ -167,6 +176,15 @@ impl Gateway {
                 model("no-it", json!({"disabled_groups": "finance, it"})),
                 model("rate", json!({"quotas": [{"max_requests": {"minute": 2}}]})),
                 model("quota", json!({"quotas": [{"max_tokens": {"month": 10}}]})),
+                model("quota-same-model", json!({
+                    "model_name": "quota", "quotas": [{"max_tokens": {"month": 10}}]})),
+                model("group-quota", json!({
+                    "quotas": [{"group": "it", "max_tokens": {"month": 10}}]})),
+                model("group-rate", json!({
+                    "quotas": [{"group": "it", "max_requests": {"minute": 2}}]})),
+                model("many-models", json!({"allowed_models": "small, large"})),
+                model("any-model", json!({"allowed_models": "*"})),
+                model("anthropic", json!({"parser": "anthropic"})),
                 model("echo", json!({
                     "parser": "echo",
                     "proxy_pass": format!("http://127.0.0.1:{echo_port}/echo")})),
@@ -222,6 +240,26 @@ impl Gateway {
 
     fn get_admin(&self, path: &str) -> Value {
         self.http.get(self.admin(path)).send().unwrap().json().unwrap()
+    }
+
+    fn post_admin(&self, path: &str, body: Value) -> Response {
+        self.http.post(self.admin(path)).json(&body).send().unwrap()
+    }
+
+    fn delete_admin(&self, path: &str, body: Value) -> Response {
+        self.http.delete(self.admin(path)).json(&body).send().unwrap()
+    }
+
+    /// Creates a token and returns its public description.
+    fn create_token(&self, token: &str, user: &str) -> Value {
+        let created = self.post_admin("/tokens", json!({"tokens": {token: user}}));
+        assert_eq!(created.status(), 200);
+        created.json::<Value>().unwrap()["tokens"][0].take()
+    }
+
+    fn status(&self, path: &str, token: &str) -> u16 {
+        let request = self.request(path).bearer_auth(token).body("{}");
+        request.send().unwrap().status().as_u16()
     }
 
     /// Usage is recorded after the response has been sent.
@@ -336,10 +374,103 @@ fn quotas() {
     assert_eq!(limited.headers()["x-rate-limit-limit"], "2");
     assert_eq!(limited.headers()["x-rate-limit-reset"], "60");
 
+    // The tokens of the other models don't count.
     gateway.wait_for_usage("monthly", ":alice:in", 6);
-    let limited = gateway.chat("/quota", "Hi");
-    assert_eq!(limited.status(), 429);
-    assert_eq!(limited.headers()["x-token-limit-limit"], "10");
+    assert_eq!(gateway.chat("/quota", "Hi").status(), 200);
+    gateway.wait_for_usage("monthly", ":alice:in", 9);
+    assert_eq!(gateway.chat("/quota", "Hi").status(), 200);
+    gateway.wait_for_usage("monthly", ":alice:in", 12);
+    for path in ["/quota", "/quota-same-model"] {
+        let limited = gateway.chat(path, "Hi");
+        assert_eq!(limited.status(), 429);
+        assert_eq!(limited.headers()["x-token-limit-limit"], "10");
+    }
+
+    let usage = gateway.get_admin("/usage/monthly/models");
+    let usage = usage.as_array().unwrap();
+    for (kind, name) in [("user", "alice"), ("group", "it"), ("group", "hr")] {
+        let entry = usage
+            .iter()
+            .find(|e| e["kind"] == kind && e["name"] == name && e["model"] == "quota")
+            .unwrap();
+        assert_eq!((&entry["input_tokens"], &entry["output_tokens"]), (&json!(6), &json!(10)));
+        assert_eq!(entry["period"], "m");
+    }
+}
+
+#[test]
+fn group_quotas_are_shared() {
+    let gateway = Gateway::start();
+    let bob = "b".repeat(32);
+    let carol = "c".repeat(32);
+    gateway.create_token(&bob, "bob");
+    gateway.create_token(&carol, "carol");
+    gateway.post_admin("/groups", json!({"groups": {"bob": ["it"], "carol": ["sales"]}}));
+
+    assert_eq!(gateway.chat("/group-quota", "Hi").status(), 200);
+    assert_eq!(gateway.chat("/group-quota", "Hi").status(), 200);
+    gateway.wait_for_usage("monthly", ":alice:in", 6);
+    assert_eq!(gateway.status("/group-quota", &bob), 429);
+    assert_eq!(gateway.status("/group-quota", &carol), 200);
+
+    assert_eq!(gateway.chat("/group-rate", "Hi").status(), 200);
+    assert_eq!(gateway.status("/group-rate", &bob), 200);
+    assert_eq!(gateway.status("/group-rate", &bob), 429);
+    assert_eq!(gateway.status("/group-rate", &carol), 200);
+}
+
+#[test]
+fn requested_model_is_enforced() {
+    let gateway = Gateway::start();
+    let status = |path: &str, body: &str| {
+        let request = gateway.request(path).bearer_auth("your_token_here");
+        request.body(body.to_string()).send().unwrap().status().as_u16()
+    };
+    assert_eq!(status("/openai", r#"{"model": "openai"}"#), 200);
+    assert_eq!(status("/openai", r#"{"messages": []}"#), 200);
+    assert_eq!(status("/openai", r#"{"model": "expensive"}"#), 403);
+    assert_eq!(status("/openai", r#"{"model": "expensive", "model": "openai"}"#), 400);
+    assert_eq!(status("/openai", "not JSON"), 400);
+    assert_eq!(status("/many-models", r#"{"model": "large"}"#), 200);
+    assert_eq!(status("/many-models", r#"{"model": "many-models"}"#), 403);
+    assert_eq!(status("/any-model", r#"{"model": "expensive"}"#), 200);
+    let advisor = r#"{"model": "anthropic", "tools": [{"name": "advisor", "model": "expensive"}]}"#;
+    assert_eq!(status("/anthropic", advisor), 403);
+}
+
+#[test]
+fn anthropic() {
+    let gateway = Gateway::start();
+    let request = |version: Option<&str>| {
+        let mut request = gateway
+            .request("/anthropic")
+            .bearer_auth("your_token_here")
+            .header("x-api-key", "key-of-the-user")
+            .header("Origin", "http://127.0.0.1:6190")
+            .body(r#"{"model": "anthropic"}"#);
+        if let Some(version) = version {
+            request = request.header("anthropic-version", version);
+        }
+        request.send().unwrap().json::<Value>().unwrap()["headers"].to_string()
+    };
+    let headers = request(None);
+    assert!(headers.contains("authorization: bearer provider-secret"), "{headers}");
+    assert!(headers.contains("anthropic-version: 2026-10-21"), "{headers}");
+    for private in ["x-api-key", "key-of-the-user", "your_token_here", "origin"] {
+        assert!(!headers.contains(private), "{private}: {headers}");
+    }
+    let headers = request(Some("2023-06-01"));
+    assert!(headers.contains("anthropic-version: 2023-06-01"), "{headers}");
+    assert!(!headers.contains("2026-10-21"), "{headers}");
+
+    // Tokens written to and read from the cache are input tokens.
+    gateway.wait_for_usage("daily", ":alice:in", 226);
+    gateway.wait_for_usage("daily", ":alice:out", 10);
+
+    let openai = gateway.request("/openai").bearer_auth("your_token_here");
+    let openai = openai.header("x-api-key", "key-of-the-user").body("{}");
+    let openai: Value = openai.send().unwrap().json().unwrap();
+    assert!(!openai["headers"].to_string().contains("x-api-key"));
 }
 
 #[test]
@@ -376,15 +507,91 @@ fn admin_api() {
         .collect::<serde_json::Map<_, _>>()
         .into();
     assert_eq!(post(json!({"tokens": tokens}).to_string()), 200);
-    assert_eq!(gateway.get_admin("/tokens").as_array().unwrap().len(), 3001);
+    let list = gateway.get_admin("/tokens");
+    assert_eq!(list.as_array().unwrap().len(), 3001);
+    assert!(!list.to_string().contains(&format!("{:032}", 7)));
 
-    let delete = |body: Value| {
-        gateway.http.delete(gateway.admin("/tokens")).json(&body).send().unwrap().status()
-    };
+    let delete = |body: Value| gateway.delete_admin("/tokens", body).status();
     assert_eq!(delete(json!({})), 400);
     let names: Vec<_> = tokens.as_object().unwrap().keys().collect();
     assert_eq!(delete(json!({"tokens": names})), 200);
-    assert_eq!(gateway.get_admin("/tokens"), json!([{"your_token_here": "alice"}]));
+    let list = gateway.get_admin("/tokens");
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    assert_eq!((&list[0]["user"], &list[0]["prefix"]), (&json!("alice"), &json!("your_t")));
+}
+
+#[test]
+fn tokens_are_secret_and_deleted_by_id() {
+    let gateway = Gateway::start();
+    let created = gateway.create_token(TOKEN, "bob");
+    assert_eq!(created["user"], "bob");
+    assert_eq!(created["prefix"], "012345");
+    assert_eq!(created["expires_at"], Value::Null);
+    assert!(created["created_at"].as_str().unwrap().ends_with('Z'));
+    assert!(gateway.get_admin("/tokens").as_array().unwrap().contains(&created));
+    assert_eq!(gateway.status("/openai", TOKEN), 200);
+
+    // Neither the id nor the prefix are credentials.
+    assert_eq!(gateway.status("/openai", created["id"].as_str().unwrap()), 401);
+    assert_eq!(gateway.status("/openai", "012345"), 401);
+
+    let deleted = gateway.delete_admin("/tokens", json!({"ids": [created["id"], "unknown"]}));
+    assert_eq!(deleted.status(), 200);
+    assert_eq!(gateway.status("/openai", TOKEN), 401);
+    assert_eq!(gateway.get_admin("/tokens").as_array().unwrap().len(), 1);
+
+    let database = std::fs::read(gateway.dir.path().join("data.redb")).unwrap();
+    assert!(!database.windows(TOKEN.len()).any(|w| w == TOKEN.as_bytes()));
+    assert!(!gateway.log().contains(TOKEN));
+}
+
+#[test]
+fn tokens_expire() {
+    let gateway = Gateway::start();
+    let create = |expires_at: &str| {
+        let body = json!({"tokens": {TOKEN: "bob"}, "expires_at": expires_at});
+        gateway.post_admin("/tokens", body).status()
+    };
+    assert_eq!(create("tomorrow"), 400);
+    assert_eq!(create("2020-01-01T00:00:00Z"), 400);
+
+    let expiry = chrono::Utc::now() + chrono::Duration::seconds(3);
+    assert_eq!(create(&expiry.to_rfc3339()), 200);
+    assert_eq!(gateway.status("/openai", TOKEN), 200);
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(gateway.status("/openai", TOKEN), 401);
+}
+
+#[test]
+fn groups() {
+    let gateway = Gateway::start();
+    assert_eq!(
+        gateway.get_admin("/groups"),
+        json!([{"user": "alice", "groups": ["admin", "hr", "it"]}])
+    );
+    for invalid in [
+        json!({}),
+        json!({"groups": {"": ["it"]}}),
+        json!({"groups": {"bob": []}}),
+        json!({"groups": {"bob": [" "]}}),
+        json!({"groups": {"bob": ["it, hr"]}}),
+        json!({"groups": {"bob": "it"}}),
+    ] {
+        assert_eq!(gateway.post_admin("/groups", invalid.clone()).status(), 400, "{invalid}");
+    }
+
+    gateway.create_token(TOKEN, "bob");
+    assert_eq!(gateway.status("/no-it", TOKEN), 200);
+    let set = gateway.post_admin("/groups", json!({"groups": {"bob": ["sales", "it"]}}));
+    assert_eq!(set.status(), 200);
+    assert_eq!(gateway.get_admin("/groups")[1], json!({"user": "bob", "groups": ["it", "sales"]}));
+    assert_eq!(gateway.status("/no-it", TOKEN), 401);
+
+    assert_eq!(gateway.delete_admin("/groups", json!({"user": "bob"})).status(), 400);
+    let deleted = gateway.delete_admin("/groups", json!({"users": ["bob", "unknown"]}));
+    assert_eq!(deleted.status(), 200);
+    assert_eq!(gateway.get_admin("/groups").as_array().unwrap().len(), 1);
+    assert_eq!(gateway.status("/no-it", TOKEN), 200);
 }
 
 #[test]
@@ -395,6 +602,7 @@ fn web_pages_and_model_list() {
     };
     for (port, path, content_type) in [
         (gateway.admin_port, "/", "text/html"),
+        (gateway.admin_port, "/groups.html", "text/html"),
         (gateway.admin_port, "/logo.png", "image/png"),
         (gateway.admin_port, "/style.css", "text/css"),
         (gateway.chat_port, "/", "text/html"),
@@ -418,8 +626,14 @@ fn migrates_databases_of_version_0_1() {
     GzDecoder::new(&fixture[..]).read_to_end(&mut old).unwrap();
     let gateway = Gateway::start_with(|dir| std::fs::write(dir.join("data.redb"), &old).unwrap());
 
+    let token = "a".repeat(36);
     let tokens = gateway.get_admin("/tokens");
-    assert!(tokens.as_array().unwrap().contains(&json!({"a".repeat(36): "bob"})), "{tokens}");
+    let bob = tokens.as_array().unwrap().iter().find(|t| t["user"] == "bob").unwrap();
+    assert_eq!((&bob["prefix"], &bob["created_at"]), (&json!("aaaaaa"), &Value::Null));
+    assert_eq!(gateway.status("/openai", &token), 200);
+    assert!(!gateway.log().contains(&token));
+    let database = std::fs::read(gateway.dir.path().join("data.redb")).unwrap();
+    assert!(!database.windows(token.len()).any(|w| w == token.as_bytes()));
     let usage = gateway.get_admin("/usage/weekly");
     assert!(usage.as_array().unwrap().contains(&json!({"W:202651:alice:in": 0})), "{usage}");
     let backup = std::fs::read(gateway.dir.path().join("data.redb.v2.bak")).unwrap();

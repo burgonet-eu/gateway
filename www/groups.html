@@ -1,0 +1,150 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="UTF-8">
+    <title>Group Management</title>
+    <style>
+        body { font-family: Arial, sans-serif; margin: 0; }
+        .navbar {
+            display: flex;
+            align-items: center;
+            padding: 10px 20px;
+            background-color: #f8f9fa;
+            border-bottom: 1px solid #dee2e6;
+        }
+        .navbar img {
+            height: 40px;
+            margin-right: 20px;
+        }
+        .navbar a {
+            text-decoration: none;
+            color: #007bff;
+            font-weight: bold;
+            margin-right: 20px;
+        }
+        .navbar a:hover {
+            text-decoration: underline;
+        }
+        .content {
+            padding: 20px;
+        }
+        table { border-collapse: collapse; margin-bottom: 20px; }
+        th, td { border: 1px solid #ddd; padding: 8px; text-align: left; }
+        th { background-color: #f2f2f2; }
+        .form-group { margin-bottom: 15px; }
+        .form-group label { display: block; margin-bottom: 5px; }
+        .form-group input { width: 320px; padding: 5px; }
+        button { padding: 5px 15px; margin-right: 10px; }
+        .error { color: red; margin-top: 10px; }
+    </style>
+</head>
+<body>
+    <div class="navbar">
+        <img src="logo.png" alt="Burgonet Gateway Logo">
+        <a href="index.html">Home</a>
+        <a href="tokens.html">Tokens</a>
+        <a href="groups.html">Groups</a>
+        <a href="usage.html">Usage</a>
+    </div>
+    <div class="content">
+        <h1>Group Management</h1>
+        <p>
+            Groups are used by <code>disabled_groups</code> and by the quotas of the configuration.
+        </p>
+
+        <table id="groups-table">
+            <thead>
+                <tr>
+                    <th>User</th>
+                    <th>Groups</th>
+                    <th>Actions</th>
+                </tr>
+            </thead>
+            <tbody></tbody>
+        </table>
+
+        <h2>Set the Groups of a User</h2>
+        <div class="form-group">
+            <label for="user">User:</label>
+            <input type="text" id="user" placeholder="Enter user">
+        </div>
+        <div class="form-group">
+            <label for="groups">Groups:</label>
+            <input type="text" id="groups" placeholder="it, hr">
+        </div>
+        <button id="save">Save</button>
+        <div id="error-message" class="error"></div>
+    </div>
+
+    <script>
+        const field = id => document.getElementById(id);
+
+        function showError(message) {
+            field('error-message').textContent = message;
+        }
+
+        async function request(method, body) {
+            const response = await fetch('/groups', {
+                method,
+                headers: { 'Content-Type': 'application/json' },
+                body: body && JSON.stringify(body)
+            });
+            const data = await response.json();
+            if (!response.ok) {
+                throw new Error(data.error);
+            }
+            return data;
+        }
+
+        /** Runs an action, then shows its error or the updated groups. */
+        async function run(action) {
+            try {
+                await action();
+                showError('');
+                showGroups(await request('GET'));
+            } catch (error) {
+                showError(error.message);
+            }
+        }
+
+        function addButton(cell, text, onclick) {
+            const button = document.createElement('button');
+            button.textContent = text;
+            button.onclick = onclick;
+            cell.append(button);
+        }
+
+        function showGroups(users) {
+            const tbody = document.querySelector('#groups-table tbody');
+            tbody.replaceChildren();
+            for (const { user, groups } of users) {
+                const row = tbody.insertRow();
+                row.insertCell().textContent = user;
+                row.insertCell().textContent = groups.join(', ');
+                const actions = row.insertCell();
+                addButton(actions, 'Edit', () => {
+                    field('user').value = user;
+                    field('groups').value = groups.join(', ');
+                });
+                addButton(actions, 'Delete', () => {
+                    if (confirm(`Remove ${user} from all groups?`)) {
+                        run(() => request('DELETE', { users: [user] }));
+                    }
+                });
+            }
+        }
+
+        field('save').onclick = () => run(async () => {
+            const user = field('user').value.trim();
+            const groups = field('groups').value.split(',').map(g => g.trim()).filter(g => g);
+            if (!user || !groups.length) {
+                throw new Error('Both user and groups are required');
+            }
+            await request('POST', { groups: { [user]: groups } });
+            field('user').value = field('groups').value = '';
+        });
+
+        run(() => {});
+    </script>
+</body>
+</html>

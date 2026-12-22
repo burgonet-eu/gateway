@@ -1,6 +1,6 @@
 [package]
 name = "burgonet-gw"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.88"
 description = "AI enterprise gateway: access control, quotas, PII protection and audit for LLM providers"
@@ -32,6 +32,7 @@ rust-embed = "8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml = "0.9"
+sha2 = "0.11"
 tokio = { version = "1", features = ["net", "rt"] }
 url = "2"
 uuid = { version = "1", features = ["v4"] }

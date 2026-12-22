@@ -1,6 +1,7 @@
 <!DOCTYPE html>
 <html>
 <head>
+    <meta charset="UTF-8">
     <title>Usage Dashboard</title>
     <style>
         body { font-family: Arial, sans-serif; margin: 0; }
@@ -61,6 +62,7 @@
         <img src="logo.png" alt="Burgonet Gateway Logo">
         <a href="index.html">Home</a>
         <a href="tokens.html">Tokens</a>
+        <a href="groups.html">Groups</a>
         <a href="usage.html" style="color: #000;">Usage</a>
     </div>
     <div class="content">
@@ -92,6 +94,20 @@
             </tbody>
         </table>
 
+        <h2>By model</h2>
+        <table id="modelTable">
+            <thead>
+                <tr>
+                    <th>Timestamp</th>
+                    <th>User or group</th>
+                    <th>Model</th>
+                    <th>Input Tokens</th>
+                    <th>Output Tokens</th>
+                </tr>
+            </thead>
+            <tbody></tbody>
+        </table>
+
         <script>
             let usageChart;
             const chartColors = {
@@ -104,20 +120,44 @@
                     const response = await fetch(`/usage/${period}`);
                     const data = await response.json();
                     processUsageData(data);
+                    const models = await fetch(`/usage/${period}/models`);
+                    showModelUsage(await models.json());
                 } catch (error) {
                     console.error('Error loading usage data:', error);
                 }
             }
 
+            function addRow(tbody, values) {
+                const row = tbody.insertRow();
+                for (const value of values) {
+                    row.insertCell().textContent = value;
+                }
+            }
+
+            function showModelUsage(entries) {
+                const tbody = document.querySelector('#modelTable tbody');
+                tbody.replaceChildren();
+                for (const entry of entries) {
+                    addRow(tbody, [
+                        formatTimestamp(entry.time),
+                        entry.kind === 'group' ? `Group ${entry.name}` : entry.name,
+                        entry.model,
+                        entry.input_tokens,
+                        entry.output_tokens
+                    ]);
+                }
+            }
+
             function processUsageData(data) {
                 // Group data by timestamp and user
-                const groupedData = {};
+                const groupedData = Object.create(null);
                 data.forEach(entry => {
                     const [key, value] = Object.entries(entry)[0];
-                    const [prefix, timestamp, user, type] = key.split(':');
+                    // The user may contain colons
+                    const [, timestamp, user, type] = key.match(/^\w:(\d+):(.*):(in|out)$/s);
                     
                     if (!groupedData[timestamp]) {
-                        groupedData[timestamp] = {};
+                        groupedData[timestamp] = Object.create(null);
                     }
                     if (!groupedData[timestamp][user]) {
                         groupedData[timestamp][user] = {
@@ -151,14 +191,7 @@
                         users.add(user);
                         
                         // Add row to table
-                        const row = document.createElement('tr');
-                        row.innerHTML = `
-                            <td>${formatTimestamp(timestamp)}</td>
-                            <td>${user}</td>
-                            <td>${values.input}</td>
-                            <td>${values.output}</td>
-                        `;
-                        tableBody.appendChild(row);
+                        addRow(tableBody, [formatTimestamp(timestamp), user, values.input, values.output]);
                     });
                 });
 

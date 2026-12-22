@@ -11,8 +11,9 @@ providing centralized control over model access, usage tracking, and security po
 
 ## Features
 
-- 🔑 **Token Management**: Generate, view, and delete API tokens
-- 🎯 **Quota Management**: Set token quotas per user, group or project
+- 🔑 **Token Management**: Generate and delete API tokens, stored hashed, with an optional expiry
+- 🎯 **Quota Management**: Set token and request quotas per model, for each user or shared by a group
+- 🧭 **Model Control**: Restrict the models that requests can name
 - 📊 **Usage Monitoring**: Real-time usage tracking and analytics
 - 🤖 **Provider Management**: Configure multiple LLM providers (OpenAI, Claude, DeepSeek, Ollama, etc.)
 - ⏱️ **Rate Limiting**: Built-in rate limiting with configurable thresholds
@@ -22,7 +23,7 @@ providing centralized control over model access, usage tracking, and security po
 - 📈 **Prometheus Metrics**: Built-in Prometheus endpoint for monitoring and alerting
 - 🔐 **Trusted Header Authentication**: Support for authentication via trusted HTTP headers
 - 🚫 **Content Filtering**: Block requests containing blacklisted words (e.g. "confidential")
-- 🚷 **Group Access Control**: Restrict access by user groups with disabled_groups configuration
+- 🚷 **Group Access Control**: Restrict access by user groups with disabled_groups configuration, managed in the web UI
 - 📝 Audit Logs: Detailed logging of API requests and responses
 - 💾 Audit Storage: Persistent storage of all gateway exchanges with configurable retention periods
 

@@ -13,4 +13,5 @@ init_keys.sh
 target/
 logs/
 *.redb
-*.redb.v2.bak
+*.redb.*bak*
+*.redb.new

@@ -35,6 +35,7 @@ sequenceDiagram
     🛡️ Gateway->>🛡️ Gateway: Check rate limits
     🛡️ Gateway->>🛡️ Gateway: Check token quotas
     🛡️ Gateway->>🛡️ Gateway: Verify group access
+    🛡️ Gateway->>🛡️ Gateway: Check requested model
     🛡️ Gateway->>🛡️ Gateway: Scan for PII
     🛡️ Gateway->>🛡️ Gateway: Check blacklisted words
     🛡️ Gateway->>🛡️ Gateway: Forward request
