@@ -1,0 +1,8 @@
+data: {"candidates":[{"content":{"parts":[{"text":"Comparing the météo.","thought":true}],"role":"model"},"index":0}],"usageMetadata":{"promptTokenCount":8,"totalTokenCount":20,"thoughtsTokenCount":12},"modelVersion":"gemini-helium","responseId":"7xH5aO2b"}
+
+data: {"candidates":[{"content":{"parts":[{"text":"Let me chéck 🌍"}],"role":"model"},"index":0}],"usageMetadata":{"promptTokenCount":8,"candidatesTokenCount":4,"totalTokenCount":24,"thoughtsTokenCount":12},"modelVersion":"gemini-helium","responseId":"7xH5aO2b"}
+
+data: {"candidates":[{"content":{"parts":[{"functionCall":{"name":"get_weather","args":{"city":"Orléans"},"id":"fc1"},"thoughtSignature":"c2lnbmF0dXJl"},{"functionCall":{"name":"get_time","args":{},"id":"fc2"}}],"role":"model"},"index":0}],"usageMetadata":{"promptTokenCount":8,"candidatesTokenCount":30,"totalTokenCount":50,"thoughtsTokenCount":12},"modelVersion":"gemini-helium","responseId":"7xH5aO2b"}
+
+data: {"candidates":[{"content":{"parts":[{"text":""}],"role":"model"},"finishReason":"STOP","index":0}],"usageMetadata":{"promptTokenCount":8,"candidatesTokenCount":31,"totalTokenCount":51,"thoughtsTokenCount":12},"modelVersion":"gemini-helium","responseId":"7xH5aO2b"}
+
