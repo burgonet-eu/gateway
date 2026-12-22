@@ -58,6 +58,31 @@ const parsers = {
         }
     },
 
+    // Anthropic format
+    anthropic: {
+        // Required by the API
+        parameters: { max_tokens: 4096 },
+        formatMessages: (messages) => {
+            return messages.map(msg => ({
+                role: msg.role,
+                content: msg.content
+            }));
+        },
+        parseResponse: (response) => {
+            const text = (response.content || [])
+                .filter(block => block.type === 'text')
+                .map(block => block.text)
+                .join('');
+            if (!text) {
+                throw new Error('Invalid Anthropic response format');
+            }
+            return [{
+                role: 'assistant',
+                content: text
+            }];
+        }
+    },
+
     // Llama.cpp format
     llamacpp: {
         formatMessages: (messages) => {

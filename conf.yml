@@ -26,6 +26,7 @@ trust_header_authentication:
 models:
   - location: "/echo"
     model_name: "echo"
+    allowed_models: "*"
     proxy_pass: "http://127.0.0.1:6193/echo"
     parser: "echo"
     api_key: "$DEEPSEEK_API_KEY"
@@ -57,6 +58,10 @@ models:
       - max_requests:
           second: 1
           minute: 15
+      # Shared by the members of the group
+      - group: "it"
+        max_tokens:
+          month: 10000000
 
 
   - location: "/llamacpp/"
@@ -66,7 +71,9 @@ models:
 
 
   - location: "/api.openai.com/v1/chat/completions"
-    model_name: "openai"
+    model_name: "gpt-6-luna"
+    # Requests can only name model_name, unless other models are listed here
+    allowed_models: "gpt-6-luna, gpt-6.1-terra"
     parser: "openai"
     proxy_pass: "https://api.openai.com/v1/chat/completions"
     api_key: "$OPENAI_API_KEY"
@@ -77,8 +84,16 @@ models:
     proxy_pass: "https://api.deepseek.com/chat/completions"
     api_key: "$DEEPSEEK_API_KEY"
 
+  - location: "/api.anthropic.com/v1/messages"
+    model_name: "claude-haiku-5-5"
+    parser: "anthropic"
+    proxy_pass: "https://api.anthropic.com/v1/messages"
+    api_key: "$ANTHROPIC_API_KEY"
+
   - location: "/openai.azure.com/v1/chat/completions"
     model_name: "azuregpt4"
+    # The deployment set in the URL determines the model
+    allowed_models: "*"
     parser: "openai"
     proxy_pass: "https://YOUR_RESOURCE_NAME.openai.azure.com/openai/deployments/YOUR_DEPLOYMENT_ID-id/completions?api-version=2024-10-21"
     api_key: "YOUR_API_KEY"

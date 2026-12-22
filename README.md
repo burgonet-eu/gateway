@@ -17,8 +17,9 @@ cloud based LLM providers or self-hosted models via that single entrypoint, it c
 
 ## Features
 
-- 🔑 **Token Management**: Generate, view, and delete API tokens
-- 🎯 **Quota Management**: Set token quotas per user, group or project
+- 🔑 **Token Management**: Generate and delete API tokens, stored hashed, with an optional expiry
+- 🎯 **Quota Management**: Set token and request quotas per model, for each user or shared by a group
+- 🧭 **Model Control**: Restrict the models that requests can name
 - 📊 **Usage Monitoring**: Real-time usage tracking and analytics
 - 🤖 **Provider Management**: Configure multiple LLM providers (OpenAI, Claude, DeepSeek, Ollama, etc.)
 - ⏱️ **Rate Limiting**: Built-in rate limiting with configurable thresholds
@@ -27,7 +28,7 @@ cloud based LLM providers or self-hosted models via that single entrypoint, it c
 - 📈 **Prometheus Metrics**: Built-in Prometheus endpoint for monitoring and alerting
 - 🔐 **Trusted Header Authentication**: Support for authentication via trusted HTTP headers
 - 🚫 **Content Filtering**: Block requests containing blacklisted words (e.g. "confidential")
-- 🚷 **Group Access Control**: Restrict access by user groups with disabled_groups configuration
+- 🚷 **Group Access Control**: Restrict access by user groups with disabled_groups configuration, managed in the web UI
 - 💬 **Chat Interface Web Application**: Integrated web interface for managing LLM interactions
 - 📝 Audit Logs: Detailed logging of API requests and responses
 - 💾 Audit Storage: Persistent storage of all gateway exchanges with configurable retention periods
@@ -80,7 +81,13 @@ models:
       - max_requests:
           second: 1
           minute: 15
+      - group: "it"           # shared by the members of the group
+        max_tokens:
+          month: 10000000
 ```
+
+Requests can only name the model `model_name`, unless others are listed in `allowed_models`.
+See the [configuration](docs/configuration.md) and the [admin API](docs/api-reference.md).
 
 Here is an example of a curl request to the gateway:
 

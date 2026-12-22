@@ -29,6 +29,17 @@ The organization's governance rules are configured as follows:
 - The Finance Department does not have access to external models only self-hosted.
 - The Human Resources Department has access to all models with unlimited budget
 
+The users are added to the groups `it`, `finance` and `hr` in the [web UI](http://127.0.0.1:6189/groups.html).
+On the external models, the IT Department shares a quota and the Finance Department is refused:
+
+```yaml
+    disabled_groups: "finance"
+    quotas:
+      - group: "it"
+        max_tokens:
+          month: 10000000
+```
+
 
 ### Restrict keywords
 
@@ -73,6 +84,7 @@ Administrators can effectively control costs by configuring **quotas** for model
 **Key Features:**
 
 - **Per-Model Quotas**: Set usage limits for individual models to manage resource allocation.
+- **Group Quotas**: Share a budget between the members of a group.
 
 This granular approach allows administrators to optimize costs while maintaining flexibility and control over system resources.
 
@@ -97,6 +109,9 @@ models:
       - max_requests:
           second: 1
           minute: 15
+      - group: "it"           # shared by the members of the group
+        max_tokens:
+          month: 10000000
 ```
 
 

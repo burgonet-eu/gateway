@@ -4,7 +4,8 @@
 // See the LICENSE file for full license details.
 
 use crate::config::{Quota, QuotaPeriod};
-use crate::db::USAGE;
+use crate::db::{MODEL_USAGE, USAGE};
+use crate::groups::Consumer;
 use crate::rate_limit::LimitExceeded;
 use anyhow::Result;
 use chrono::{DateTime, Utc};
@@ -27,17 +28,18 @@ const PERIODS: [Period; 5] = [
 ];
 
 impl Period {
-    /// Keys of the input and output counters, e.g. `H:2025012917:alice:in`.
-    fn keys(&self, user: &str, time: DateTime<Utc>) -> [String; 2] {
-        let bucket = time.format(self.format);
-        ["in", "out"].map(|direction| format!("{}:{bucket}:{user}:{direction}", self.prefix))
+    /// Time bucket containing `time`, e.g. `H:2025012917`.
+    fn bucket(&self, time: DateTime<Utc>) -> String {
+        format!("{}:{}", self.prefix, time.format(self.format))
     }
 }
 
-/// Checks the tokens already used by the user against the `max_tokens` quotas.
+/// Checks the tokens of the model already used by the user and their groups
+/// against the `max_tokens` quotas.
 pub fn check_token_limits(
     db: &Database,
-    user: &str,
+    consumer: &Consumer,
+    model: &str,
     quotas: &[Quota],
     time: DateTime<Utc>,
 ) -> Result<Result<(), LimitExceeded>> {
@@ -45,40 +47,53 @@ pub fn check_token_limits(
         return Ok(Ok(()));
     }
 
-    let table = db.begin_read()?.open_table(USAGE)?;
+    let table = db.begin_read()?.open_table(MODEL_USAGE)?;
     for period in &PERIODS {
-        let mut used = 0;
-        for key in period.keys(user, time) {
-            used += table.get(key.as_str())?.map_or(0, |v| v.value());
-        }
-        for max in quotas.iter().filter_map(|q| q.max_tokens.as_ref()) {
-            let limit = (period.limit)(max);
-            if limit > 0 && used > limit {
-                return Ok(Err(LimitExceeded { limit, reset_seconds: period.seconds }));
+        let bucket = period.bucket(time);
+        for (kind, owner) in consumer.owners() {
+            let used = table.get((bucket.as_str(), kind, owner, model))?.map_or(0, |tokens| {
+                let (input, output) = tokens.value();
+                input + output
+            });
+            let applicable = quotas.iter().filter(|q| q.applies_to((kind, owner)));
+            for max in applicable.filter_map(|q| q.max_tokens.as_ref()) {
+                let limit = (period.limit)(max);
+                if limit > 0 && used > limit {
+                    return Ok(Err(LimitExceeded { limit, reset_seconds: period.seconds }));
+                }
             }
         }
     }
     Ok(Ok(()))
 }
 
-/// Adds the tokens of a request to the counters of the user.
+/// Adds the tokens of a request to the counters of the user and of their groups.
 ///
 /// Counters are read and written in the same transaction, so concurrent
-/// requests of a user are all accounted for.
+/// requests are all accounted for.
 pub fn add_usage(
     db: &Database,
-    user: &str,
+    consumer: &Consumer,
+    model: &str,
     time: DateTime<Utc>,
     input_tokens: u64,
     output_tokens: u64,
 ) -> Result<()> {
     let txn = db.begin_write()?;
     {
-        let mut table = txn.open_table(USAGE)?;
+        let mut totals = txn.open_table(USAGE)?;
+        let mut by_model = txn.open_table(MODEL_USAGE)?;
         for period in &PERIODS {
-            for (key, tokens) in period.keys(user, time).iter().zip([input_tokens, output_tokens]) {
-                let used = table.get(key.as_str())?.map_or(0, |v| v.value());
-                table.insert(key.as_str(), used + tokens)?;
+            let bucket = period.bucket(time);
+            for (direction, tokens) in [("in", input_tokens), ("out", output_tokens)] {
+                let key = format!("{bucket}:{}:{direction}", consumer.user);
+                let used = totals.get(key.as_str())?.map_or(0, |v| v.value());
+                totals.insert(key.as_str(), used + tokens)?;
+            }
+            for (kind, owner) in consumer.owners() {
+                let key = (bucket.as_str(), kind, owner, model);
+                let (input, output) = by_model.get(key)?.map_or((0, 0), |v| v.value());
+                by_model.insert(key, (input + input_tokens, output + output_tokens))?;
             }
         }
     }
@@ -91,22 +106,38 @@ mod tests {
     use super::*;
     use chrono::TimeZone;
 
-    fn quota(period: QuotaPeriod) -> Vec<Quota> {
-        vec![Quota { max_tokens: Some(period), max_requests: None }]
+    fn consumer(user: &str, groups: &[&str]) -> Consumer {
+        let groups = groups.iter().map(|g| g.to_string()).collect();
+        Consumer { user: user.to_string(), groups }
+    }
+
+    fn quota(group: Option<&str>, period: QuotaPeriod) -> Vec<Quota> {
+        let group = group.map(str::to_owned);
+        vec![Quota { group, max_tokens: Some(period), max_requests: None }]
     }
 
     #[test]
-    fn keys_match_existing_databases() {
+    fn total_keys_match_existing_databases() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::open(&dir.path().join("test.redb")).unwrap();
         let time = Utc.with_ymd_and_hms(2026, 12, 22, 10, 23, 36).unwrap();
-        let keys: Vec<_> = PERIODS.iter().map(|p| p.keys("alice", time)[0].clone()).collect();
+        add_usage(&db, &consumer("alice", &["it"]), "gemma2:2b", time, 1, 2).unwrap();
+
+        let table = db.begin_read().unwrap().open_table(USAGE).unwrap();
+        let keys: Vec<_> = table.iter().unwrap().map(|e| e.unwrap().0.value().to_owned()).collect();
         assert_eq!(
             keys,
             [
-                "M:202612221023:alice:in",
                 "H:2026122210:alice:in",
-                "d:20261222:alice:in",
+                "H:2026122210:alice:out",
+                "M:202612221023:alice:in",
+                "M:202612221023:alice:out",
                 "W:202651:alice:in",
+                "W:202651:alice:out",
+                "d:20261222:alice:in",
+                "d:20261222:alice:out",
                 "m:202612:alice:in",
+                "m:202612:alice:out",
             ]
         );
     }
@@ -116,20 +147,32 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = crate::db::open(&dir.path().join("test.redb")).unwrap();
         let time = Utc.with_ymd_and_hms(2026, 12, 22, 10, 23, 36).unwrap();
-        let quotas = quota(QuotaPeriod { hour: 10, ..Default::default() });
+        let (alice, bob) = (consumer("alice", &["it"]), consumer("bob", &["it", "hr"]));
+        let quotas = quota(None, QuotaPeriod { hour: 10, ..Default::default() });
+        let check = |consumer: &Consumer, model: &str, quotas: &[Quota], time| {
+            check_token_limits(&db, consumer, model, quotas, time).unwrap()
+        };
 
         std::thread::scope(|s| {
             for _ in 0..5 {
-                s.spawn(|| add_usage(&db, "alice", time, 1, 1).unwrap());
+                s.spawn(|| add_usage(&db, &alice, "m", time, 1, 1).unwrap());
             }
         });
-        assert_eq!(check_token_limits(&db, "alice", &quotas, time).unwrap(), Ok(()));
+        assert_eq!(check(&alice, "m", &quotas, time), Ok(()));
 
-        add_usage(&db, "alice", time, 1, 0).unwrap();
-        let exceeded = LimitExceeded { limit: 10, reset_seconds: 3600 };
-        assert_eq!(check_token_limits(&db, "alice", &quotas, time).unwrap(), Err(exceeded));
-        assert_eq!(check_token_limits(&db, "bob", &quotas, time).unwrap(), Ok(()));
-        let next_hour = time + chrono::Duration::hours(1);
-        assert_eq!(check_token_limits(&db, "alice", &quotas, next_hour).unwrap(), Ok(()));
+        add_usage(&db, &alice, "m", time, 1, 0).unwrap();
+        let exceeded = || Err(LimitExceeded { limit: 10, reset_seconds: 3600 });
+        assert_eq!(check(&alice, "m", &quotas, time), exceeded());
+        assert_eq!(check(&alice, "other", &quotas, time), Ok(()));
+        assert_eq!(check(&bob, "m", &quotas, time), Ok(()));
+        assert_eq!(check(&alice, "m", &quotas, time + chrono::Duration::hours(1)), Ok(()));
+
+        // Shared by the members of the group
+        let shared = quota(Some("it"), QuotaPeriod { hour: 10, ..Default::default() });
+        assert_eq!(check(&bob, "m", &shared, time), exceeded());
+        assert_eq!(check(&bob, "other", &shared, time), Ok(()));
+        assert_eq!(check(&consumer("eve", &["hr"]), "m", &shared, time), Ok(()));
+        // A user named like a group is not limited by it
+        assert_eq!(check(&consumer("it", &[]), "m", &shared, time), Ok(()));
     }
 }

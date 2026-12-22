@@ -6,11 +6,14 @@
 mod app;
 mod config;
 mod db;
+mod groups;
+mod model_access;
 mod parsers;
 mod pii_protection;
 mod rate_limit;
 mod service;
 mod token_limit;
+mod tokens;
 
 use crate::app::gateway::BurgonetGateway;
 use anyhow::{Context, Result, anyhow};

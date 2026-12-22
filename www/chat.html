@@ -257,7 +257,8 @@
                             role: "user",
                             content: message
                         }]),
-                        stream: false
+                        stream: false,
+                        ...parser.parameters
                     })
                 });
 

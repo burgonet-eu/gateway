@@ -3,12 +3,14 @@
 // This software is provided under the Commons Clause License Condition v1.0.
 // See the LICENSE file for full license details.
 
-use crate::config::{ModelConfig, ServerConf};
-use crate::db::{GROUPS, TOKENS};
+use crate::config::{ModelConfig, ServerConf, split_list};
+use crate::groups::Consumer;
+use crate::model_access::{Refusal, check_requested_models};
 use crate::parsers::parse;
 use crate::pii_protection::check_pii_protection;
 use crate::rate_limit::{LimitExceeded, check_rate_limits};
 use crate::token_limit::{add_usage, check_token_limits};
+use crate::tokens;
 use async_trait::async_trait;
 use bytes::Bytes;
 use flate2::read::GzDecoder;
@@ -16,11 +18,14 @@ use http::{Method, Uri, header};
 use log::{debug, error, info, warn};
 use pingora::http::ResponseHeader;
 use pingora::prelude::*;
-use redb::{Database, ReadableDatabase, ReadableTable};
+use redb::Database;
 use std::collections::HashMap;
 use std::io::Read;
 use std::sync::Arc;
 use uuid::Uuid;
+
+/// Version of the Anthropic API used by requests that don't specify one.
+const ANTHROPIC_VERSION: &str = "2026-10-21";
 
 const CORS_HEADERS: [(&str, &str); 4] = [
     ("Access-Control-Allow-Origin", "*"),
@@ -41,14 +46,14 @@ fn internal_error(e: impl std::fmt::Display) -> Box<Error> {
     Error::explain(HTTPStatus(500), "Internal server error")
 }
 
-/// Iterates over the items of a comma separated list.
-fn split_list(list: &str) -> impl Iterator<Item = &str> {
-    list.split(',').map(str::trim).filter(|item| !item.is_empty())
-}
-
 fn find_blacklisted_word<'a>(text: &[u8], words: &'a str) -> Option<&'a str> {
     let text = String::from_utf8_lossy(text).to_lowercase();
     split_list(words).find(|word| text.contains(&word.to_lowercase()))
+}
+
+fn is_in_disabled_group(consumer: &Consumer, model: &ModelConfig) -> bool {
+    split_list(&model.disabled_groups)
+        .any(|disabled| consumer.groups.iter().any(|group| group == disabled))
 }
 
 pub struct BurgonetGateway {
@@ -62,7 +67,7 @@ pub struct BurgonetGateway {
 pub struct GatewayContext {
     request_id: Uuid,
     time: chrono::DateTime<chrono::Utc>,
-    user: Option<String>,
+    consumer: Option<Consumer>,
     model: Option<ModelConfig>,
     request_body: Vec<u8>,
     response_body: Vec<u8>,
@@ -75,7 +80,7 @@ pub struct GatewayContext {
 
 impl GatewayContext {
     fn user(&self) -> &str {
-        self.user.as_deref().unwrap_or_default()
+        self.consumer.as_ref().map_or("", |consumer| &consumer.user)
     }
 }
 
@@ -86,9 +91,7 @@ impl BurgonetGateway {
         let header_value = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
 
         if let Some(token) = header_value("Authorization").and_then(|v| v.strip_prefix("Bearer ")) {
-            let table = self.db.begin_read()?.open_table(TOKENS)?;
-            let user = table.get(token)?.map(|user| user.value().to_owned());
-            return Ok(user.filter(|user| !user.is_empty()));
+            return tokens::find_user(&self.db, token, chrono::Utc::now());
         }
         Ok(self
             .conf
@@ -97,15 +100,6 @@ impl BurgonetGateway {
             .find_map(|name| header_value(name))
             .filter(|user| !user.is_empty())
             .map(str::to_owned))
-    }
-
-    fn is_in_disabled_group(&self, user: &str, model: &ModelConfig) -> anyhow::Result<bool> {
-        let table = self.db.begin_read()?.open_table(GROUPS)?;
-        let Some(groups) = table.get(user)? else {
-            return Ok(false);
-        };
-        Ok(split_list(groups.value())
-            .any(|group| split_list(&model.disabled_groups).any(|disabled| disabled == group)))
     }
 
     /// Returns the parser and location of each model, used by the chat application.
@@ -153,7 +147,7 @@ impl ProxyHttp for BurgonetGateway {
         GatewayContext {
             request_id: Uuid::new_v4(),
             time: chrono::Utc::now(),
-            user: None,
+            consumer: None,
             model: None,
             request_body: Vec::new(),
             response_body: Vec::new(),
@@ -193,22 +187,25 @@ impl ProxyHttp for BurgonetGateway {
             session.respond_error(404).await?;
             return Ok(true);
         };
+        let consumer = Consumer::load(&self.db, user).map_err(internal_error)?;
+        let user = &consumer.user;
         let quotas = model.quotas.as_deref().unwrap_or_default();
 
-        if let Err(exceeded) = check_rate_limits(&user, quotas) {
+        if let Err(exceeded) = check_rate_limits(&consumer, &model.model_name, quotas) {
             warn!("User {user} exceeded a rate limit on {path}: {exceeded:?}");
             respond_limit_exceeded(session, "Rate", exceeded).await?;
             return Ok(true);
         }
 
-        if self.is_in_disabled_group(&user, model).map_err(internal_error)? {
+        if is_in_disabled_group(&consumer, model) {
             warn!("User {user} in a disabled group for {path}");
             session.respond_error(401).await?;
             return Ok(true);
         }
 
         if let Err(exceeded) =
-            check_token_limits(&self.db, &user, quotas, ctx.time).map_err(internal_error)?
+            check_token_limits(&self.db, &consumer, &model.model_name, quotas, ctx.time)
+                .map_err(internal_error)?
         {
             warn!("User {user} exceeded a token limit on {path}: {exceeded:?}");
             respond_limit_exceeded(session, "Token", exceeded).await?;
@@ -216,7 +213,7 @@ impl ProxyHttp for BurgonetGateway {
         }
 
         info!(target: "audit", "{} User {user:?} accessed location {path}", ctx.request_id);
-        ctx.user = Some(user);
+        ctx.consumer = Some(consumer);
         ctx.model = Some(model.clone());
         Ok(false)
     }
@@ -244,6 +241,17 @@ impl ProxyHttp for BurgonetGateway {
         );
 
         if let Some(model) = &ctx.model {
+            match check_requested_models(model, &text) {
+                Ok(()) => {}
+                Err(Refusal::Model(name)) => {
+                    warn!("Model {name:?} refused on {}, user {}", model.location, ctx.user());
+                    return Error::e_explain(HTTPStatus(403), "Model not allowed");
+                }
+                Err(Refusal::InvalidBody(e)) => {
+                    warn!("Invalid body on {}, user {}: {e}", model.location, ctx.user());
+                    return Error::e_explain(HTTPStatus(400), "Invalid request body");
+                }
+            }
             if let Some(word) = find_blacklisted_word(&text, &model.blacklist_words) {
                 warn!("Blacklisted word found in request body: {word}, user {}", ctx.user());
                 return Error::e_explain(HTTPStatus(403), "Blacklisted word found in request body");
@@ -301,12 +309,21 @@ impl ProxyHttp for BurgonetGateway {
         } else {
             request.remove_header(&header::AUTHORIZATION);
         }
+        request.remove_header("x-api-key");
         for name in &self.conf.trust_header_authentication {
             request.remove_header(name.as_str());
         }
+        // CORS is handled by the gateway, some providers refuse requests of browsers.
+        request.remove_header(&header::ORIGIN);
 
         request.insert_header(header::CONTENT_TYPE, "application/json")?;
         request.insert_header(header::ACCEPT, "text/plain")?;
+        if model.parser == "anthropic" {
+            request.insert_header(header::ACCEPT, "application/json")?;
+            if !request.headers.contains_key("anthropic-version") {
+                request.insert_header("anthropic-version", ANTHROPIC_VERSION)?;
+            }
+        }
         // The response is parsed to count tokens.
         request.insert_header(header::ACCEPT_ENCODING, "identity")?;
         Ok(())
@@ -394,14 +411,15 @@ impl ProxyHttp for BurgonetGateway {
         self.input_tokens.inc_by(ctx.input_tokens);
         self.output_tokens.inc_by(ctx.output_tokens);
 
-        if let Some(user) = ctx.user.clone()
+        if let (Some(consumer), Some(model)) = (ctx.consumer.take(), ctx.model.take())
             && ctx.input_tokens + ctx.output_tokens > 0
         {
             let (db, time, input, output) =
                 (self.db.clone(), ctx.time, ctx.input_tokens, ctx.output_tokens);
             // Commits wait for the disk.
-            let update =
-                tokio::task::spawn_blocking(move || add_usage(&db, &user, time, input, output));
+            let update = tokio::task::spawn_blocking(move || {
+                add_usage(&db, &consumer, &model.model_name, time, input, output)
+            });
             match update.await {
                 Ok(Ok(())) => {}
                 Ok(Err(e)) => error!("Failed to update usage: {e:#}"),

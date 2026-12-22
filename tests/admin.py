@@ -31,6 +31,12 @@ def teardown_module():
     response = requests.delete(f'{ADMIN_URL}/tokens', json=token_data)
     assert response.status_code == 200, "Failed to delete test tokens"
 
+def find_tokens(user):
+    """Return the descriptions of the tokens of a user."""
+    response = requests.get(f'{ADMIN_URL}/tokens')
+    assert response.status_code == 200
+    return [token for token in response.json() if token["user"] == user]
+
 def test_create_tokens():
     """Test creating new tokens."""
     new_token = str(uuid.uuid4())
@@ -39,29 +45,26 @@ def test_create_tokens():
     response = requests.post(f'{ADMIN_URL}/tokens', json=token_data)
     assert response.status_code == 200, "Failed to create new token"
     
-    # Verify token was created
-    response = requests.get(f'{ADMIN_URL}/tokens')
-    assert response.status_code == 200
-    tokens = response.json()
-    all_tokens = [list(d.keys())[0] for d in tokens]
-    assert new_token in all_tokens, "New token not found in token list"
+    # Verify token was created, without being disclosed
+    created = response.json()["tokens"][0]
+    assert created in find_tokens("new_user"), "New token not found in token list"
+    assert new_token.startswith(created["prefix"])
+    assert new_token not in requests.get(f'{ADMIN_URL}/tokens').text
+    requests.delete(f'{ADMIN_URL}/tokens', json={"ids": [created["id"]]})
 
 def test_delete_tokens():
     """Test deleting tokens."""
     # Create a token to delete
     temp_token = str(uuid.uuid4())
-    requests.post(f'{ADMIN_URL}/tokens', json={"tokens": {temp_token: "temp_user"}})
+    response = requests.post(f'{ADMIN_URL}/tokens', json={"tokens": {temp_token: "temp_user"}})
+    token_id = response.json()["tokens"][0]["id"]
     
     # Delete the token
-    response = requests.delete(f'{ADMIN_URL}/tokens', json={"tokens": [temp_token]})
+    response = requests.delete(f'{ADMIN_URL}/tokens', json={"ids": [token_id]})
     assert response.status_code == 200, "Failed to delete token"
     
     # Verify token was deleted
-    response = requests.get(f'{ADMIN_URL}/tokens')
-    assert response.status_code == 200
-    tokens = response.json()
-    all_tokens = [list(d.keys())[0] for d in tokens]
-    assert temp_token not in all_tokens,  "Token was not deleted"
+    assert token_id not in [token["id"] for token in find_tokens("temp_user")], "Token was not deleted"
 
 def test_list_tokens():
     """Test listing all tokens."""
@@ -70,8 +73,18 @@ def test_list_tokens():
     
     tokens = response.json()
     assert isinstance(tokens, list), "Tokens should be a list"
-    all_tokens = [list(d.keys())[0] for d in tokens]
-    assert all(token in all_tokens for token in TEST_TOKENS.keys()), "Test tokens missing from list"
+    users = [token["user"] for token in tokens]
+    assert all(user in users for user in TEST_TOKENS.values()), "Test tokens missing from list"
+
+def test_groups():
+    """Test setting and deleting the groups of a user."""
+    response = requests.post(f'{ADMIN_URL}/groups', json={"groups": {"test_user1": ["it", "hr"]}})
+    assert response.status_code == 200, response.text
+    assert {"user": "test_user1", "groups": ["hr", "it"]} in requests.get(f'{ADMIN_URL}/groups').json()
+
+    response = requests.delete(f'{ADMIN_URL}/groups', json={"users": ["test_user1"]})
+    assert response.status_code == 200, response.text
+    assert "test_user1" not in [entry["user"] for entry in requests.get(f'{ADMIN_URL}/groups').json()]
 
 def test_usage_stats():
     """Test retrieving usage statistics."""

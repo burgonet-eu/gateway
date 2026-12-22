@@ -4,17 +4,19 @@
 // See the LICENSE file for full license details.
 
 use super::http_util::{json_error, json_response, read_body, static_asset};
-use crate::db::{TOKENS, USAGE};
+use crate::db::{GROUPS, MODEL_USAGE, TOKENS, USAGE};
+use crate::{groups, tokens};
 use anyhow::Result;
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use http::{Response, StatusCode};
 use log::{error, info};
 use pingora::apps::http_app::ServeHttp;
 use pingora::protocols::http::ServerSession;
 use prometheus::{IntCounter, register_int_counter};
 use redb::{Database, ReadableDatabase, ReadableTable};
-use serde::Deserialize;
-use std::collections::HashMap;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
 
 static REQ_COUNTER: LazyLock<IntCounter> =
@@ -30,11 +32,47 @@ pub struct HttpAdminApp {
 struct NewTokens {
     /// token -> user
     tokens: HashMap<String, String>,
+    /// RFC 3339 date
+    expires_at: Option<String>,
+}
+
+/// Tokens can be deleted by id, or by value: a leaked token can be revoked.
+#[derive(Deserialize)]
+struct DeletedTokens {
+    ids: Option<HashSet<String>>,
+    tokens: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
-struct DeletedTokens {
-    tokens: Vec<String>,
+struct NewGroups {
+    /// user -> groups
+    groups: HashMap<String, Vec<String>>,
+}
+
+#[derive(Deserialize)]
+struct DeletedGroups {
+    users: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct ModelUsage {
+    /// Same prefix as the keys of `/usage`.
+    period: String,
+    time: String,
+    /// `user` or `group`
+    kind: String,
+    name: String,
+    model: String,
+    input_tokens: u64,
+    output_tokens: u64,
+}
+
+fn bad_request(message: &str) -> Response<Vec<u8>> {
+    json_error(StatusCode::BAD_REQUEST, message)
+}
+
+fn ok() -> Response<Vec<u8>> {
+    json_response(StatusCode::OK, &serde_json::json!({"status": "ok"}))
 }
 
 /// Prefix of the usage keys of a period, empty for all periods.
@@ -68,8 +106,19 @@ impl ServeHttp for HttpAdminApp {
                 Ok(body) => self.delete_tokens(&body),
                 Err(response) => return response,
             },
+            ("GET", "/groups") => self.list_groups(),
+            ("POST", "/groups") => match read_body(session).await {
+                Ok(body) => self.set_groups(&body),
+                Err(response) => return response,
+            },
+            ("DELETE", "/groups") => match read_body(session).await {
+                Ok(body) => self.delete_groups(&body),
+                Err(response) => return response,
+            },
             ("GET", path) => {
-                if let Some(prefix) = usage_prefix(path) {
+                if let Some(prefix) = path.strip_suffix("/models").and_then(usage_prefix) {
+                    self.list_model_usage(prefix)
+                } else if let Some(prefix) = usage_prefix(path) {
                     self.list_usage(prefix)
                 } else {
                     let name = if path == "/" { "index.html" } else { &path[1..] };
@@ -89,51 +138,142 @@ impl ServeHttp for HttpAdminApp {
 
 impl HttpAdminApp {
     fn list_tokens(&self) -> Result<Response<Vec<u8>>> {
-        let table = self.db.begin_read()?.open_table(TOKENS)?;
-        let mut tokens = Vec::new();
-        for entry in table.iter()? {
-            let (token, user) = entry?;
-            tokens.push(HashMap::from([(token.value().to_owned(), user.value().to_owned())]));
-        }
-        Ok(json_response(StatusCode::OK, &tokens))
+        Ok(json_response(StatusCode::OK, &tokens::list(&self.db)?))
     }
 
     fn create_tokens(&self, body: &[u8]) -> Result<Response<Vec<u8>>> {
-        let Ok(NewTokens { tokens }) = serde_json::from_slice(body) else {
-            return Ok(json_error(StatusCode::BAD_REQUEST, "Invalid JSON"));
+        let Ok(NewTokens { tokens, expires_at }) = serde_json::from_slice(body) else {
+            return Ok(bad_request("Invalid JSON"));
         };
         if tokens.keys().any(|token| token.len() < MIN_TOKEN_LENGTH) {
-            return Ok(json_error(StatusCode::BAD_REQUEST, "Token is too short"));
+            return Ok(bad_request("Token is too short"));
         }
+        let now = Utc::now().timestamp();
+        let expires = match expires_at.map(|date| DateTime::parse_from_rfc3339(&date)) {
+            None => None,
+            Some(Ok(date)) if date.timestamp() > now => Some(date.timestamp()),
+            Some(Ok(_)) => return Ok(bad_request("expires_at is in the past")),
+            Some(Err(_)) => return Ok(bad_request("expires_at is not a valid RFC 3339 date")),
+        };
 
+        let mut created = Vec::new();
         let txn = self.db.begin_write()?;
         {
             let mut table = txn.open_table(TOKENS)?;
             for (token, user) in &tokens {
-                table.insert(token.as_str(), user.as_str())?;
-                info!("Token created for user {user}");
+                let token = tokens::insert(&mut table, token, user, Some(now), expires)?;
+                info!("Token {} created for user {user}", token.id);
+                created.push(token);
             }
         }
         txn.commit()?;
-        Ok(json_response(StatusCode::OK, &serde_json::json!({"status": "ok"})))
+        let body = serde_json::json!({"status": "ok", "tokens": created});
+        Ok(json_response(StatusCode::OK, &body))
     }
 
     fn delete_tokens(&self, body: &[u8]) -> Result<Response<Vec<u8>>> {
-        let Ok(DeletedTokens { tokens }) = serde_json::from_slice(body) else {
-            return Ok(json_error(StatusCode::BAD_REQUEST, "Invalid JSON"));
+        let deleted = match serde_json::from_slice(body) {
+            Ok(DeletedTokens { ids: None, tokens: None }) | Err(_) => {
+                return Ok(bad_request("Invalid JSON"));
+            }
+            Ok(deleted) => deleted,
         };
+        let ids = deleted.ids.unwrap_or_default();
 
         let txn = self.db.begin_write()?;
         {
             let mut table = txn.open_table(TOKENS)?;
-            for token in &tokens {
-                if let Some(user) = table.remove(token.as_str())? {
-                    info!("Token of user {} removed", user.value());
+            for token in deleted.tokens.unwrap_or_default() {
+                if let Some(record) = table.remove(&tokens::hash(&token))? {
+                    let (id, _, user, ..) = record.value();
+                    info!("Token {id} of user {user} removed");
+                }
+            }
+            if !ids.is_empty() {
+                table.retain(|_, (id, _, user, ..)| {
+                    let removed = ids.contains(id);
+                    if removed {
+                        info!("Token {id} of user {user} removed");
+                    }
+                    !removed
+                })?;
+            }
+        }
+        txn.commit()?;
+        Ok(ok())
+    }
+
+    fn list_groups(&self) -> Result<Response<Vec<u8>>> {
+        Ok(json_response(StatusCode::OK, &groups::list(&self.db)?))
+    }
+
+    /// Replaces the groups of the given users.
+    fn set_groups(&self, body: &[u8]) -> Result<Response<Vec<u8>>> {
+        let Ok(NewGroups { groups }) = serde_json::from_slice(body) else {
+            return Ok(bad_request("Invalid JSON"));
+        };
+        if groups.keys().any(|user| user.is_empty()) {
+            return Ok(bad_request("User is empty"));
+        }
+        // Stored as a comma separated list
+        let is_valid = |group: &String| !group.trim().is_empty() && !group.contains(',');
+        if !groups.values().all(|groups| !groups.is_empty() && groups.iter().all(is_valid)) {
+            return Ok(bad_request("Groups must be non-empty names without comma"));
+        }
+
+        let txn = self.db.begin_write()?;
+        {
+            let mut table = txn.open_table(GROUPS)?;
+            for (user, groups) in &groups {
+                let groups: Vec<_> = groups.iter().map(|group| group.trim()).collect();
+                let groups = groups.join(", ");
+                table.insert(user.as_str(), groups.as_str())?;
+                info!("Groups of user {user} set to {groups}");
+            }
+        }
+        txn.commit()?;
+        Ok(ok())
+    }
+
+    fn delete_groups(&self, body: &[u8]) -> Result<Response<Vec<u8>>> {
+        let Ok(DeletedGroups { users }) = serde_json::from_slice(body) else {
+            return Ok(bad_request("Invalid JSON"));
+        };
+        let txn = self.db.begin_write()?;
+        {
+            let mut table = txn.open_table(GROUPS)?;
+            for user in &users {
+                if table.remove(user.as_str())?.is_some() {
+                    info!("User {user} removed from all groups");
                 }
             }
         }
         txn.commit()?;
-        Ok(json_response(StatusCode::OK, &serde_json::json!({"status": "ok"})))
+        Ok(ok())
+    }
+
+    fn list_model_usage(&self, prefix: &str) -> Result<Response<Vec<u8>>> {
+        let table = self.db.begin_read()?.open_table(MODEL_USAGE)?;
+        let mut usage = Vec::new();
+        for entry in table.iter()? {
+            let (key, tokens) = entry?;
+            let (bucket, kind, name, model) = key.value();
+            if let Some((period, time)) = bucket.split_once(':')
+                && bucket.starts_with(prefix)
+            {
+                let (input_tokens, output_tokens) = tokens.value();
+                usage.push(ModelUsage {
+                    period: period.to_owned(),
+                    time: time.to_owned(),
+                    kind: kind.to_owned(),
+                    name: name.to_owned(),
+                    model: model.to_owned(),
+                    input_tokens,
+                    output_tokens,
+                });
+            }
+        }
+        Ok(json_response(StatusCode::OK, &usage))
     }
 
     fn list_usage(&self, prefix: &str) -> Result<Response<Vec<u8>>> {

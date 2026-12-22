@@ -1,6 +1,7 @@
 <!DOCTYPE html>
 <html>
 <head>
+    <meta charset="UTF-8">
     <title>Token Management</title>
     <style>
         body { font-family: Arial, sans-serif; margin: 0; }
@@ -19,6 +20,7 @@
             text-decoration: none;
             color: #007bff;
             font-weight: bold;
+            margin-right: 20px;
         }
         .navbar a:hover {
             text-decoration: underline;
@@ -26,12 +28,12 @@
         .content {
             padding: 20px;
         }
-        table { border-collapse: collapse; width: 50%; margin-bottom: 20px; }
+        table { border-collapse: collapse; margin-bottom: 20px; }
         th, td { border: 1px solid #ddd; padding: 8px; text-align: left; }
         th { background-color: #f2f2f2; }
         .form-group { margin-bottom: 15px; }
         .form-group label { display: block; margin-bottom: 5px; }
-        .form-group input { width: 200px; padding: 5px; }
+        .form-group input { width: 320px; padding: 5px; }
         button { padding: 5px 15px; margin-right: 10px; }
         .error { color: red; margin-top: 10px; }
     </style>
@@ -40,153 +42,128 @@
     <div class="navbar">
         <img src="logo.png" alt="Burgonet Gateway Logo">
         <a href="index.html">Home</a>
+        <a href="tokens.html">Tokens</a>
+        <a href="groups.html">Groups</a>
+        <a href="usage.html">Usage</a>
     </div>
     <div class="content">
         <h1>Token Management</h1>
-    
-    <h2>Current Tokens</h2>
-    <table id="tokens-table">
-        <thead>
-            <tr>
-                <th>Token</th>
-                <th>User</th>
-                <th>Actions</th>
-            </tr>
-        </thead>
-        <tbody>
-            <!-- Tokens will be populated here -->
-        </tbody>
-    </table>
 
-    <h2>Add New Token</h2>
-    <div class="form-group">
-        <label for="token">Token:</label>
-        <input type="text" id="token" placeholder="Enter token">
+        <h2>Current Tokens</h2>
+        <table id="tokens-table">
+            <thead>
+                <tr>
+                    <th>Token</th>
+                    <th>User</th>
+                    <th>Created</th>
+                    <th>Expires</th>
+                    <th>Actions</th>
+                </tr>
+            </thead>
+            <tbody></tbody>
+        </table>
+
+        <h2>Add New Token</h2>
+        <p>Copy the token before adding it: only its hash is stored, it can't be displayed again.</p>
+        <div class="form-group">
+            <label for="token">Token:</label>
+            <input type="text" id="token" placeholder="At least 32 characters" autocomplete="off">
+            <button id="generate">Generate</button>
+        </div>
+        <div class="form-group">
+            <label for="user">User:</label>
+            <input type="text" id="user" placeholder="Enter user">
+        </div>
+        <div class="form-group">
+            <label for="expires">Expires (optional):</label>
+            <input type="datetime-local" id="expires">
+        </div>
+        <button id="add">Add Token</button>
+        <div id="error-message" class="error"></div>
     </div>
-    <div class="form-group">
-        <label for="user">User:</label>
-        <input type="text" id="user" placeholder="Enter user">
-    </div>
-    <button onclick="addToken()">Add Token</button>
-    <div id="error-message" class="error"></div>
 
     <script>
-        // Load tokens when page loads
-        document.addEventListener('DOMContentLoaded', fetchTokens);
-
-        async function fetchTokens() {
-            try {
-                const response = await fetch('/tokens');
-                const tokens = await response.json();
-                updateTokenTable(tokens);
-            } catch (error) {
-                console.error('Error fetching tokens:', error);
-            }
-        }
-
-        function updateTokenTable(tokens) {
-            const tbody = document.querySelector('#tokens-table tbody');
-            tbody.innerHTML = ''; // Clear existing rows
-            
-            tokens.forEach(tokenObj => {
-                const [token, user] = Object.entries(tokenObj)[0];
-                const row = document.createElement('tr');
-                
-                row.innerHTML = `
-                    <td>${token}</td>
-                    <td>${user}</td>
-                    <td>
-                        <button onclick="deleteToken('${token}')">Delete</button>
-                    </td>
-                `;
-                
-                tbody.appendChild(row);
-            });
-        }
-
-        async function addToken() {
-            const token = document.getElementById('token').value;
-            const user = document.getElementById('user').value;
-            
-            if (!token || !user) {
-                showError('Both token and user are required');
-                return;
-            }
-
-            try {
-                const response = await fetch('/tokens', {
-                    method: 'POST',
-                    headers: {
-                        'Content-Type': 'application/json',
-                    },
-                    body: JSON.stringify({
-                        tokens: {
-                            [token]: user
-                        }
-                    })
-                });
-
-                if (response.ok) {
-                    // Clear inputs and refresh table
-                    document.getElementById('token').value = '';
-                    document.getElementById('user').value = '';
-                    showError('');
-                    fetchTokens();
-                } else {
-                    throw new Error('Failed to add token');
-                }
-            } catch (error) {
-                console.error('Error adding token:', error);
-                showError('Failed to add token');
-            }
-        }
-
-        async function deleteToken(token) {
-            if (confirm(`Are you sure you want to delete token ${token}?`)) {
-                try {
-                    // Get the user associated with this token
-                    const tokenRow = Array.from(document.querySelectorAll('#tokens-table tr'))
-                        .find(row => {
-                            const tokenCell = row.querySelector('td:first-child');
-                            return tokenCell && tokenCell.textContent === token;
-                        });
-                    
-                    if (!tokenRow) {
-                        throw new Error('Token not found in table');
-                    }
-                    
-                    const userCell = tokenRow.querySelector('td:nth-child(2)');
-                    if (!userCell) {
-                        throw new Error('User cell not found for token');
-                    }
-                    const user = userCell.textContent;
-                    
-                    const response = await fetch('/tokens', {
-                        method: 'DELETE',
-                        headers: {
-                            'Content-Type': 'application/json',
-                        },
-                        body: JSON.stringify({
-                            tokens: [token]
-                        })
-                    });
-
-                    if (response.ok) {
-                        fetchTokens();
-                    } else {
-                        throw new Error('Failed to delete token');
-                    }
-                } catch (error) {
-                    console.error('Error deleting token:', error);
-                    showError('Failed to delete token');
-                }
-            }
-        }
+        const field = id => document.getElementById(id);
 
         function showError(message) {
-            document.getElementById('error-message').textContent = message;
+            field('error-message').textContent = message;
         }
+
+        async function request(method, body) {
+            const response = await fetch('/tokens', {
+                method,
+                headers: { 'Content-Type': 'application/json' },
+                body: body && JSON.stringify(body)
+            });
+            const data = await response.json();
+            if (!response.ok) {
+                throw new Error(data.error);
+            }
+            return data;
+        }
+
+        /** Runs an action, then shows its error or the updated tokens. */
+        async function run(action) {
+            try {
+                await action();
+                showError('');
+                showTokens(await request('GET'));
+            } catch (error) {
+                showError(error.message);
+            }
+        }
+
+        function formatDate(date, missing) {
+            return date ? new Date(date).toLocaleString() : missing;
+        }
+
+        function showTokens(tokens) {
+            const tbody = document.querySelector('#tokens-table tbody');
+            tbody.replaceChildren();
+            for (const token of tokens) {
+                const expired = token.expires_at && new Date(token.expires_at) <= new Date();
+                const row = tbody.insertRow();
+                for (const text of [
+                    `${token.prefix}…`,
+                    token.user,
+                    formatDate(token.created_at, 'Unknown'),
+                    formatDate(token.expires_at, 'Never') + (expired ? ' (expired)' : '')
+                ]) {
+                    row.insertCell().textContent = text;
+                }
+                const button = document.createElement('button');
+                button.textContent = 'Delete';
+                button.onclick = () => {
+                    if (confirm(`Delete token ${token.prefix}… of ${token.user}?`)) {
+                        run(() => request('DELETE', { ids: [token.id] }));
+                    }
+                };
+                row.insertCell().append(button);
+            }
+        }
+
+        field('generate').onclick = () => {
+            const bytes = crypto.getRandomValues(new Uint8Array(32));
+            field('token').value = Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
+        };
+
+        field('add').onclick = () => run(async () => {
+            const token = field('token').value;
+            const user = field('user').value.trim();
+            const expires = field('expires').value;
+            if (!token || !user) {
+                throw new Error('Both token and user are required');
+            }
+            await request('POST', {
+                tokens: { [token]: user },
+                expires_at: expires ? new Date(expires).toISOString() : null
+            });
+            for (const id of ['token', 'user', 'expires']) {
+                field(id).value = '';
+            }
+        });
+
+        run(() => {});
     </script>
-    </div>
 </body>
 </html>

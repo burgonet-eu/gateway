@@ -1,5 +1,25 @@
 # Changelog
 
+## [0.3.0] - 2026-12-22
+
+⚠️ Upgrade notes
+- **Requested models are now enforced**: a request naming a model other than `model_name` is refused with a 403. If your `model_name` is a label (`openai`, `azuregpt4`), replace it with the real name of the model, or list the models in `allowed_models` (`"*"` accepts any model, as before). Requests that don't name a model are still accepted, those that are not a JSON object are refused with a 400.
+- **Quotas are now counted per model** (`model_name`) instead of all models together. The previous usage can't be attributed to a model: the quotas of the current periods start again from zero. `/usage` still returns the previous and new totals per user.
+- **Tokens are hashed on first start.** The previous database, which contains them in plaintext, is kept as `<db_filepath>.plaintext-tokens.bak`: delete it, and any `.v2.bak`, once you have checked that the tokens work. After a downgrade to 0.2, tokens have to be created again or this backup restored. The migration replaces the database file: its directory must be writable, a file mounted alone in a container can't be migrated.
+- `GET /tokens` no longer returns the tokens but `[{"id", "prefix", "user", "created_at", "expires_at"}]`. `POST` and `DELETE` still accept the previous format.
+
+✨ New Features
+- Group management: `/groups` in the admin API, and a page in the web UI
+- `allowed_models` restricts the models that requests can name, including in the `fallbacks` and `tools` of Anthropic and the `models` of OpenRouter
+- Quotas shared by the members of a `group`
+- Usage by model, for users and groups: `/usage/models`, `/usage/<period>/models` and the web UI
+- Anthropic provider: `anthropic` parser
+- Tokens can expire, and are deleted by id
+
+🐛 Fixes
+- The `x-api-key` and `Origin` headers of the users are no longer sent to the providers
+- User names can no longer inject HTML in the pages of the web UI
+
 ## [0.2.0] - 2026-12-22
 
 ⚠️ Upgrade notes

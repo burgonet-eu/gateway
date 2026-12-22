@@ -36,7 +36,7 @@ def test_deepseek():
 def test_openai():
     print("Testing OpenAI")
     data = {
-        "model": "gpt-4o-mini",
+        "model": "gpt-6-luna",
         "messages": [
             {"role": "user", "content": "Hi"}
         ]
@@ -48,15 +48,12 @@ def test_openai():
     )
 
     assert response.status_code == 200, response.text
-    assert "gpt-4o-mini" in response.json()["model"], response.json()
+    assert "gpt-6-luna" in response.json()["model"], response.json()
 
 def test_gemini():
     print("Testing Gemini")
     json_data = {
-        "model": "gemini-1.5-flash",
-        "prompt": {
-            "content": "Hi"
-        }
+        "contents": [{"parts": [{"text": "Hi"}]}]
     }
     response = requests.post(
         'http://127.0.0.1:6191/gemini',
@@ -65,5 +62,23 @@ def test_gemini():
     )
 
     assert response.status_code == 200, response.text
-    assert "gemini-1.5-flash" in response.json()["model"], response.json()
+    assert response.json()["candidates"], response.json()
+
+def test_anthropic():
+    print("Testing Anthropic")
+    data = {
+        "model": "claude-haiku-5-5",
+        "max_tokens": 64,
+        "messages": [
+            {"role": "user", "content": "Hi"}
+        ]
+    }
+    response = requests.post(
+        'http://127.0.0.1:6191/api.anthropic.com/v1/messages',
+        headers=headers,
+        json=data
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["model"].startswith("claude-haiku-5-5"), response.json()
 

@@ -26,6 +26,8 @@ pub struct QuotaPeriod {
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct Quota {
+    /// Shares the quota between the members of a group, instead of applying it to each user.
+    pub group: Option<String>,
     pub max_tokens: Option<QuotaPeriod>,
     pub max_requests: Option<QuotaPeriod>,
 }
@@ -33,7 +35,11 @@ pub struct Quota {
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct ModelConfig {
     pub location: String,
+    /// Name of the model, also used to count its usage.
     pub model_name: String,
+    /// Models that requests can name: only `model_name` if empty, any if `*`.
+    #[serde(default)]
+    pub allowed_models: String,
     pub proxy_pass: String,
     #[serde(default = "default_authorization_header")]
     pub authorization_header: bool,
@@ -80,6 +86,11 @@ pub struct ServerConf {
     pub trust_header_authentication: Vec<String>,
     #[serde(default = "default_log_config_file")]
     pub log_config_file: String,
+}
+
+/// Iterates over the items of a comma separated list.
+pub fn split_list(list: &str) -> impl Iterator<Item = &str> {
+    list.split(',').map(str::trim).filter(|item| !item.is_empty())
 }
 
 fn default_authorization_header() -> bool {
