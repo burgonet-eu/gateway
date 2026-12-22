@@ -8,7 +8,7 @@ use super::gateway::{GatewayContext, Outgoing};
 use super::reply::{Api, Failure, Refusal, insert_cors_headers, send};
 use super::upstream::{self, Response};
 use crate::convert::{ResponseStream, error_from_provider, response_from_provider};
-use crate::streaming::{Framing, Provider, Rewriter, Usage, UsageMeter};
+use crate::streaming::{Framing, Provider, Usage, UsageMeter};
 use bytes::Bytes;
 use flate2::write::MultiGzDecoder;
 use http::{HeaderValue, Version, header};
@@ -108,7 +108,7 @@ pub async fn relay(
             if api == Api::OpenAi {
                 header.insert_header(header::CONTENT_TYPE, "text/event-stream")?;
             }
-            if let Some(filter) = outgoing.filter {
+            if let Some(filter) = outgoing.anonymized.and_then(|found| found.filter()) {
                 stream = stream.with_filter(filter);
             }
             relay_stream(session, ctx, header, stream, response, connector).await
@@ -145,7 +145,11 @@ async fn relay_stream(
             }
         };
         let (chunk, end) = match chunk {
-            Ok(Some(chunk)) => (Some(body.decode(chunk)?), Ok(false)),
+            Ok(Some(chunk)) => {
+                let chunk = body.decode(chunk)?;
+                ctx.audit_response(&chunk);
+                (Some(chunk), Ok(false))
+            }
             Ok(None) => (None, Ok(true)),
             Err(e) => (None, Err(e)),
         };
@@ -153,7 +157,6 @@ async fn relay_stream(
         ctx.tally = stream.tally();
         let out = out.map_err(|e| Error::explain(ErrorType::InvalidHTTPHeader, e.to_string()))?;
         if let Some(out) = out.filter(|out| !out.is_empty()) {
-            ctx.response_body.extend_from_slice(&out);
             session.write_response_body(Some(out), false).await?;
         }
         // An error closes the connection without the last chunk, so that the
@@ -194,6 +197,7 @@ async fn relay_whole(
             Err(e) => break Err(e),
         }
     };
+    ctx.audit_response(&body);
     let provider = outgoing.provider;
     if status.is_success() {
         if let Some(provider) = provider {
@@ -213,6 +217,7 @@ async fn relay_whole(
     }
     response.release(connector).await;
 
+    let anonymized = outgoing.anonymized.as_ref().filter(|found| !found.is_empty());
     let body = match provider {
         Some(provider) if status.is_success() => complete(ctx, api, provider, outgoing, body)?,
         Some(provider) if api == Api::OpenAi => {
@@ -220,14 +225,24 @@ async fn relay_whole(
             if status.as_u16() < 400 {
                 header.set_status(502)?;
             }
-            error_from_provider(provider, header.status.as_u16(), &body).to_string().into()
+            let mut error = error_from_provider(provider, header.status.as_u16(), &body);
+            if let Some(found) = anonymized {
+                found.restore(&mut error);
+            }
+            error.to_string().into()
         }
-        _ => Bytes::from(body),
+        _ => match (anonymized, serde_json::from_slice(&body)) {
+            // It may quote the request.
+            (Some(found), Ok(mut error)) => {
+                found.restore(&mut error);
+                error.to_string().into()
+            }
+            _ => Bytes::from(body),
+        },
     };
     if api == Api::OpenAi {
         header.insert_header(header::CONTENT_TYPE, "application/json")?;
     }
-    ctx.response_body = body.to_vec();
     Ok(send(session, header, body).await?)
 }
 
@@ -259,9 +274,8 @@ fn complete(
         json =
             response_from_provider(provider, &json, &model.model_name, outgoing.estimated_input)?;
     }
-    if let Some(filter) = outgoing.filter {
-        let provider = if converted { Provider::OpenAi } else { provider };
-        json = Rewriter::new(provider, filter).apply_complete(json);
+    if let Some(found) = outgoing.anonymized.filter(|found| !found.is_empty()) {
+        found.restore(&mut json);
     } else if !converted {
         return Ok(body.into());
     }

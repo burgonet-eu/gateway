@@ -400,6 +400,9 @@ fn anonymous_requests_are_refused() {
         ("DELETE", "/tokens"),
         ("GET", "/usage"),
         ("GET", "/usage/daily"),
+        ("GET", "/audit"),
+        ("GET", "/audit/export"),
+        ("GET", "/audit/verify"),
         ("GET", "/unknown"),
         ("PUT", "/unknown"),
         ("GET", "//tokens"),
@@ -611,6 +614,10 @@ fn roles_are_enforced() {
         ("GET", "/groups", [200, 200, 403]),
         ("POST", "/groups", [400, 403, 403]),
         ("DELETE", "/groups", [400, 403, 403]),
+        ("GET", "/audit", [200, 200, 403]),
+        ("GET", "/audit/export", [200, 200, 403]),
+        ("GET", "/audit/verify", [200, 200, 403]),
+        ("DELETE", "/audit", [404, 403, 403]),
         ("GET", "/unknown", [404, 403, 403]),
         ("PUT", "/tokens", [404, 403, 403]),
     ] {
@@ -706,6 +713,60 @@ fn users_see_their_own_usage() {
 }
 
 #[test]
+fn readers_of_the_audit_are_recorded() {
+    let provider = Provider::start();
+    let mut gateway = Gateway::start(with_oidc(&provider));
+    let claims = json!({"groups": ["audit"], "preferred_username": "=eve"});
+    let auditor = gateway.login_as(&provider, claims);
+    let get = |gateway: &Gateway, path: &str| {
+        gateway.admin("GET", path).header("Cookie", &auditor.cookie).send().unwrap()
+    };
+    for path in ["/audit?usr=bob", "/audit?limit=0", "/audit/export?limit=5"] {
+        assert_eq!(get(&gateway, path).status(), 400, "{path}");
+    }
+
+    assert_eq!(get(&gateway, "/audit?user=bob&text=secret").status(), 200);
+    let export = get(&gateway, "/audit/export?format=csv");
+    assert_eq!(export.headers()["content-type"], "text/csv; charset=utf-8");
+    assert!(export.headers()["content-disposition"].to_str().unwrap().contains("audit.csv"));
+    let csv = export.text().unwrap();
+    assert_eq!(csv.lines().count(), 3, "{csv}");
+    assert!(csv.contains(",audit_search,") && csv.contains("\"'=eve\""), "{csv}");
+
+    let page: Value = get(&gateway, "/audit").json().unwrap();
+    let records = page["records"].as_array().unwrap();
+    let events: Vec<_> = records.iter().map(|r| (&r["event"], &r["detail"])).collect();
+    assert_eq!(
+        events,
+        [
+            (&json!("audit_search"), &json!("")),
+            (&json!("audit_export"), &json!("format=csv")),
+            (&json!("audit_search"), &json!("user=bob&text=secret")),
+        ]
+    );
+    assert_eq!((&records[0]["user"], &records[0]["client"]), (&json!("=eve"), &json!("127.0.0.1")));
+
+    // Everything is on the disk after a restart.
+    gateway.process.kill().unwrap();
+    gateway.process.wait().unwrap();
+    let conf = std::fs::read_to_string(gateway.dir.path().join("conf.yml")).unwrap();
+    gateway.process = spawn(gateway.dir.path(), &serde_json::from_str(&conf).unwrap());
+    let start = Instant::now();
+    while TcpStream::connect(("127.0.0.1", gateway.admin_port)).is_err() {
+        assert!(start.elapsed() < Duration::from_secs(20), "{}", gateway.log());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let export = gateway.admin("GET", "/audit/export").bearer_auth(SECRET).send().unwrap();
+    let lines = export.text().unwrap();
+    assert_eq!(lines.lines().count(), 4, "{lines}");
+    let newest: Value = serde_json::from_str(lines.lines().next().unwrap()).unwrap();
+    assert_eq!((&newest["user"], &newest["event"]), (&json!("admin"), &json!("audit_export")));
+    let request = gateway.admin("GET", "/audit/verify").bearer_auth(SECRET);
+    let result: Value = request.send().unwrap().json().unwrap();
+    assert_eq!((&result["valid"], &result["records"]), (&json!(true), &json!(5)), "{result}");
+}
+
+#[test]
 fn no_open_redirect() {
     let provider = Provider::start();
     let gateway = Gateway::start(with_oidc(&provider));
@@ -740,6 +801,10 @@ fn without_authentication() {
     assert!(gateway.log().contains("NO AUTHENTICATION"));
     assert_eq!(gateway.me(""), json!({"open": true, "role": "admin"}));
     assert_eq!(gateway.admin("GET", "/tokens").send().unwrap().status(), 200);
+    // Nobody can be named as the reader.
+    for path in ["/audit", "/audit/export", "/audit/verify"] {
+        assert_eq!(gateway.admin("GET", path).send().unwrap().status(), 403, "{path}");
+    }
     // Another web site opened in the browser of the admin.
     let attack = gateway.admin("POST", "/tokens").header("Sec-Fetch-Site", "cross-site");
     let attack = attack.body(json!({"tokens": {TOKEN: "bob"}}).to_string()).send().unwrap();

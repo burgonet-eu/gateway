@@ -4,6 +4,8 @@
 // See the LICENSE file for full license details.
 
 //! Answers of the gateway itself: errors, and what it needs to write a response.
+use crate::anonymize;
+use crate::audit;
 use crate::convert::{ConvertError, error_body};
 use crate::cost::Amount;
 use crate::model_access;
@@ -45,8 +47,28 @@ pub enum Api {
 #[derive(Debug)]
 pub struct Refusal {
     pub status: u16,
+    /// `None` if the gateway or the provider failed.
+    pub reason: Option<audit::Refusal>,
     body: Value,
     headers: Vec<(String, String)>,
+}
+
+/// Reason of a refusal for the audit, from the code given to the client.
+fn reason(code: &str) -> Option<audit::Refusal> {
+    use audit::Refusal::*;
+    Some(match code {
+        "invalid_api_key" => Authentication,
+        "unknown_url" => Location,
+        "group_not_allowed" => Group,
+        "rate_limit_exceeded" => RateLimit,
+        "insufficient_quota" => TokenLimit,
+        "model_not_allowed" | "model_not_found" => Model,
+        "invalid_body" | "missing_required_parameter" | "request_too_large" => InvalidBody,
+        "content_not_allowed" => Blacklist,
+        "pii_found" => Pii,
+        "pii_service_error" => CheckUnavailable,
+        _ => return None,
+    })
 }
 
 /// Why a request has not been served.
@@ -59,8 +81,7 @@ pub enum Failure {
 
 impl fmt::Display for Refusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let message = self.body["error"]["message"].as_str().unwrap_or_default();
-        write!(f, "{} {message}", self.status)
+        write!(f, "{} {}", self.status, self.message())
     }
 }
 
@@ -74,7 +95,12 @@ impl Refusal {
             _ => "api_error",
         };
         let body = error_body(message, kind, Value::Null, json!(code));
-        Self { status, body, headers: Vec::new() }
+        Self { status, reason: reason(code), body, headers: Vec::new() }
+    }
+
+    /// What the client is told.
+    pub fn message(&self) -> &str {
+        self.body["error"]["message"].as_str().unwrap_or_default()
     }
 
     /// The details are only for the log.
@@ -138,7 +164,9 @@ impl From<UsageExceeded> for Refusal {
                 Self::limit("Token", code, limit.to_string(), reset_seconds)
             }
             UsageExceeded::Cost(LimitExceeded { limit, reset_seconds }) => {
-                Self::limit("Cost", code, Amount(limit).to_string(), reset_seconds)
+                let limit = Amount(limit).to_string();
+                let refusal = Self::limit("Cost", code, limit, reset_seconds);
+                Self { reason: Some(audit::Refusal::Quota), ..refusal }
             }
         }
     }
@@ -159,7 +187,19 @@ impl From<model_access::Refusal> for Refusal {
 
 impl From<ConvertError> for Refusal {
     fn from(ConvertError { status, body }: ConvertError) -> Self {
-        Self { status, body, headers: Vec::new() }
+        // The request can't be converted, or else the response.
+        let reason = (400..500).contains(&status).then_some(audit::Refusal::InvalidBody);
+        Self { status, reason, body, headers: Vec::new() }
+    }
+}
+
+impl From<anonymize::Refusal> for Refusal {
+    fn from(refusal: anonymize::Refusal) -> Self {
+        let code = match refusal {
+            anonymize::Refusal::Blocked(_) | anonymize::Refusal::Attachment(_) => "pii_found",
+            anonymize::Refusal::TooLarge | anonymize::Refusal::Unavailable => "pii_service_error",
+        };
+        Self::new(refusal.status(), code, &refusal.to_string())
     }
 }
 

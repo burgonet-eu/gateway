@@ -5,7 +5,7 @@ Two services authenticate their users separately:
 - the **gateway** (port 6191) identifies the author of each AI request, from an access token or a [trusted header](#trusted-headers);
 - the **admin service** (port 6189) manages these tokens and shows the usage. It is protected by `admin_auth`, described here.
 
-Without `admin_auth`, the admin service has no authentication: it only starts if `admin_host` is a loopback address such as `127.0.0.1`, and logs a warning.
+Without `admin_auth`, the admin service has no authentication: it only starts if `admin_host` is a loopback address such as `127.0.0.1`, and logs a warning. The [audit](audit.md) can then not be read.
 
 ## Admin secret
 
@@ -144,6 +144,7 @@ Create an *OAuth2/OpenID* provider with a signing key: tokens signed with the cl
 | `GET /tokens`                             | ✅    | ✅      | own tokens only |
 | `POST /tokens`, `DELETE /tokens`          | ✅    | ❌      | own tokens only |
 | `GET /groups`                             | ✅    | ✅      | ❌             |
+| `GET /audit`, `/audit/export`, `/audit/verify` | ✅    | ✅      | ❌             |
 | Everything else                           | ✅    | ❌      | ❌             |
 
 ## API of the login

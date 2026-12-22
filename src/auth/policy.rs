@@ -52,10 +52,13 @@ fn is_usage(path: &str) -> bool {
 pub fn authorize(method: &str, path: &str, identity: &Identity) -> Access {
     let own = || Access::Own(identity.user.clone());
     let usage = path == "/usage" || path.starts_with("/usage/");
+    let audit = matches!(path, "/audit" | "/audit/export" | "/audit/verify");
     match (identity.role, method) {
         (Role::Admin, _) => Access::All,
         (_, "GET") if is_page(path) => Access::ReadAll,
-        (Role::Auditor, "GET") if usage || matches!(path, "/tokens" | "/groups") => Access::ReadAll,
+        (Role::Auditor, "GET") if usage || audit || matches!(path, "/tokens" | "/groups") => {
+            Access::ReadAll
+        }
         (Role::User, "GET") if is_usage(path.strip_suffix("/models").unwrap_or(path)) => own(),
         (Role::User, "GET" | "POST" | "DELETE") if path == "/tokens" => own(),
         _ => Access::Deny,
@@ -116,6 +119,11 @@ mod tests {
             ("PUT", "/tokens", Access::Deny, Access::Deny),
             ("GET", "/groups", Access::ReadAll, Access::Deny),
             ("POST", "/groups", Access::Deny, Access::Deny),
+            ("GET", "/audit", Access::ReadAll, Access::Deny),
+            ("GET", "/audit/export", Access::ReadAll, Access::Deny),
+            ("GET", "/audit/verify", Access::ReadAll, Access::Deny),
+            ("DELETE", "/audit", Access::Deny, Access::Deny),
+            ("GET", "/audit/other", Access::Deny, Access::Deny),
             ("GET", "/tokens/", Access::Deny, Access::Deny),
             ("GET", "//tokens", Access::Deny, Access::Deny),
             ("GET", "/usages", Access::Deny, Access::Deny),

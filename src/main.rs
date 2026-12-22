@@ -5,6 +5,7 @@
 
 mod anonymize;
 mod app;
+mod audit;
 mod auth;
 mod config;
 mod convert;
@@ -20,13 +21,18 @@ mod token_limit;
 mod tokens;
 
 use crate::app::gateway::BurgonetGateway;
+use crate::audit::Audit;
 use crate::auth::{AdminAuth, is_loopback};
+use anonymize::Policy;
 use anyhow::{Context, Result, anyhow};
 use config::ServerConf;
 use log::{info, warn};
 use pingora::connectors::{ConnectorOptions, http::Connector};
 use pingora::prelude::*;
+use pingora::server::RunArgs;
+use pingora::services::background::GenBackgroundService;
 use prometheus::register_int_counter;
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -74,6 +80,31 @@ fn main() -> Result<()> {
     }
     let db = Arc::new(db::open(db_path)?);
 
+    let mut anonymizers = HashMap::new();
+    for model in &conf.models {
+        let Some(anonymization) = &model.anonymization else { continue };
+        let policy = Policy::new(anonymization.clone())
+            .and_then(|policy| policy.check_service().map(|()| policy))
+            .with_context(|| format!("Location {}", model.location))?;
+        anonymizers.insert(model.location.clone(), policy);
+        for name in config::split_list(&model.fallback_models) {
+            if conf.models.iter().any(|m| m.model_name == name && m.anonymization.is_none()) {
+                warn!(
+                    "⚠️ {} anonymizes its requests, but not its fallback model {name} ⚠️",
+                    model.location
+                );
+            }
+        }
+    }
+
+    let audit = Arc::new(Audit::open(&conf.audit, &conf.audit_directory())?);
+    if conf.audit.content.is_none() {
+        warn!(
+            "audit.content is not set: complete prompts and responses are written in the audit \
+             text log, without any limit in days. Set it to none or full, see docs/audit.md"
+        );
+    }
+
     if std::env::var("BURGONET_MODE").is_ok_and(|mode| mode == "dev") {
         warn!("🛠️ Development mode: populating database with test data 🛠️");
         db::populate_dev_data(&db)?;
@@ -81,6 +112,9 @@ fn main() -> Result<()> {
 
     let mut server = Server::new(opt)?;
     server.bootstrap();
+
+    // Its thread starts with the server, which may fork before.
+    server.add_service(GenBackgroundService::new("Audit".to_string(), audit.clone()));
 
     let mut gateway = http_proxy_service(
         &server.configuration,
@@ -90,6 +124,8 @@ fn main() -> Result<()> {
             output_tokens: register_int_counter!("output_tokens", "Number of output tokens")?,
             conf: conf.clone(),
             db: db.clone(),
+            audit: audit.clone(),
+            anonymizers,
             connector: Connector::new(Some(ConnectorOptions::from_server_conf(
                 &server.configuration,
             ))),
@@ -114,10 +150,13 @@ fn main() -> Result<()> {
     server.add_service(chat);
     info!("Chat: http://{}:{}", conf.chat_host, conf.chat_port);
 
-    let mut admin = service::admin::admin_service_http(db, admin_auth, conf.currency.clone());
+    let mut admin =
+        service::admin::admin_service_http(db, admin_auth, conf.currency.clone(), audit.clone());
     admin.add_tcp(&format!("{}:{}", conf.admin_host, conf.admin_port));
     server.add_service(admin);
     info!("Admin: http://{}:{}", conf.admin_host, conf.admin_port);
 
-    server.run_forever()
+    server.run(RunArgs::default());
+    audit.close();
+    std::process::exit(0)
 }

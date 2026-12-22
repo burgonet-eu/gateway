@@ -603,49 +603,6 @@ impl Rewriter {
         vec![event]
     }
 
-    /// Filters a complete response.
-    pub fn apply_complete(&mut self, mut response: Value) -> Value {
-        match self.provider {
-            Provider::OpenAi | Provider::DeepSeek => {
-                for (position, choice) in items(response.get_mut("choices")).enumerate() {
-                    let number = position as u64;
-                    self.whole(choice, "text", TextKind::Answer, number, 0);
-                    let Some(message) = choice.get_mut("message") else { continue };
-                    self.whole(message, "content", TextKind::Answer, number, 0);
-                    self.whole(message, "refusal", TextKind::Refusal, number, 0);
-                    self.whole(message, "reasoning_content", TextKind::Reasoning, number, 0);
-                    self.whole(message, "reasoning", TextKind::Reasoning, number, 1);
-                    for (index, call) in items(message.get_mut("tool_calls")).enumerate() {
-                        let (kind, index) = (TextKind::ToolArguments, index as u64);
-                        if let Some(function) = call.get_mut("function") {
-                            self.whole(function, "arguments", kind, number, index);
-                        }
-                    }
-                }
-            }
-            Provider::Anthropic => {
-                for (index, block) in items(response.get_mut("content")).enumerate() {
-                    self.whole(block, "text", TextKind::Answer, 0, index as u64);
-                    self.values(block.get_mut("input"), 0);
-                }
-            }
-            // Same format as the events of a stream, in a single one.
-            Provider::Gemini | Provider::Ollama | Provider::LlamaCpp => {
-                return self.apply(response).into_iter().next().unwrap_or_default();
-            }
-        }
-        response
-    }
-
-    /// Filters a field that holds all the text of its channel.
-    fn whole(&mut self, holder: &mut Value, name: &str, kind: TextKind, choice: u64, index: u64) {
-        if let Some(Value::String(text)) = holder.get_mut(name) {
-            let channel = Channel { kind, choice, index };
-            *text = self.filter.text(channel, text);
-            text.push_str(&self.filter.end(channel));
-        }
-    }
-
     fn openai_choice(&mut self, choice: &mut Value, position: u64) {
         let number = choice["index"].as_u64().unwrap_or(position);
         // Legacy completions

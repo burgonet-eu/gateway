@@ -100,3 +100,7 @@ Only the SHA-256 of the tokens is stored: they can't be displayed again after th
 ```
 
 The requests of a user count for each of their groups: don't add the usage of groups together.
+
+### Audit
+
+`GET /audit`, `GET /audit/export` and `GET /audit/verify` are described in [Audit](audit.md#api).

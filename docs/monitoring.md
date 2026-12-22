@@ -21,6 +21,10 @@ The gateway exposes the following metrics:
 - **req_counter** (counter): Total number of requests processed
 - **input_tokens** (counter): Total number of input tokens processed
 - **output_tokens** (counter): Total number of output tokens generated
+- **audit_records_written** (counter): Records stored in the [audit](audit.md)
+- **audit_records_lost** (counter): Records that could not be stored
+- **audit_bodies_lost** (counter): Records stored without their bodies because the queue was full
+- **audit_write_errors** (counter): Failed writes, tried again
 
 ### Example Prometheus Queries
 
@@ -68,6 +72,14 @@ output_tokens / input_tokens
   annotations:
     summary: "Token quota nearing limit"
     description: "Token usage is over 90% of quota"
+```
+
+3. Loss of audit records:
+```yaml
+- alert: AuditRecordsLost
+  expr: increase(audit_records_lost[5m]) > 0 or increase(audit_write_errors[5m]) > 0
+  labels:
+    severity: critical
 ```
 
 ### Best Practices

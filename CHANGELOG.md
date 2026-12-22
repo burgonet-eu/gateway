@@ -9,7 +9,9 @@
 - The thinking tokens of Gemini are now counted: its usage increases.
 - Providers that stay silent for 10 minutes are given up with a 504. Change it with `timeout_seconds`.
 - More headers of the clients are no longer sent to the providers: `Cookie`, `Proxy-Authorization`, `api-key`, `x-goog-api-key` and `Cf-Access-Jwt-Assertion`.
-- The audit log has one more line format: `User "alice" accessed location ...` is written at the end of the request, with its model, status, tokens, cost and duration, also when the request is refused. Adapt your parsers.
+- **Requests are now recorded in `audit/`, next to the database, for 184 days**: keep this directory in a volume. Only the metadata are stored by default.
+- **The complete exchanges are still written in the `audit` text log until you set `audit.content`** to `none` or `full`: a warning is logged. These lines are now written at the end of the requests, also for those that are refused, and contain what was exchanged with the provider. Adapt your parsers.
+- `/audit` and its page require `admin_auth`: the reader has to be identified.
 - The chat page only offers the models of the unified API: the echo service and llama.cpp's `/completion` are no longer listed.
 - The database gets a new table, `model_cost`. Version 0.3 ignores it.
 
@@ -19,6 +21,8 @@
 - `fallback_models`: other models to try when a provider is unreachable, too slow, or answers with a 429 or 5xx. The `X-Burgonet-Model` response header names the model that answered
 - `prices` and `max_cost`: costs and budgets, for each user or shared by a group, in the `currency` of your choice. Costs are shown in `/usage/models` and in the web UI
 - `timeout_seconds`: how long a provider can stay silent
+- `anonymization`: personal data found by piiserver (0.3 or later) is replaced by placeholders before a request leaves, and restored in the response, streamed or not. Each type can be blocked, anonymized or allowed. This is pseudonymisation: the detection misses some data
+- Audit: retention in days, search, CSV and JSON Lines export, integrity check, and a web page for admins and auditors. The bodies of anonymized requests are stored with their placeholders
 - Chat page: answers are displayed while they are generated, and the model receives the whole conversation
 
 🐛 Fixes

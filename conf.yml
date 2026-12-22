@@ -18,6 +18,13 @@ echo_port: 6193
 
 log_config_file: log4rs.yml
 
+# Records of the requests, see docs/audit.md
+audit:
+  retention_days: 184
+  content: none              # none: metadata only, full: also the requests and responses
+  #directory: audit          # next to db_filepath by default
+  #max_body_size: 65536      # only the start and the end of larger bodies are kept
+
 # Label of the prices and costs
 #currency: EUR
 
@@ -101,6 +108,15 @@ models:
     parser: "openai"
     proxy_pass: "https://api.openai.com/v1/chat/completions"
     api_key: "$OPENAI_API_KEY"
+    # Replaces the personal data by placeholders, and restores it in the responses.
+    # Requires piiserver 0.3, see docs/pii-protection.md
+    #anonymization:
+    #  url: "http://127.0.0.1:8001"
+    #  default: anonymize      # block, anonymize or allow
+    #  types:
+    #    CREDITCARDNUMBER: block
+    #    ACCOUNTNUM: block     # card numbers are sometimes taken for these
+    #    CITY: allow
     # model_name of the models to try in turn if this one is unreachable, too slow,
     # or answers with a 429 or 5xx
     #fallback_models: "claude-haiku-5-5, gemma2:2b-instruct-q6_K"

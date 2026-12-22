@@ -4,33 +4,48 @@
 // See the LICENSE file for full license details.
 
 use super::http_util::{json_error, json_response, read_body, static_asset};
-use crate::auth::{Access, AdminAuth, protect};
+use crate::audit::{Audit, Event, Query, Record};
+use crate::auth::{Access, AdminAuth, Caller, protect};
 use crate::cost::Amount;
 use crate::db::{GROUPS, MODEL_COST, MODEL_USAGE, TOKENS, USAGE};
 use crate::{groups, tokens};
 use anyhow::Result;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use http::{Response, StatusCode};
+use http::{Method, Response, StatusCode, header};
 use log::{error, info};
-use pingora::apps::http_app::ServeHttp;
+use pingora::apps::{HttpPersistentSettings, HttpServerApp, ReusedHttpStream};
 use pingora::protocols::http::ServerSession;
+use pingora::server::ShutdownWatch;
 use prometheus::{IntCounter, register_int_counter};
 use redb::{Database, ReadableDatabase, ReadableTable};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
 use std::sync::{Arc, LazyLock};
+use std::time::Duration;
+use uuid::Uuid;
 
 static REQ_COUNTER: LazyLock<IntCounter> =
     LazyLock::new(|| register_int_counter!("reg_counter", "Number of requests").unwrap());
 
 const MIN_TOKEN_LENGTH: usize = 32;
+/// Time left to a client to receive a part of a response.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(60);
+/// Records read at once by an export.
+const EXPORT_PAGE: usize = 5_000;
 
 pub struct HttpAdminApp {
     pub db: Arc<Database>,
     pub auth: AdminAuth,
     pub currency: String,
+    pub audit: Arc<Audit>,
+}
+
+async fn blocking<T: Send + 'static>(
+    task: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    tokio::task::spawn_blocking(task).await?
 }
 
 #[derive(Deserialize)]
@@ -95,18 +110,171 @@ fn usage_prefix(path: &str) -> Option<&'static str> {
     })
 }
 
+/// Not a `ServeHttp`, which needs the complete response in memory: an export has no limit.
 #[async_trait]
-impl ServeHttp for HttpAdminApp {
-    async fn response(&self, session: &mut ServerSession) -> Response<Vec<u8>> {
+impl HttpServerApp for HttpAdminApp {
+    async fn process_new_http(
+        self: &Arc<Self>,
+        mut session: ServerSession,
+        shutdown: &ShutdownWatch,
+    ) -> Option<ReusedHttpStream> {
+        match session.read_request().await {
+            Ok(true) => {}
+            Ok(false) => return None,
+            Err(e) => {
+                error!("Failed to read a request: {e}");
+                return None;
+            }
+        }
+        let keepalive = if *shutdown.borrow() { None } else { Some(60) };
+        session.set_keepalive(keepalive);
+        session.set_write_timeout(Some(WRITE_TIMEOUT));
         REQ_COUNTER.inc();
-        protect(match self.auth.check(session).await {
-            ControlFlow::Continue(access) => self.route(session, &access).await,
-            ControlFlow::Break(response) => response,
+
+        let (response, export) = match self.auth.check(&mut session).await {
+            ControlFlow::Break(response) => (response, None),
+            ControlFlow::Continue(caller) => match session.req_header().uri.path() {
+                "/audit/export" => match self.start_export(&session, &caller).await {
+                    Ok((response, export)) => (response, Some(export)),
+                    Err(response) => (response, None),
+                },
+                "/audit" | "/audit/verify" => (self.read_audit(&session, &caller).await, None),
+                _ => (self.route(&mut session, &caller.access).await, None),
+            },
+        };
+
+        // Without `finish`, the connection is closed: the client sees that the export failed.
+        if let Err(e) = send(&mut session, protect(response), export).await {
+            error!("Failed to send a response: {e:#}");
+            return None;
+        }
+        let settings = HttpPersistentSettings::for_session(&session);
+        match session.finish().await {
+            Ok(stream) => stream.map(|s| ReusedHttpStream::from_reusable_stream(s, settings)),
+            Err(e) => {
+                error!("Failed to finish a request: {e}");
+                None
+            }
+        }
+    }
+}
+
+/// An export in progress, read page by page: a slow client holds neither the memory nor a
+/// transaction of the audit.
+struct Export {
+    audit: Arc<Audit>,
+    query: Query,
+}
+
+async fn send(
+    session: &mut ServerSession,
+    response: Response<Vec<u8>>,
+    export: Option<Export>,
+) -> Result<()> {
+    let (parts, body) = response.into_parts();
+    session.write_response_header(Box::new(parts.into())).await?;
+    if !body.is_empty() {
+        session.write_response_body(body.into(), export.is_none()).await?;
+    }
+    let Some(Export { audit, mut query }) = export else {
+        return Ok(());
+    };
+    loop {
+        let (audit, page_query) = (audit.clone(), query.clone());
+        let (page, next) = tokio::task::spawn_blocking(move || {
+            let page = audit.search(&page_query)?;
+            Ok::<_, anyhow::Error>((page_query.format.write(&page.records), page.next))
         })
+        .await??;
+        session.write_response_body(page.into(), next.is_none()).await?;
+        if next.is_none() {
+            return Ok(());
+        }
+        query.before = next;
     }
 }
 
 impl HttpAdminApp {
+    /// Checks the parameters, and records who reads the audit before anything is shown.
+    async fn open_audit(
+        &self,
+        session: &ServerSession,
+        caller: &Caller,
+        event: Event,
+    ) -> Result<Query, Response<Vec<u8>>> {
+        let request = session.req_header();
+        if request.method != Method::GET {
+            return Err(json_error(StatusCode::NOT_FOUND, "Not Found"));
+        }
+        let Some(user) = &caller.user else {
+            return Err(json_error(
+                StatusCode::FORBIDDEN,
+                "The audit can only be read when admin_auth is configured",
+            ));
+        };
+        let parameters = request.uri.query().unwrap_or_default();
+        let query = Query::parse(parameters).map_err(|e| bad_request(&e))?;
+        if event == Event::AuditExport && query.limit.is_some() {
+            return Err(bad_request("An export has no limit, use a period"));
+        }
+
+        let record = Record {
+            event,
+            request_id: Uuid::new_v4().to_string(),
+            user: Some(user.clone()),
+            location: request.uri.path().to_owned(),
+            detail: Some(parameters.to_owned()),
+            status: 200,
+            client: session.client_addr().and_then(|a| a.as_inet()).map(|a| a.ip()),
+            ..Default::default()
+        };
+        let audit = self.audit.clone();
+        blocking(move || audit.record_access(record)).await.map_err(|e| {
+            error!("Audit not shown: {e:#}");
+            json_error(StatusCode::SERVICE_UNAVAILABLE, "This access can't be recorded")
+        })?;
+        Ok(query)
+    }
+
+    async fn read_audit(&self, session: &ServerSession, caller: &Caller) -> Response<Vec<u8>> {
+        let verify = session.req_header().uri.path() == "/audit/verify";
+        let event = if verify { Event::AuditVerify } else { Event::AuditSearch };
+        let query = match self.open_audit(session, caller, event).await {
+            Ok(query) => query,
+            Err(response) => return response,
+        };
+        let audit = self.audit.clone();
+        let result = blocking(move || {
+            Ok(if verify {
+                json_response(StatusCode::OK, &audit.verify()?)
+            } else {
+                json_response(StatusCode::OK, &audit.search(&query)?)
+            })
+        });
+        result.await.unwrap_or_else(|e| {
+            error!("Unable to read the audit: {e:#}");
+            json_error(StatusCode::INTERNAL_SERVER_ERROR, "Internal server error")
+        })
+    }
+
+    async fn start_export(
+        &self,
+        session: &ServerSession,
+        caller: &Caller,
+    ) -> Result<(Response<Vec<u8>>, Export), Response<Vec<u8>>> {
+        let mut query = self.open_audit(session, caller, Event::AuditExport).await?;
+        query.limit = Some(EXPORT_PAGE);
+        let format = query.format;
+        let name = format!("attachment; filename=\"burgonet-audit.{}\"", format.extension());
+        let response = Response::builder()
+            .header(header::CONTENT_TYPE, format.content_type())
+            .header(header::CONTENT_DISPOSITION, name)
+            .header(header::TRANSFER_ENCODING, "chunked")
+            .body(format.header().into_bytes())
+            .expect("valid response");
+        Ok((response, Export { audit: self.audit.clone(), query }))
+    }
+
     async fn route(&self, session: &mut ServerSession, access: &Access) -> Response<Vec<u8>> {
         let method = session.req_header().method.clone();
         let path = session.req_header().uri.path().to_owned();

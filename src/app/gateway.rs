@@ -5,9 +5,11 @@
 
 //! Requests of the users: who sends them, which model answers them, and what is
 //! checked before they leave.
+use super::relay;
 use super::reply::{Api, Failure, Refusal, insert_cors_headers, send};
 use super::upstream::{self, Response};
-use super::{hooks, relay};
+use crate::anonymize::{Outcome, Policy};
+use crate::audit::{self, Audit, Content, Record};
 use crate::auth::is_trusted_peer;
 use crate::config::{ModelConfig, ServerConf, split_list};
 use crate::convert::request_to_provider;
@@ -16,7 +18,7 @@ use crate::groups::Consumer;
 use crate::model_access::{check_requested_models, is_model_allowed};
 use crate::pii_protection::check_pii_protection;
 use crate::rate_limit::check_rate_limits;
-use crate::streaming::{Provider, Tally, TextFilter, estimate_input_tokens, request_usage};
+use crate::streaming::{Provider, Tally, estimate_input_tokens, request_usage};
 use crate::token_limit::{add_usage, check_usage_limits};
 use crate::tokens;
 use anyhow::{Context, anyhow};
@@ -112,6 +114,9 @@ pub struct BurgonetGateway {
     pub output_tokens: prometheus::IntCounter,
     pub conf: Arc<ServerConf>,
     pub db: Arc<Database>,
+    pub audit: Arc<Audit>,
+    /// By location
+    pub anonymizers: HashMap<String, Policy>,
     pub connector: Connector,
 }
 
@@ -122,9 +127,27 @@ pub struct GatewayContext {
     consumer: Option<Consumer>,
     /// Model requested, then the one really used.
     model: Option<ModelConfig>,
+    requested_model: Option<String>,
+    refusal: Option<audit::Refusal>,
+    /// Message of the refusal
+    detail: Option<String>,
+    /// For the audit: what the provider received, or what the client sent if the
+    /// request was refused.
     request_body: Bytes,
-    pub response_body: Vec<u8>,
+    /// For the audit: what the provider answered.
+    response_body: Vec<u8>,
+    anonymized: bool,
+    keep_response: bool,
     pub tally: Tally,
+}
+
+impl GatewayContext {
+    /// Keeps a part of the response, before the personal data is restored.
+    pub fn audit_response(&mut self, chunk: &[u8]) {
+        if self.keep_response {
+            self.response_body.extend_from_slice(chunk);
+        }
+    }
 }
 
 /// A request that has passed the checks of a model, in the format of its provider.
@@ -137,8 +160,8 @@ pub struct Outgoing<'a> {
     pub estimated_input: u64,
     /// The client did not ask for the usage of the stream.
     pub hide_usage: bool,
-    /// Applied to the text of the response
-    pub filter: Option<Box<dyn TextFilter>>,
+    /// Personal data to restore in the response, if the model anonymizes it
+    pub anonymized: Option<Outcome>,
 }
 
 impl BurgonetGateway {
@@ -210,12 +233,15 @@ impl BurgonetGateway {
         let consumer = Consumer::load(&self.db, user)?;
         ctx.consumer = Some(consumer.clone());
 
+        let named = |json: &Value| json["model"].as_str().map(str::to_owned);
         let (model, json) = match location {
             Some(model) => {
                 ctx.model = Some(model.clone());
                 self.check_access(&consumer, model, ctx.time)?;
                 ctx.request_body = read_body(session).await?;
-                (model, parse_body(&ctx.request_body)?)
+                let json = parse_body(&ctx.request_body)?;
+                ctx.requested_model = named(&json);
+                (model, json)
             }
             None => {
                 let request = session.req_header();
@@ -228,6 +254,7 @@ impl BurgonetGateway {
                 }
                 ctx.request_body = read_body(session).await?;
                 let json = parse_body(&ctx.request_body)?;
+                ctx.requested_model = named(&json);
                 let name = json["model"].as_str().ok_or_else(|| {
                     Refusal::new(400, "missing_required_parameter", "model: missing")
                 })?;
@@ -242,7 +269,12 @@ impl BurgonetGateway {
             }
         };
         let body = ctx.request_body.clone();
-        let outgoing = self.prepare(api, model, &consumer, &body, &json).await?;
+        let outgoing = self.prepare(api, model, &consumer, &body, &json).await;
+        if outgoing.is_err() && self.anonymizers.contains_key(&model.location) {
+            // Not anonymized: must not be found in the audit.
+            ctx.request_body = Bytes::new();
+        }
+        let outgoing = outgoing?;
         self.forward(session, ctx, api, &consumer, &json, outgoing).await
     }
 
@@ -298,7 +330,16 @@ impl BurgonetGateway {
         }
 
         let mut request = json.clone();
-        let filter = hooks::before_conversion(model, consumer, &mut request).await?;
+        let anonymized = match self.anonymizers.get(&model.location) {
+            Some(policy) => {
+                let format = match api {
+                    Api::OpenAi => Provider::OpenAi,
+                    Api::Native => provider.unwrap_or(Provider::OpenAi),
+                };
+                Some(policy.analyze(format, &mut request).await?)
+            }
+            None => None,
+        };
         let stream = request["stream"] == true;
         let (hide_usage, estimated_input);
         match (api, provider) {
@@ -313,10 +354,16 @@ impl BurgonetGateway {
             }
         }
         // What the client wrote is kept as it is, unless there is a reason to change it.
-        let body = if request == *json { body.clone() } else { Bytes::from(request.to_string()) };
+        // Repeated fields are not in `json`: they have not been anonymized.
+        let is_unchanged = anonymized.is_none() && request == *json;
+        let body = if is_unchanged || request.is_null() {
+            body.clone()
+        } else {
+            Bytes::from(request.to_string())
+        };
         let url = upstream::url(api, provider, &model.proxy_pass, stream)
             .with_context(|| format!("Location {}", model.location))?;
-        Ok(Outgoing { model, provider, url, body, estimated_input, hide_usage, filter })
+        Ok(Outgoing { model, provider, url, body, estimated_input, hide_usage, anonymized })
     }
 
     /// Sends the request to the provider, or else to the fallback models, and
@@ -335,6 +382,11 @@ impl BurgonetGateway {
         loop {
             let model = outgoing.model;
             ctx.model = Some(model.clone());
+            ctx.request_body = outgoing.body.clone();
+            ctx.anonymized = outgoing.anonymized.is_some();
+            if let Some(found) = outgoing.anonymized.as_ref().filter(|found| !found.is_empty()) {
+                info!("{} Anonymized: {}", ctx.request_id, found.summary());
+            }
             let result = self.send(session, ctx, api, &outgoing).await?;
             let cause = match &result {
                 Ok(response) => match response.header.status.as_u16() {
@@ -457,8 +509,13 @@ impl ProxyHttp for BurgonetGateway {
             start: Instant::now(),
             consumer: None,
             model: None,
+            requested_model: None,
+            refusal: None,
+            detail: None,
             request_body: Bytes::new(),
             response_body: Vec::new(),
+            anonymized: false,
+            keep_response: self.audit.wants_content(),
             tally: Tally::default(),
         }
     }
@@ -493,6 +550,8 @@ impl ProxyHttp for BurgonetGateway {
             Err(Failure::Refused(refusal)) => {
                 let user = ctx.consumer.as_ref().map_or("unknown", |consumer| &consumer.user);
                 warn!("Request of {user} on {path} refused: {refusal}");
+                ctx.refusal = refusal.reason;
+                ctx.detail = Some(refusal.message().to_owned());
                 refusal.send(session, api).await?;
                 Ok(true)
             }
@@ -522,7 +581,7 @@ impl ProxyHttp for BurgonetGateway {
         self.output_tokens.inc_by(tally.output);
 
         let prices = ctx.model.as_ref().and_then(|model| model.prices.as_ref());
-        let cost = prices.map_or(Amount(0), |prices| prices.cost(&tally));
+        let cost = prices.map(|prices| prices.cost(&tally));
         if let (Some(consumer), Some(model)) = (&ctx.consumer, &ctx.model)
             && tally.input + tally.output > 0
         {
@@ -530,7 +589,7 @@ impl ProxyHttp for BurgonetGateway {
                 (self.db.clone(), consumer.clone(), model.model_name.clone(), ctx.time);
             // Commits wait for the disk.
             let update = tokio::task::spawn_blocking(move || {
-                add_usage(&db, &consumer, &model, time, &tally, cost)
+                add_usage(&db, &consumer, &model, time, &tally, cost.unwrap_or(Amount(0)))
             });
             match update.await {
                 Ok(Ok(())) => {}
@@ -539,21 +598,32 @@ impl ProxyHttp for BurgonetGateway {
             }
         }
 
-        let exchange = hooks::Exchange {
-            id: ctx.request_id,
-            time: ctx.time,
-            duration: ctx.start.elapsed(),
-            path,
-            consumer: ctx.consumer.as_ref(),
-            model: ctx.model.as_ref(),
-            status,
-            tally,
-            cost,
-            currency: &self.conf.currency,
-            request_body: std::mem::take(&mut ctx.request_body),
-            response_body: std::mem::take(&mut ctx.response_body).into(),
+        let (request, response) =
+            (std::mem::take(&mut ctx.request_body), std::mem::take(&mut ctx.response_body).into());
+        let content = if ctx.anonymized {
+            Content::Anonymized { request, response }
+        } else {
+            Content::Original { request, response }
         };
-        hooks::after_exchange(self, exchange).await;
+        let consumer = ctx.consumer.take().unwrap_or_default();
+        self.audit.record(Record {
+            request_id: ctx.request_id.to_string(),
+            user: Some(consumer.user).filter(|user| !user.is_empty()),
+            groups: consumer.groups,
+            location: path.to_owned(),
+            requested_model: ctx.requested_model.take(),
+            model: ctx.model.take().map(|model| model.model_name),
+            status,
+            refusal: ctx.refusal,
+            detail: ctx.detail.take(),
+            input_tokens: tally.input,
+            output_tokens: tally.output,
+            cost,
+            duration_ms: ctx.start.elapsed().as_millis() as u64,
+            client: session.client_addr().and_then(|a| a.as_inet()).map(|a| a.ip()),
+            content: Some(content),
+            ..Default::default()
+        });
     }
 }
 

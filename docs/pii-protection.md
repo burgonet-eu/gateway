@@ -71,7 +71,7 @@ The whole conversation is analysed at each request. Without a GPU, expect severa
 - A value found once is replaced wherever it appears in the request, since the model misses some occurrences. The case is ignored, but each spelling has its own placeholder, to be restored exactly. Words in lowercase are not replaced if they were found with a capital (`Rose` and `rose`), nor are numbers of less than 5 digits.
 - Email addresses are also recognised by the gateway: the model often finds only a part of them.
 - If the user writes `[EMAIL_1]`, it is left as is, and this number is not given to a value.
-- The values are kept in memory during the request only, and the anonymization never logs them. The `audit` log of the gateway still records the requests as the users sent them.
+- The values are kept in memory during the request only, and the anonymization never logs them. The [audit](audit.md) stores what was exchanged with the provider, with the placeholders.
 
 The placeholders are restored in the answer, the reasoning and the arguments of the tools, even if the model changed their case or escaped them for Markdown (`\[EMAIL\_1\]`). They stay visible in the thinking of Anthropic models: it is signed, and could not be sent back if it was modified.
 

@@ -10,9 +10,6 @@
 //! missed. The values are only kept in memory, by the [`Outcome`] of a request.
 //! They must not be logged: nothing holding them implements `Debug`.
 
-// Goes away with the wiring in gateway.rs.
-#![allow(dead_code)]
-
 use crate::config::split_list;
 use crate::streaming::{Channel, Provider, TextFilter, TextKind};
 use anyhow::{Context, Result, bail};

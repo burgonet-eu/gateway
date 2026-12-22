@@ -1941,48 +1941,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn complete_responses_can_be_filtered() {
-        let text = "Hi M. <X>, 1 <";
-        let call = json!({"function": {"name": "f", "arguments": "{\"a\":\"<X>\"}"}});
-        let args = json!({"function": {"name": "f", "arguments": {"a": ["b"]}}});
-        let cases = [
-            (
-                Provider::OpenAi,
-                json!({"choices": [{"message": {"content": text, "tool_calls": [call]},
-                    "finish_reason": "stop"}]}),
-                "/choices/0/message/content",
-                "{\\\"a\\\":\\\"Dussé\\\"}",
-            ),
-            (
-                Provider::Anthropic,
-                json!({"content": [{"type": "text", "text": text},
-                    {"type": "tool_use", "input": {"a": ["b"]}}]}),
-                "/content/0/text",
-                "[\"B\"]",
-            ),
-            (
-                Provider::Gemini,
-                json!({"candidates": [{"content": {"parts": [{"text": text}]}}]}),
-                "/candidates/0/content/parts/0/text",
-                "Dussé",
-            ),
-            (
-                Provider::Ollama,
-                json!({"message": {"content": text, "tool_calls": [args]}, "done": true}),
-                "/message/content",
-                "[\"B\"]",
-            ),
-        ];
-        for (provider, response, pointer, other) in cases {
-            let mut rewriter = Rewriter::new(provider, Box::<Restore>::default());
-            let response = rewriter.apply_complete(response);
-            let filtered = response.pointer(pointer).unwrap().as_str().unwrap();
-            assert!(filtered.starts_with("Hi M. Dussé, 1 "), "{response}");
-            assert!(response.to_string().contains(other), "{response}");
-        }
-    }
-
     fn conversation() -> Value {
         json!({
             "model": "my-model",

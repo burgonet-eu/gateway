@@ -48,6 +48,13 @@ struct Methods {
     oidc: Option<Oidc>,
 }
 
+/// Who sent an accepted request.
+pub struct Caller {
+    /// `None` without authentication, or for a public file.
+    pub user: Option<String>,
+    pub access: Access,
+}
+
 #[derive(Deserialize)]
 struct SecretLogin {
     secret: String,
@@ -116,7 +123,7 @@ impl AdminAuth {
     /// Checks a request before it is routed.
     ///
     /// Breaks with the response to send if the request is refused or concerns the login.
-    pub async fn check(&self, session: &mut ServerSession) -> ControlFlow<HttpResponse, Access> {
+    pub async fn check(&self, session: &mut ServerSession) -> ControlFlow<HttpResponse, Caller> {
         let method = session.req_header().method.clone();
         let path = session.req_header().uri.path().to_owned();
         let read_only = matches!(method, Method::GET | Method::HEAD);
@@ -129,12 +136,12 @@ impl AdminAuth {
             return ControlFlow::Break(self.login_api(&method, &path, session).await);
         }
         let Some(methods) = &self.methods else {
-            return ControlFlow::Continue(Access::All);
+            return ControlFlow::Continue(Caller { user: None, access: Access::All });
         };
         if method == Method::GET
             && (path == LOGIN_PAGE || !is_page(&path) && is_asset(path.trim_start_matches('/')))
         {
-            return ControlFlow::Continue(Access::All);
+            return ControlFlow::Continue(Caller { user: None, access: Access::All });
         }
 
         let headers = &session.req_header().headers;
@@ -167,7 +174,7 @@ impl AdminAuth {
                 if !read_only {
                     info!(target: "audit", "Admin {:?}: {method} {path}", identity.user);
                 }
-                ControlFlow::Continue(access)
+                ControlFlow::Continue(Caller { user: Some(identity.user), access })
             }
         }
     }

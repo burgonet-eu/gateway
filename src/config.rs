@@ -3,12 +3,13 @@
 // This software is provided under the Commons Clause License Condition v1.0.
 // See the LICENSE file for full license details.
 
+use crate::anonymize::AnonymizationConf;
 use crate::auth::{AdminAuthConf, TrustedProxy};
 use crate::cost::{Amount, Prices};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Limit for each period, none where it is zero.
 #[derive(Debug, Default, Deserialize, Serialize, Clone)]
@@ -70,6 +71,39 @@ pub struct ModelConfig {
     /// How long the provider can stay silent.
     #[serde(default = "default_timeout_seconds")]
     pub timeout_seconds: u64,
+    /// Replaces the personal data of the requests, see docs/pii-protection.md.
+    #[serde(default)]
+    pub anonymization: Option<AnonymizationConf>,
+}
+
+/// What the audit keeps of the bodies of the requests and responses.
+#[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ContentMode {
+    /// Metadata only.
+    None,
+    Full,
+}
+
+/// Storage of the audit, see docs/audit.md.
+#[derive(Debug, Deserialize, Serialize, Clone)]
+#[serde(deny_unknown_fields, default)]
+pub struct AuditConf {
+    /// `audit`, next to the database, if it is not set.
+    pub directory: Option<PathBuf>,
+    pub retention_days: u16,
+    /// If it is not set, only the metadata are stored, and the complete exchanges are still
+    /// written in the `audit` text log, as before version 0.4.
+    pub content: Option<ContentMode>,
+    /// Larger bodies are shortened, in bytes.
+    pub max_body_size: usize,
+}
+
+impl Default for AuditConf {
+    fn default() -> Self {
+        // Six months, whatever their length
+        Self { directory: None, retention_days: 184, content: None, max_body_size: 65_536 }
+    }
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -109,6 +143,8 @@ pub struct ServerConf {
     /// Label of the prices and costs.
     #[serde(default = "default_currency")]
     pub currency: String,
+    #[serde(default)]
+    pub audit: AuditConf,
 }
 
 /// Iterates over the items of a comma separated list.
@@ -214,6 +250,11 @@ impl ServerConf {
         }
         Ok(())
     }
+
+    pub fn audit_directory(&self) -> PathBuf {
+        let default = || Path::new(&self.db_filepath).with_file_name("audit");
+        self.audit.directory.clone().unwrap_or_else(default)
+    }
 }
 
 impl ModelConfig {
@@ -265,6 +306,22 @@ mod tests {
         assert!(check(quotas).unwrap_err().contains("requires prices"));
         assert_eq!(check("fallback_models: 'm'"), Ok(()));
         assert!(check("fallback_models: 'm, other'").unwrap_err().ends_with("model other"));
+    }
+
+    #[test]
+    fn audit_configuration() {
+        let parse =
+            |yaml: &str| serde_yaml::from_str::<ServerConf>(&format!("{{models: [], {yaml}}}"));
+        let conf = parse("db_filepath: /data/burgonet.redb").unwrap();
+        assert_eq!(conf.audit_directory(), Path::new("/data/audit"));
+        assert_eq!((conf.audit.retention_days, conf.audit.content), (184, None));
+        let conf = parse("audit: {content: none, directory: /var/audit}").unwrap();
+        assert_eq!(conf.audit_directory(), Path::new("/var/audit"));
+        assert_eq!(conf.audit.content, Some(ContentMode::None));
+        assert_eq!(conf.audit.max_body_size, 65_536);
+        for invalid in ["{contents: full}", "{content: metadata}", "{retention_days: -1}"] {
+            assert!(parse(&format!("audit: {invalid}")).is_err(), "{invalid}");
+        }
     }
 
     #[test]

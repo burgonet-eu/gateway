@@ -87,7 +87,47 @@ fn mock_response(path: &str, headers: &[String], body: &[u8]) -> (u16, &'static 
         "path": path,
         "headers": headers,
     });
+    // What the user wrote, as the provider sees it
+    let request: Value = serde_json::from_slice(body).unwrap_or_default();
+    let messages = request["messages"].as_array().into_iter().flatten();
+    let last = messages.last().map(|m| match &m["content"] {
+        Value::String(text) => text.clone(),
+        blocks => blocks[0]["text"].as_str().unwrap_or_default().to_owned(),
+    });
     match path.split('?').next().unwrap() {
+        "/service/labels" => {
+            (200, "", br#"{"labels": ["SURNAME", "CREDITCARDNUMBER", "EMAIL"]}"#.to_vec())
+        }
+        "/service/analyze" => {
+            let find = |text: &str| -> Vec<Value> {
+                let found = [("Duss\u{e9}", "SURNAME"), ("4111 1111", "CREDITCARDNUMBER")];
+                let spans = found.iter().filter_map(|(value, label)| {
+                    let start = text[..text.find(value)?].chars().count();
+                    let end = start + value.chars().count();
+                    Some(json!({"start": start, "end": end, "label": label}))
+                });
+                spans.collect()
+            };
+            let texts = request["texts"].as_array().unwrap().iter();
+            let results: Vec<_> =
+                texts.map(|text| json!({"spans": find(text.as_str().unwrap())})).collect();
+            (200, "", json!({ "results": results }).to_string().into_bytes())
+        }
+        "/parrot" => {
+            let mut response = usage;
+            response["choices"][0]["message"]["content"] = json!(format!("Re: {}", last.unwrap()));
+            (200, "", response.to_string().into_bytes())
+        }
+        "/parrot-claude" => {
+            let response = json!({
+                "usage": {"input_tokens": 3, "output_tokens": 5}, "stop_reason": "end_turn",
+                "content": [{"type": "text", "text": format!("Re: {}", last.unwrap())}]});
+            (200, "", response.to_string().into_bytes())
+        }
+        "/parrot-error" => {
+            let error = json!({"error": {"message": format!("Bad: {}", last.unwrap())}});
+            (400, "", error.to_string().into_bytes())
+        }
         "/pii" => {
             let request: Value = serde_json::from_slice(body).unwrap();
             let text = STANDARD.decode(request["text"].as_str().unwrap()).unwrap();
@@ -231,6 +271,21 @@ fn mock_stream(
             chunks.push(encoder.finish()?);
             ("text/event-stream\r\nContent-Encoding: gzip", chunks)
         }
+        // The placeholder is cut everywhere.
+        "parrot" if asked => {
+            let messages = request["messages"].as_array().unwrap();
+            let text = messages.last().unwrap()["content"].as_str().unwrap().to_owned();
+            let event = |event: Value| format!("data: {event}\n\n").into_bytes();
+            let mut chunks: Vec<_> = text
+                .chars()
+                .map(|c| event(json!({"choices": [{"index": 0, "delta": {"content": c}}]})))
+                .collect();
+            chunks.push(event(json!({
+                "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 3, "completion_tokens": 5}})));
+            chunks.push(b"data: [DONE]\n\n".to_vec());
+            ("text/event-stream", chunks)
+        }
         "anthropic" if asked => ("text/event-stream", events(ANTHROPIC)),
         "gemini:streamGenerateContent" => ("text/event-stream", events(GEMINI)),
         // Streams by default
@@ -292,6 +347,10 @@ impl Gateway {
     }
 
     fn start_with(prepare: impl FnOnce(&Path)) -> Self {
+        Self::start_conf(json!({}), prepare)
+    }
+
+    fn start_conf(settings: Value, prepare: impl FnOnce(&Path)) -> Self {
         let dir = tempfile::tempdir().unwrap();
         prepare(dir.path());
         let provider = Arc::<Provider>::default();
@@ -310,8 +369,10 @@ impl Gateway {
             model.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
             model
         };
+        let anonymization = |url: String| json!({"url": url, "types": {"CREDITCARDNUMBER": "block"}, "instruction": false});
+        let anonymous = || anonymization(provider_url("service"));
         // JSON is valid YAML
-        let conf = json!({
+        let mut conf = json!({
             "version": 1, "threads": 2,
             "host": "127.0.0.1", "port": port, "admin_port": admin_port,
             "prometheus_port": metrics_port, "chat_port": chat_port, "echo_port": echo_port,
@@ -388,11 +449,23 @@ impl Gateway {
                     "proxy_pass": provider_url("anthropic"),
                     "prices": {"input": 3, "output": 15, "cached_input": 0.3},
                     "quotas": [{"group": "it", "max_cost": {"day": 0.00001}}]})),
+                model("anonymous", json!({
+                    "proxy_pass": provider_url("parrot"), "anonymization": anonymous()})),
+                model("anonymous-claude", json!({
+                    "parser": "anthropic", "proxy_pass": provider_url("parrot-claude"),
+                    "anonymization": anonymous()})),
+                model("anonymous-error", json!({
+                    "proxy_pass": provider_url("parrot-error"), "anonymization": anonymous()})),
+                model("anonymous-fallback", json!({
+                    "proxy_pass": provider_url("broken"), "fallback_models": "anonymous-claude"})),
+                model("anonymous-down", json!({
+                    "anonymization": anonymization("http://127.0.0.1:1".to_owned())})),
                 model("echo", json!({
                     "parser": "echo",
                     "proxy_pass": format!("http://127.0.0.1:{echo_port}/echo")})),
             ],
         });
+        conf.as_object_mut().unwrap().extend(settings.as_object().unwrap().clone());
         std::fs::write(dir.path().join("conf.yml"), conf.to_string()).unwrap();
 
         let log = std::fs::File::create(dir.path().join("log")).unwrap();
@@ -1300,4 +1373,141 @@ fn credentials_of_the_users_stay_in_the_gateway() {
     let headers = &gateway.provider.take("/openai")[0].headers;
     assert!(!headers.contains("private") && !headers.contains("your_token_here"), "{headers}");
     assert!(headers.contains("openai-beta: kept"), "{headers}");
+}
+
+const ADMIN_SECRET: &str = "admin-secret-0123456789abcdef0123456789";
+
+fn with_audit(content: &str) -> Gateway {
+    let settings = json!({"admin_auth": {"secret": ADMIN_SECRET}, "audit": {"content": content}});
+    Gateway::start_conf(settings, |_| {})
+}
+
+impl Gateway {
+    /// Waits for the records of a search, which are written in the background.
+    fn audit(&self, query: &str, count: usize) -> Vec<Value> {
+        let start = Instant::now();
+        loop {
+            let url = self.admin(&format!("/audit?event=request&bodies=true&{query}"));
+            let page = self.http.get(url).bearer_auth(ADMIN_SECRET).send().unwrap();
+            let mut page: Value = page.json().unwrap();
+            let records = page["records"].as_array_mut().unwrap();
+            if records.len() >= count {
+                records.reverse();
+                return std::mem::take(records);
+            }
+            assert!(start.elapsed() < Duration::from_secs(5), "{query}: {page}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+#[test]
+fn personal_data_is_anonymized() {
+    const MESSAGE: &str = "👋 M. Dussé, dusse@example.eu";
+    const SENT: &str = "👋 M. [SURNAME_1], [EMAIL_1]";
+    let gateway = with_audit("full");
+    let provider = &gateway.provider;
+    let said = |extra: Value| {
+        let mut body = json!({"messages": [{"role": "user", "content": MESSAGE}]});
+        body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        body
+    };
+    let content = |response: Response| -> Value {
+        assert_eq!(response.status(), 200);
+        response.json::<Value>().unwrap()["choices"][0]["message"]["content"].take()
+    };
+
+    assert_eq!(content(gateway.chat("/anonymous", MESSAGE)), format!("Re: {MESSAGE}"));
+    let models = ["anonymous", "anonymous-claude", "anonymous-fallback"];
+    for model in models {
+        assert_eq!(content(gateway.unified(model, said(json!({})))), format!("Re: {MESSAGE}"));
+    }
+    let stream = gateway.unified("anonymous", said(json!({"stream": true}))).text().unwrap();
+    assert_eq!(text(&stream), MESSAGE);
+    let error = gateway.unified("anonymous-error", said(json!({})));
+    assert_eq!(error.status(), 400);
+    let error: Value = error.json().unwrap();
+    assert_eq!(error["error"]["message"], format!("Bad: {MESSAGE}"));
+
+    let received = provider.take("/parrot");
+    assert_eq!(received.len(), 6);
+    for Received { body, .. } in &received {
+        assert!(body.to_string().contains(SENT), "{body}");
+        assert!(!body.to_string().contains("uss"), "{body}");
+    }
+    // The first provider of the fallback has no policy: it gets the original.
+    assert!(provider.take("/broken")[0].body.to_string().contains("Dussé"));
+
+    // The first field is not analysed: it must not leave.
+    let repeated = r#"{"messages": "Dussé", "messages": [{"role": "user", "content": "Hi"}]}"#;
+    let request = gateway.request("/anonymous").bearer_auth("your_token_here");
+    assert_eq!(request.body(repeated).send().unwrap().status(), 200);
+    assert_eq!(provider.take("/parrot")[0].body["messages"][0]["content"], "Hi");
+
+    // Nothing leaves if a type is blocked or if the service is down.
+    let blocked = gateway.chat("/anonymous", "Dussé 4111 1111");
+    assert_eq!(blocked.status(), 403);
+    assert_eq!(gateway.unified("anonymous-down", said(json!({}))).status(), 503);
+    assert!(provider.take("/parrot").is_empty() && provider.take("/anonymous-down").is_empty());
+
+    let records = gateway.audit("", 9);
+    assert_eq!(records.len(), 9);
+    let found = gateway.audit("text=SURNAME_1", 6);
+    assert_eq!(found.len(), 6);
+    for record in &records {
+        assert!(!record.to_string().to_lowercase().contains("uss"), "{record}");
+    }
+    assert!(found.iter().all(|record| record["anonymized"] == true));
+    assert_eq!(
+        gateway.audit("refusal=pii", 1)[0]["detail"].as_str(),
+        Some("Personal data found in the request: CREDITCARDNUMBER")
+    );
+    assert_eq!(gateway.audit("refusal=check_unavailable", 1)[0]["request"], Value::Null);
+    let log = gateway.log();
+    assert!(!log.contains("Dussé") && log.contains("Anonymized: 1 EMAIL, 1 SURNAME"), "{log}");
+}
+
+#[test]
+fn requests_are_audited() {
+    let gateway = with_audit("full");
+    assert_eq!(gateway.unified("priced", json!({})).status(), 200);
+    let record = &gateway.audit("model=priced", 1)[0];
+    assert_eq!(record["user"], "alice");
+    assert_eq!(record["groups"], json!(["admin", "hr", "it"]));
+    assert_eq!(record["location"], "/v1/chat/completions");
+    assert_eq!((&record["status"], &record["cost"]), (&json!(200), &json!(0.0000485)));
+    assert_eq!((&record["input_tokens"], &record["output_tokens"]), (&json!(3), &json!(5)));
+    assert_eq!(record["client"], "127.0.0.1");
+    assert!(record["request"].as_str().unwrap().contains("Hi"));
+    assert!(record["response"].as_str().unwrap().contains("Hello"));
+
+    assert_eq!(gateway.unified("fallback-down", json!({})).status(), 200);
+    let record = &gateway.audit("model=fallback-down", 1)[0];
+    assert_eq!((&record["model"], &record["cost"]), (&json!("openai"), &Value::Null));
+
+    assert_eq!(gateway.status("/openai", "unknown"), 401);
+    assert_eq!(gateway.audit("refusal=authentication", 1)[0].get("user"), None);
+    assert_eq!(gateway.unified("no-it", json!({})).status(), 200);
+    assert_eq!(gateway.unified("finance-only", json!({})).status(), 404);
+    assert_eq!(gateway.audit("refusal=model", 1)[0]["requested_model"], "finance-only");
+    assert_eq!(gateway.chat("/guarded", "Confidential").status(), 403);
+    assert_eq!(gateway.audit("refusal=blacklist", 1)[0]["status"], 403);
+    assert_eq!(gateway.chat("/guarded", "M. Dusse").status(), 403);
+    assert_eq!(gateway.audit("refusal=pii", 1)[0].get("request"), None);
+    for _ in 0..3 {
+        gateway.chat("/rate", "Hi");
+    }
+    assert_eq!(gateway.audit("refusal=rate_limit", 1)[0]["status"], 429);
+    assert_eq!(gateway.chat("/unknown", "Hi").status(), 404);
+    assert_eq!(gateway.audit("refusal=location", 1)[0]["location"], "/unknown");
+    // Not a refusal of the gateway
+    assert_eq!(gateway.chat("/error", "Hi").status(), 429);
+    assert_eq!(gateway.audit("model=error", 1)[0].get("refusal"), None);
+
+    let gateway = with_audit("none");
+    assert_eq!(gateway.chat("/openai", "Bonjour").status(), 200);
+    let record = &gateway.audit("", 1)[0];
+    assert_eq!((record.get("request"), record.get("response")), (None, None));
+    assert!(record["request_bytes"].as_u64() > Some(0));
+    assert!(!gateway.log().contains("Bonjour"));
 }
