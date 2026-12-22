@@ -36,6 +36,10 @@ pub fn json_error(status: StatusCode, message: &str) -> Response<Vec<u8>> {
     json_response(status, &serde_json::json!({ "error": message }))
 }
 
+pub fn is_asset(name: &str) -> bool {
+    Asset::get(name).is_some()
+}
+
 /// Serves a file embedded from `www/`, if it exists.
 pub fn static_asset(name: &str) -> Option<Response<Vec<u8>>> {
     let asset = Asset::get(name)?;

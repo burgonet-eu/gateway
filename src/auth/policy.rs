@@ -1,0 +1,128 @@
+// Copyright (c) 2025 Sébastien Campion, FOSS4. All rights reserved.
+//
+// This software is provided under the Commons Clause License Condition v1.0.
+// See the LICENSE file for full license details.
+
+//! Permissions of the admin service: everything that is not listed here is denied.
+use serde::Serialize;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    Admin,
+    Auditor,
+    User,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Identity {
+    pub user: String,
+    pub role: Role,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Access {
+    All,
+    ReadAll,
+    /// Restricted to what belongs to this user.
+    Own(String),
+    Deny,
+}
+
+pub fn is_page(path: &str) -> bool {
+    path == "/" || path.ends_with(".html")
+}
+
+/// Decides what an authenticated identity can do.
+///
+/// An endpoint added to the admin service is reserved to the admins until it is listed here.
+pub fn authorize(method: &str, path: &str, identity: &Identity) -> Access {
+    let own = || Access::Own(identity.user.clone());
+    let usage = path == "/usage" || path.starts_with("/usage/");
+    match (identity.role, method) {
+        (Role::Admin, _) => Access::All,
+        (_, "GET") if is_page(path) => Access::ReadAll,
+        (Role::Auditor, "GET") if usage || matches!(path, "/tokens" | "/groups") => Access::ReadAll,
+        // Listed one by one: other usage endpoints may mix the data of several users.
+        (Role::User, "GET")
+            if matches!(
+                path,
+                "/usage"
+                    | "/usage/minutely"
+                    | "/usage/hourly"
+                    | "/usage/daily"
+                    | "/usage/weekly"
+                    | "/usage/monthly"
+            ) =>
+        {
+            own()
+        }
+        (Role::User, "GET" | "POST" | "DELETE") if path == "/tokens" => own(),
+        _ => Access::Deny,
+    }
+}
+
+impl Access {
+    /// Whether a usage counter, e.g. `H:2025012917:alice:in`, can be read.
+    pub fn allows_usage(&self, key: &str) -> bool {
+        match self {
+            Access::All | Access::ReadAll => true,
+            Access::Own(user) => key
+                .splitn(3, ':')
+                .nth(2)
+                .and_then(|rest| rest.rsplit_once(':'))
+                .is_some_and(|(owner, _)| owner == user),
+            Access::Deny => false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn permissions() {
+        let access = |role, method: &str, path: &str| {
+            authorize(method, path, &Identity { user: "bob".to_string(), role })
+        };
+        let own = Access::Own("bob".to_string());
+        for (method, path, auditor, user) in [
+            ("GET", "/", Access::ReadAll, Access::ReadAll),
+            ("GET", "/usage.html", Access::ReadAll, Access::ReadAll),
+            ("GET", "/usage", Access::ReadAll, own.clone()),
+            ("GET", "/usage/daily", Access::ReadAll, own.clone()),
+            ("GET", "/usage/models", Access::ReadAll, Access::Deny),
+            ("GET", "/usage/daily/models", Access::ReadAll, Access::Deny),
+            ("POST", "/usage", Access::Deny, Access::Deny),
+            ("GET", "/tokens", Access::ReadAll, own.clone()),
+            ("POST", "/tokens", Access::Deny, own.clone()),
+            ("DELETE", "/tokens", Access::Deny, own.clone()),
+            ("PUT", "/tokens", Access::Deny, Access::Deny),
+            ("GET", "/groups", Access::ReadAll, Access::Deny),
+            ("POST", "/groups", Access::Deny, Access::Deny),
+            ("GET", "/tokens/", Access::Deny, Access::Deny),
+            ("GET", "//tokens", Access::Deny, Access::Deny),
+            ("GET", "/usages", Access::Deny, Access::Deny),
+            ("GET", "/future", Access::Deny, Access::Deny),
+            ("POST", "/tokens.html", Access::Deny, Access::Deny),
+        ] {
+            assert_eq!(access(Role::Admin, method, path), Access::All, "{method} {path}");
+            assert_eq!(access(Role::Auditor, method, path), auditor, "auditor {method} {path}");
+            assert_eq!(access(Role::User, method, path), user, "user {method} {path}");
+        }
+    }
+
+    #[test]
+    fn usage_is_restricted_to_the_owner() {
+        let own = Access::Own("bob".to_string());
+        assert!(own.allows_usage("H:2025012917:bob:in"));
+        for key in
+            ["H:2025012917:alice:in", "H:2025012917:bob:x:in", "H:2025012917:x:bob:in", "bob"]
+        {
+            assert!(!own.allows_usage(key), "{key}");
+        }
+        assert!(Access::Own("a:b".to_string()).allows_usage("H:2025012917:a:b:out"));
+        assert!(!Access::Deny.allows_usage("H:2025012917:bob:in"));
+    }
+}

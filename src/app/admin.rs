@@ -4,6 +4,7 @@
 // See the LICENSE file for full license details.
 
 use super::http_util::{json_error, json_response, read_body, static_asset};
+use crate::auth::{Access, AdminAuth, protect};
 use crate::db::{TOKENS, USAGE};
 use anyhow::Result;
 use async_trait::async_trait;
@@ -15,6 +16,7 @@ use prometheus::{IntCounter, register_int_counter};
 use redb::{Database, ReadableDatabase, ReadableTable};
 use serde::Deserialize;
 use std::collections::HashMap;
+use std::ops::ControlFlow;
 use std::sync::{Arc, LazyLock};
 
 static REQ_COUNTER: LazyLock<IntCounter> =
@@ -24,6 +26,7 @@ const MIN_TOKEN_LENGTH: usize = 32;
 
 pub struct HttpAdminApp {
     pub db: Arc<Database>,
+    pub auth: AdminAuth,
 }
 
 #[derive(Deserialize)]
@@ -54,11 +57,23 @@ fn usage_prefix(path: &str) -> Option<&'static str> {
 impl ServeHttp for HttpAdminApp {
     async fn response(&self, session: &mut ServerSession) -> Response<Vec<u8>> {
         REQ_COUNTER.inc();
+        protect(match self.auth.check(session).await {
+            ControlFlow::Continue(access) => self.route(session, &access).await,
+            ControlFlow::Break(response) => response,
+        })
+    }
+}
 
+impl HttpAdminApp {
+    async fn route(&self, session: &mut ServerSession, access: &Access) -> Response<Vec<u8>> {
         let method = session.req_header().method.clone();
         let path = session.req_header().uri.path().to_owned();
 
         let result = match (method.as_str(), path.as_str()) {
+            // The tokens are secrets: only the admins see them until they are stored hashed.
+            (_, "/tokens") if *access != Access::All => {
+                Ok(json_error(StatusCode::FORBIDDEN, "Forbidden"))
+            }
             ("GET", "/tokens") => self.list_tokens(),
             ("POST", "/tokens") => match read_body(session).await {
                 Ok(body) => self.create_tokens(&body),
@@ -70,7 +85,7 @@ impl ServeHttp for HttpAdminApp {
             },
             ("GET", path) => {
                 if let Some(prefix) = usage_prefix(path) {
-                    self.list_usage(prefix)
+                    self.list_usage(prefix, access)
                 } else {
                     let name = if path == "/" { "index.html" } else { &path[1..] };
                     Ok(static_asset(name)
@@ -85,9 +100,7 @@ impl ServeHttp for HttpAdminApp {
             json_error(StatusCode::INTERNAL_SERVER_ERROR, "Internal server error")
         })
     }
-}
 
-impl HttpAdminApp {
     fn list_tokens(&self) -> Result<Response<Vec<u8>>> {
         let table = self.db.begin_read()?.open_table(TOKENS)?;
         let mut tokens = Vec::new();
@@ -136,12 +149,12 @@ impl HttpAdminApp {
         Ok(json_response(StatusCode::OK, &serde_json::json!({"status": "ok"})))
     }
 
-    fn list_usage(&self, prefix: &str) -> Result<Response<Vec<u8>>> {
+    fn list_usage(&self, prefix: &str, access: &Access) -> Result<Response<Vec<u8>>> {
         let table = self.db.begin_read()?.open_table(USAGE)?;
         let mut usage = Vec::new();
         for entry in table.iter()? {
             let (key, tokens) = entry?;
-            if key.value().starts_with(prefix) {
+            if key.value().starts_with(prefix) && access.allows_usage(key.value()) {
                 usage.push(HashMap::from([(key.value().to_owned(), tokens.value())]));
             }
         }

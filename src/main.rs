@@ -4,6 +4,7 @@
 // See the LICENSE file for full license details.
 
 mod app;
+mod auth;
 mod config;
 mod db;
 mod parsers;
@@ -13,6 +14,7 @@ mod service;
 mod token_limit;
 
 use crate::app::gateway::BurgonetGateway;
+use crate::auth::{AdminAuth, is_loopback};
 use anyhow::{Context, Result, anyhow};
 use config::ServerConf;
 use log::{info, warn};
@@ -42,6 +44,18 @@ fn main() -> Result<()> {
     let conf = Arc::new(ServerConf::from_file(conf_path)?);
     init_logging(&conf)?;
     info!("Configuration loaded with {} models 👌", conf.models.len());
+
+    let admin_auth = AdminAuth::new(conf.admin_auth.as_ref(), &conf.admin_host)?;
+    if !conf.trust_header_authentication.is_empty()
+        && conf.trusted_proxies.is_none()
+        && !is_loopback(&conf.host)
+    {
+        warn!(
+            "⚠️ Any client that can reach {}:{} can impersonate a user with the headers of \
+             trust_header_authentication. Set trusted_proxies ⚠️",
+            conf.host, conf.port
+        );
+    }
 
     let db_path = Path::new(&conf.db_filepath);
     if !db_path.exists() && Path::new("database.redb").exists() {
@@ -90,7 +104,7 @@ fn main() -> Result<()> {
     server.add_service(chat);
     info!("Chat: http://{}:{}", conf.chat_host, conf.chat_port);
 
-    let mut admin = service::admin::admin_service_http(db);
+    let mut admin = service::admin::admin_service_http(db, admin_auth);
     admin.add_tcp(&format!("{}:{}", conf.admin_host, conf.admin_port));
     server.add_service(admin);
     info!("Admin: http://{}:{}", conf.admin_host, conf.admin_port);

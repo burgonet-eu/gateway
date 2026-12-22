@@ -1,0 +1,88 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Burgonet Gateway - Log in</title>
+    <link rel="stylesheet" href="style.css" />
+    <style>
+        .login { max-width: 320px; margin: 80px auto; text-align: center; }
+        .login img { width: 160px; }
+        .login form, .login p { margin: 20px 0; }
+        .login input, .login button {
+            box-sizing: border-box;
+            width: 100%;
+            margin-top: 10px;
+            padding: 10px;
+        }
+        .login button {
+            background-color: #007bff;
+            color: white;
+            border: none;
+            border-radius: 5px;
+            cursor: pointer;
+        }
+        .error { color: #b00020; }
+    </style>
+    <script src="auth.js"></script>
+</head>
+<body>
+    <div class="login">
+        <img src="logo.png" alt="Burgonet Gateway">
+        <h1>Log in</h1>
+        <p id="error" class="error" role="alert"></p>
+        <button id="oidc" hidden>Log in with your organisation account</button>
+        <form id="secret-form" hidden>
+            <label for="secret">Admin secret</label>
+            <input type="password" id="secret" autocomplete="current-password" required>
+            <button type="submit">Log in</button>
+        </form>
+    </div>
+    <script>
+        const ERRORS = {
+            denied: 'Your account is not allowed to use this service.',
+            expired: 'The login took too long, please try again.',
+            failed: 'The login failed, the details are in the log of the gateway.',
+        };
+        const parameters = new URLSearchParams(location.search);
+        // Checked by the server.
+        const returnTo = parameters.get('return_to') || '/';
+        const showError = message => document.getElementById('error').textContent = message;
+        if (parameters.has('error')) {
+            showError(Object.hasOwn(ERRORS, parameters.get('error'))
+                ? ERRORS[parameters.get('error')] : ERRORS.failed);
+        }
+
+        window.auth.then(state => {
+            if (state.role) {
+                location.replace('/');
+                return;
+            }
+            document.getElementById('oidc').hidden = !state.methods.oidc;
+            document.getElementById('secret-form').hidden = !state.methods.secret;
+        });
+
+        document.getElementById('oidc').addEventListener('click', () => {
+            location.assign('/auth/login?' + new URLSearchParams({ return_to: returnTo }));
+        });
+
+        document.getElementById('secret-form').addEventListener('submit', async event => {
+            event.preventDefault();
+            const response = await fetch('/auth/login', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    secret: document.getElementById('secret').value,
+                    return_to: returnTo,
+                }),
+            });
+            const body = await response.json();
+            if (response.ok) {
+                location.replace(body.redirect);
+            } else {
+                showError(body.error);
+            }
+        });
+    </script>
+</body>
+</html>

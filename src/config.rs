@@ -3,6 +3,7 @@
 // This software is provided under the Commons Clause License Condition v1.0.
 // See the LICENSE file for full license details.
 
+use crate::auth::{AdminAuthConf, TrustedProxy};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -78,6 +79,11 @@ pub struct ServerConf {
     pub echo_port: u16,
     #[serde(default = "default_trust_headers")]
     pub trust_header_authentication: Vec<String>,
+    /// Peers allowed to send the trusted headers, all of them if it is not set.
+    #[serde(default)]
+    pub trusted_proxies: Option<Vec<TrustedProxy>>,
+    #[serde(default, skip_serializing)]
+    pub admin_auth: Option<AdminAuthConf>,
     #[serde(default = "default_log_config_file")]
     pub log_config_file: String,
 }
