@@ -13,6 +13,7 @@
 
 🐛 Fixes
 - A client that asks for an unknown version of the protocol is only told those that the MCP server really speaks, instead of all those of the gateway
+- Clients of the revisions with sessions are no longer refused if they also send the `Mcp-Method` header
 
 ## [0.6.0] - 2026-12-22
 

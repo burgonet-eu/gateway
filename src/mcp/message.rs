@@ -313,12 +313,12 @@ pub fn encode(value: &str) -> String {
 /// look at one of these places.
 pub fn is_stateless(headers: &HeaderMap, params: &Map<String, Value>) -> bool {
     let is_old = |version: &str| WITH_SESSIONS.contains(&version);
+    let mut versions = headers.get_all("mcp-protocol-version").iter().peekable();
     params.get("_meta").is_some_and(|meta| meta.get(VERSION_KEY).is_some())
-        || headers.contains_key("mcp-method")
-        || headers
-            .get_all("mcp-protocol-version")
-            .iter()
-            .any(|version| !version.to_str().is_ok_and(is_old))
+        // Some clients also send it with the revisions that don't have it. The server
+        // never receives it then.
+        || headers.contains_key("mcp-method") && versions.peek().is_none()
+        || versions.any(|version| !version.to_str().is_ok_and(is_old))
 }
 
 /// Checks that the headers of a request without session say the same as its body.
@@ -418,6 +418,26 @@ pub fn check_argument_headers(
 mod tests {
     use super::*;
     use http::{HeaderName, HeaderValue};
+
+    #[test]
+    fn family_of_a_request() {
+        let is_stateless = |sent: &[(&'static str, &'static str)], params: Value| {
+            let mut headers = HeaderMap::new();
+            for (name, value) in sent {
+                headers.append(*name, value.parse().unwrap());
+            }
+            super::is_stateless(&headers, params.as_object().unwrap())
+        };
+        let (method, old) = (("mcp-method", "initialize"), ("mcp-protocol-version", "2025-11-25"));
+        let new = ("mcp-protocol-version", STATELESS);
+        assert!(!is_stateless(&[], json!({})));
+        assert!(!is_stateless(&[old], json!({})));
+        assert!(!is_stateless(&[method, old], json!({})));
+        assert!(is_stateless(&[method], json!({})));
+        assert!(is_stateless(&[new], json!({})));
+        assert!(is_stateless(&[method, old, new], json!({})));
+        assert!(is_stateless(&[old], json!({"_meta": {VERSION_KEY: STATELESS}})));
+    }
 
     #[test]
     fn messages() {
