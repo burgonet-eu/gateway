@@ -20,7 +20,7 @@ cloud based LLM providers or self-hosted models via that single entrypoint, it c
 - 🔑 **Token Management**: Generate and delete API tokens, stored hashed, with an optional expiry
 - 🎯 **Quota Management**: Set token and request quotas per model, for each user or shared by a group
 - 🧭 **Model Control**: Restrict the models that requests can name
-- 🔀 **Unified API**: All the providers behind one OpenAI-compatible API, with streaming
+- 🔀 **Unified API**: All the providers behind one OpenAI-compatible API, with streaming and embeddings
 - 🧰 **MCP Gateway**: Give access to remote MCP servers at one address, with the login of your company, a catalogue for the users, rights per tool and group, the approval of new or changed tools, personal accounts (OAuth), and the protection of personal data
 - 🛟 **Fallback**: Other models answer when a provider is down or overloaded
 - 💶 **Budgets**: Set the prices of the models, and limit what users and groups spend
@@ -45,6 +45,13 @@ Need another feature? Don't hesitate to [send an email](mailto:sebastien.campion
 The complete documentation is available at [https://burgonet.eu/](https://burgonet.eu/)
 
 ## Quickstart 
+
+With Docker, and the detection of personal data:
+
+    cp .env.example .env    # then fill it in
+    docker compose up -d
+
+See [Getting started](docs/getting-started.md#docker). Without Docker:
 
 Download the binary in the [packages](https://github.com/burgonet-eu/gateway/releases/) and the configuration file [conf.yml](conf.yml) file, run it : 
 

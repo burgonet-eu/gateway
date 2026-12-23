@@ -1,0 +1,50 @@
+# Configuration of compose.yml. All the settings: docs/configuration.md
+---
+version: 1
+threads: 3
+# Must be shorter than the 10 seconds that Docker gives to stop.
+grace_period_seconds: 5
+graceful_shutdown_timeout_seconds: 3
+
+# On the network of the container: compose.yml only opens them to this machine.
+host: 0.0.0.0
+port: 6191
+admin_host: 0.0.0.0
+admin_port: 6189
+chat_host: 0.0.0.0
+chat_port: 6190
+prometheus_host: 0.0.0.0
+prometheus_port: 6192
+db_filepath: /data/burgonet.redb
+
+admin_auth:
+  secret: "$BURGONET_ADMIN_SECRET"
+
+audit:
+  retention_days: 184
+  content: none
+
+models:
+  - location: /openai/chat
+    model_name: "gpt-6-luna"
+    proxy_pass: "https://api.openai.com/v1/chat/completions"
+    api_key: "$OPENAI_API_KEY"
+    parser: "openai"
+    anonymization: &protected
+      url: "http://piiserver:8000"
+      types:
+        CREDITCARDNUMBER: block
+
+  - location: /openai/embeddings
+    model_name: "text-embedding-3-small"
+    proxy_pass: "https://api.openai.com/v1/embeddings"
+    api_key: "$OPENAI_API_KEY"
+    parser: "openai"
+    anonymization: *protected
+
+  - location: /anthropic/chat
+    model_name: "claude-haiku-5-5"
+    proxy_pass: "https://api.anthropic.com/v1/messages"
+    api_key: "$ANTHROPIC_API_KEY"
+    parser: "anthropic"
+    anonymization: *protected

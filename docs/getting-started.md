@@ -3,6 +3,22 @@
 This guide will walk you through the process of setting up and using the Burgonet Gateway.
 
 
+## Docker
+
+With [compose.yml](https://github.com/burgonet-eu/gateway/blob/main/compose.yml), the gateway starts with [piiserver](https://github.com/burgonet-eu/piiserver), which detects the personal data. The payment card numbers are refused, and the other data is replaced before it reaches the provider.
+
+```bash
+git clone https://github.com/burgonet-eu/gateway && cd gateway
+cp .env.example .env      # then fill it in
+docker compose up -d
+```
+
+- Log in at [http://127.0.0.1:6189/](http://127.0.0.1:6189/) with `BURGONET_ADMIN_SECRET`, and create a token.
+- The models are in `docker/conf.yml`. [Reload it](configuration.md#reload) after a change with `docker compose kill -s HUP gateway`. After a change of `.env`, use `docker compose up -d`.
+- The tokens, usage and audit are in the volume `data`.
+- The ports are only open to this machine. To open them to others, use a reverse proxy with https.
+- Inside a container, `127.0.0.1` is the container itself. To use Ollama on the same machine with Docker Desktop: `http://host.docker.internal:11434/api/chat`.
+
 ## Installation
 
 1. **Download:** Download the appropriate binary for your operating system from the [releases page](https://github.com/burgonet-eu/gateway/releases).
