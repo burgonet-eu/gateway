@@ -2,7 +2,7 @@
 
 ## License
 
-Burgonet is provided under the [Commons Clause License Condition v1.0](LICENSE) which allows free non-production use.
+Burgonet is provided under the [Commons Clause License Condition v1.0](https://github.com/burgonet-eu/gateway/blob/main/LICENSE) which allows free non-production use.
 
 The license includes these key terms:
 

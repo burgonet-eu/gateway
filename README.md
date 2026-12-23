@@ -42,7 +42,7 @@ Need another feature? Don't hesitate to [send an email](mailto:sebastien.campion
 
 ## Documentation 
 
-The complete documentation is available at [https://burgonet.eu/](https://burgonet.eu/)
+The complete documentation is available at [https://burgonet-eu.github.io/gateway/](https://burgonet-eu.github.io/gateway/)
 
 ## Quickstart 
 
