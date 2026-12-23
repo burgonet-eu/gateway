@@ -59,14 +59,14 @@ Then set `content: none` again, and delete the audit of these tests if nobody ne
 `compose.yml` uses its published image.
 
 - [ ] Tag `v0.6.0` on `main`, and wait for the CI, which publishes the images
-- [ ] The package is public: `docker logout ghcr.io`, then `docker pull --platform linux/amd64 ghcr.io/burgonet-eu/piiserver:v0.6.0`
+- [ ] The package is public, for both processors: `docker logout ghcr.io`, then `docker buildx imagetools inspect ghcr.io/burgonet-eu/piiserver:latest` shows `linux/amd64` and `linux/arm64`
 - [ ] On a machine with an NVIDIA GPU: `latest-gpu` starts and uses the GPU
 
-The images of piiserver are only published for x86 (`amd64`). On an ARM machine, such as a Mac with an Apple processor, build it from the sources as above.
+The image `latest-gpu` is only published for x86 (`amd64`).
 
 ## 3. Gateway
 
 - [ ] Tag `v0.9.0` on `main`, and wait for the *Release* workflow
 - [ ] The GitHub release has the text of the changelog and the binaries for Linux x86, Linux ARM and macOS
 - [ ] Make the package `gateway` public in its settings on GitHub: the first publication may be private
-- [ ] On an x86 machine without any local image, follow [docs/getting-started.md](docs/getting-started.md#docker) from the start, and send a request
+- [ ] On an x86 machine and on an ARM one, such as a Mac with an Apple processor, without any local image, follow [docs/getting-started.md](docs/getting-started.md#docker) from the start, and send a request
