@@ -13,7 +13,7 @@ use crate::anonymize::{Outcome, Policy, has_token_ids};
 use crate::audit::{self, Audit, Content, Record};
 use crate::auth::is_trusted_peer;
 use crate::config::{ContentMode, ModelConfig, ServerConf, split_list};
-use crate::convert::request_to_provider;
+use crate::convert::{request_to_provider, responses};
 use crate::cost::Amount;
 use crate::groups::Consumer;
 use crate::model_access::{check_requested_models, is_model_allowed};
@@ -171,6 +171,8 @@ pub struct GatewayContext {
     pub anonymized: bool,
     keep_response: bool,
     pub tally: Tally,
+    /// The client expects the format of the Responses API.
+    pub responses: Option<responses::Echo>,
     /// Set for the requests to the MCP servers.
     pub mcp: Option<mcp::Trace>,
 }
@@ -191,6 +193,7 @@ impl GatewayContext {
             anonymized: false,
             keep_response: gateway.audit.wants_content(),
             tally: Tally::default(),
+            responses: None,
             mcp: None,
             gateway,
         }
@@ -320,7 +323,7 @@ impl BurgonetGateway {
                 let request = session.req_header();
                 let path = request.uri.path().to_owned();
                 let embeddings = match (request.method.as_str(), path.as_str()) {
-                    ("POST", "/v1/chat/completions") => false,
+                    ("POST", "/v1/chat/completions" | "/v1/responses") => false,
                     ("POST", "/v1/embeddings") => true,
                     ("GET", "/v1/models") => {
                         return Ok(self.respond_models(session, &consumer).await?);
@@ -350,7 +353,28 @@ impl BurgonetGateway {
                 (model, json)
             }
         };
-        let body = ctx.request_body.clone();
+        let is_responses = location.is_none() && session.req_header().uri.path() == "/v1/responses";
+        let (json, body) = if is_responses {
+            // Checked and sent as a chat completion.
+            let max_tokens = match provider(model)? {
+                Some(Provider::DeepSeek) => "max_tokens",
+                _ => "max_completion_tokens",
+            };
+            let converted = responses::request_to_chat(&json, max_tokens);
+            if converted.is_err()
+                && (self.anonymizers.contains_key(&model.location)
+                    || !model.pii_protection_url.is_empty())
+            {
+                // Not checked: must not be found in the audit.
+                ctx.request_body = Bytes::new();
+            }
+            let (json, echo) = converted.map_err(Refusal::from)?;
+            ctx.responses = Some(echo);
+            let body = Bytes::from(json.to_string());
+            (json, body)
+        } else {
+            (json, ctx.request_body.clone())
+        };
         let outgoing = self.prepare(api, model, &consumer, &body, &json).await;
         if outgoing.is_err() && self.anonymizers.contains_key(&model.location) {
             // Not anonymized: must not be found in the audit.

@@ -11,6 +11,8 @@
 //!   only take back signed reasoning, and clients return it without knowing
 //! - the fields that only identify the end user, for Gemini and Ollama
 
+pub mod responses;
+
 use crate::streaming::{
     Decoder, Frame, Framing, Provider, Rewriter, Tally, TextFilter, Usage, UsageMeter,
 };

@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.9.0] - Unreleased
+
+✨ New Features
+- `POST /v1/responses` in the unified API: the clients of the Responses API of OpenAI, such as Codex, can use the models of all the providers, with streaming and function calls, and the same rights, quotas, protections and audit as chat completions. Nothing is stored by the gateway, and the tools hosted by OpenAI are refused. See [docs/api-reference.md](docs/api-reference.md#responses-api)
+
 ## [0.8.0] - Unreleased
 
 ⚠️ Upgrade notes

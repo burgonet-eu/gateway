@@ -61,5 +61,5 @@ sequenceDiagram
 
 `src/mcp/` has what the MCP servers need: rights, definitions, sessions, `accounts/` (OAuth client, encryption of the tokens, protected requests), rules on the arguments, checks of the contents.
 
-`streaming.rs` reads the usage and the text of each provider, `convert.rs` converts from and to the format of OpenAI.
+`streaming.rs` reads the usage and the text of each provider, `convert.rs` converts from and to the format of OpenAI, and `convert/responses.rs` from and to its Responses API.
 
