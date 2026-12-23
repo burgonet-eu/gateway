@@ -11,10 +11,10 @@ Provider  Write to [EMAIL_1]                              → I have written to 
 User                                                      ← I have written to marie.martin@example.org.
 ```
 
-The detection is done by [piiserver](https://github.com/burgonet-eu/piiserver), that you host: `anonymization` needs its version 0.3 or later. Check the licence of its default model, which excludes commercial use.
+The detection is done by [piiserver](https://github.com/burgonet-eu/piiserver), that you host: `anonymization` needs its version 0.3 or later. Prefer its version 0.5 or later: its default model finds much more personal data, and its licence allows commercial use, unlike the one of the previous versions.
 
 !!! warning "This is not a guarantee of anonymity"
-    The detection is statistical: **some personal data will reach the provider**. For example, the default model finds the card number in "My card is 4111 1111 1111 1111 and my name is Marie Martin", but not the name. A person can also be recognised from the rest of the text.
+    The detection is statistical: **some personal data will reach the provider**. For example, the default model of piiserver 0.5 masks 35 of 40 full names in a small test, and doesn't recognise the date of birth in "Je suis né le 12 mars 1980". A person can also be recognised from the rest of the text.
 
     This reduces the exposure of personal data. Under the GDPR, it is at best a *pseudonymisation*: what is sent is still personal data, and the provider is still a processor that needs a contract and a legal basis.
 
@@ -24,7 +24,7 @@ The detection is done by [piiserver](https://github.com/burgonet-eu/piiserver), 
     pii_protection_url: "http://127.0.0.1:8001/check-pii-base64"
 ```
 
-A request where piiserver finds PII, of any type, is refused with a 403. **What it misses is sent to the provider**, in particular many names. Use its version 0.4 or later: with the previous ones, many email addresses are missed too, such as those of companies.
+A request where piiserver finds PII, of any type, is refused with a 403. **What it misses is sent to the provider**, such as some names and dates of birth. Use its version 0.5 or later: the previous ones miss most names. It also refuses the requests that mention a city or a country, which are a type of PII: to let them through, use `PII_LABELS` in piiserver, or `anonymization` below.
 
 ## Anonymize
 
@@ -49,9 +49,9 @@ A request where piiserver finds PII, of any type, is refused with a 403. **What 
 | `instruction`     | `true`      | [Tell the model](#instruction-to-the-model) to keep the placeholders |
 | `timeout_seconds` | `120`       | Time limit for the analysis of a request |
 
-The types are listed by `curl http://127.0.0.1:8001/labels`. The default model knows `ACCOUNTNUM`, `BUILDINGNUM`, `CITY`, `CREDITCARDNUMBER`, `DATEOFBIRTH`, `DRIVERLICENSENUM`, `EMAIL`, `GIVENNAME`, `IDCARDNUM`, `PASSWORD`, `SOCIALNUM`, `STREET`, `SURNAME`, `TAXNUM`, `TELEPHONENUM`, `USERNAME` and `ZIPCODE`. It may give the wrong one: a card number alone is sometimes an `ACCOUNTNUM`. To block a type, consider blocking those that look like it.
+The types are listed by `curl http://127.0.0.1:8001/labels`. The default model of piiserver 0.5 knows `ACCOUNTNUM`, `ADDRESS`, `CITY` (and countries), `CREDITCARDNUMBER`, `DATEOFBIRTH`, `EMAIL`, `IDCARDNUM`, `NAME`, `PASSWORD`, `TELEPHONENUM` and `USERNAME`. More can be enabled with its `PII_LABELS` setting, such as `HEALTHDATA` or `IPADDRESS`. It may give the wrong one. To block a type, consider blocking those that look like it.
 
-The gateway doesn't start if the configuration is wrong, including an unknown type. If piiserver doesn't answer yet at this time, the types are checked by the first request. Restart the gateway after changing the model of piiserver.
+The gateway doesn't start if the configuration is wrong, including an unknown type. **When you update piiserver to 0.5**, replace at the same time the types that no longer exist: `GIVENNAME` and `SURNAME` by `NAME`, `STREET`, `BUILDINGNUM` and `ZIPCODE` by `ADDRESS`, `SOCIALNUM`, `TAXNUM` and `DRIVERLICENSENUM` by `IDCARDNUM`. If piiserver doesn't answer yet at this time, the types are checked by the first request. Restart the gateway after changing the model of piiserver.
 
 ### Refused requests
 
@@ -110,7 +110,7 @@ When something was replaced, this is added to the system prompt, because a model
 
 ### Limits
 
-- The answer may suffer: the model can't tell the gender of `[GIVENNAME_1]`, the country of `[TELEPHONENUM_1]` or the domain of `[EMAIL_1]`, nor count the letters of a name.
+- The answer may suffer: the model can't tell the gender of `[NAME_1]`, the country of `[TELEPHONENUM_1]` or the domain of `[EMAIL_1]`, nor count the letters of a name.
 - A placeholder that the model translates, cuts or rewrites (`EMAIL 1`) is not restored.
 - Tools run by the provider (web search, code execution, remote MCP servers) receive placeholders.
 - Values in a text are not found if they are encoded: base64, URL encoding (`jean%40example.org`), JSON escapes in a text which is not entirely JSON.

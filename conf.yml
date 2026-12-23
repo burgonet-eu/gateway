@@ -155,13 +155,13 @@ models:
     proxy_pass: "https://api.openai.com/v1/chat/completions"
     api_key: "$OPENAI_API_KEY"
     # Replaces the personal data by placeholders, and restores it in the responses.
-    # Requires piiserver 0.3, see docs/pii-protection.md
+    # Requires piiserver 0.3, 0.5 is better, see docs/pii-protection.md
     #anonymization:
     #  url: "http://127.0.0.1:8001"
     #  default: anonymize      # block, anonymize or allow
     #  types:
     #    CREDITCARDNUMBER: block
-    #    ACCOUNTNUM: block     # card numbers are sometimes taken for these
+    #    PASSWORD: block
     #    CITY: allow
     # model_name of the models to try in turn if this one is unreachable, too slow,
     # or answers with a 429 or 5xx
