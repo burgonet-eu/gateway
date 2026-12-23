@@ -8,6 +8,8 @@ Served on `host:port` (default: `127.0.0.1:6191`), compatible with the SDKs of O
 |---------|---|
 | `GET /v1/models` | Models that the user can use |
 | `POST /v1/chat/completions` | [Chat completion](https://platform.openai.com/docs/api-reference/chat/create), streamed with `"stream": true` |
+| `POST /v1/responses` | [Responses API](#responses-api), streamed with `"stream": true` |
+| `POST /v1/embeddings` | [Embeddings](configuration.md#embeddings), for the providers compatible with OpenAI |
 
 ```bash
 curl http://localhost:6191/v1/chat/completions \
@@ -15,7 +17,7 @@ curl http://localhost:6191/v1/chat/completions \
   -d '{"model": "claude-haiku-5-5", "stream": true, "messages": [{"role": "user", "content": "Bonjour"}]}'
 ```
 
-Requests are converted for Anthropic, Gemini and Ollama: messages, images, tools, structured outputs and sampling parameters. A parameter without equivalent is refused with a 400 rather than ignored, except `user` and `safety_identifier`, which only identify the end user.
+Chat completions are converted for Anthropic, Gemini and Ollama: messages, images, tools, structured outputs and sampling parameters. A parameter without equivalent is refused with a 400 rather than ignored, except `user` and `safety_identifier`, which only identify the end user.
 
 The `X-Burgonet-Model` header of the response names the model that answered, which can be a [fallback](configuration.md#fallback).
 
@@ -26,7 +28,7 @@ Errors have the format of OpenAI, `{"error": {"message", "type", "param", "code"
 | 400 | `invalid_body`, `missing_required_parameter` | |
 | 401 | `invalid_api_key` | Unknown or expired token |
 | 403 | `model_not_allowed`, `content_not_allowed`, `pii_found` | |
-| 404 | `model_not_found` | Unknown model, or excluded for the groups of the user |
+| 404 | `model_not_found` | Unknown model, excluded for the groups of the user, or made for another endpoint |
 | 429 | `rate_limit_exceeded` | See the `X-Rate-Limit-*` headers |
 | 429 | `insufficient_quota` | Tokens (`X-Token-Limit-*`) or cost (`X-Cost-Limit-*`) |
 | 413 | `request_too_large` | More than 128 MB |
@@ -35,6 +37,30 @@ Errors have the format of OpenAI, `{"error": {"message", "type", "param", "code"
 Errors of the providers keep their status and message. An error during a stream is sent as a last event, `data: {"error": ...}`, without `data: [DONE]`.
 
 On the other locations, the errors of the gateway have the same statuses with an empty body, except for an excluded group, which is a 401.
+
+### Responses API
+
+`POST /v1/responses` accepts the requests of the [Responses API](https://platform.openai.com/docs/api-reference/responses/create) for all the models of `/v1/chat/completions`, whatever their provider. They are converted to chat completions, then checked, counted and audited as such: the audit has the converted request.
+
+- **Nothing is stored**: the client sends the whole conversation in `input`. `previous_response_id`, `conversation`, `prompt`, references to items and `"store": true` are refused with a 400, and so is `background`.
+- Only the functions defined by the client are available, including in namespaces. The tools hosted by OpenAI (web search, file search, code interpreter, remote MCP servers...) and the custom tools are refused.
+- The reasoning of a model is returned if its provider gives it in clear. The encrypted reasoning of OpenAI is not available: its models don't find their previous reasoning from one call to the next.
+- `prompt_cache_key`, `client_metadata` and `reasoning.summary` are accepted, but not sent to the provider.
+- In a stream, the items are declared complete at the end of the response, all together.
+
+Configuration of Codex, in `~/.codex/config.toml`:
+
+```toml
+model = "claude-haiku-5-5"
+model_provider = "burgonet"
+web_search = "disabled"          # hosted by OpenAI
+
+[model_providers.burgonet]
+name = "Burgonet"
+base_url = "http://127.0.0.1:6191/v1"
+env_key = "BURGONET_TOKEN"       # variable that contains your token
+wire_api = "responses"
+```
 
 ## Admin API
 

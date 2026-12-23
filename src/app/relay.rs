@@ -7,6 +7,7 @@
 use super::gateway::{GatewayContext, Outgoing};
 use super::reply::{Api, Failure, Refusal, insert_cors_headers, send};
 use super::upstream::{self, Response};
+use crate::convert::responses::{self, Events};
 use crate::convert::{ResponseStream, error_from_provider, response_from_provider};
 use crate::streaming::{Framing, Provider, Usage, UsageMeter};
 use bytes::Bytes;
@@ -135,6 +136,7 @@ async fn relay_stream(
     }
     // Asks nginx not to hold the chunks back.
     header.insert_header("X-Accel-Buffering", "no")?;
+    let mut events = ctx.responses.take().map(Events::new);
     let mut body = Body::new(&response.header);
     session.write_response_header(Box::new(header), false).await?;
     loop {
@@ -153,8 +155,13 @@ async fn relay_stream(
             Ok(None) => (None, Ok(true)),
             Err(e) => (None, Err(e)),
         };
-        let out = stream.push(chunk, !matches!(end, Ok(false)));
+        let is_end = !matches!(end, Ok(false));
+        let out = stream.push(chunk, is_end);
         ctx.tally = stream.tally();
+        let out = match &mut events {
+            Some(events) => out.and_then(|out| events.push(out, is_end)),
+            None => out,
+        };
         let out = out.map_err(|e| Error::explain(ErrorType::InvalidHTTPHeader, e.to_string()))?;
         if let Some(out) = out.filter(|out| !out.is_empty()) {
             session.write_response_body(Some(out), false).await?;
@@ -197,7 +204,10 @@ async fn relay_whole(
             Err(e) => break Err(e),
         }
     };
-    ctx.audit_response(&body);
+    // Vectors can't be read, and can reveal the texts.
+    if !(status.is_success() && outgoing.model.is_embeddings()) {
+        ctx.audit_response(&body);
+    }
     let provider = outgoing.provider;
     if status.is_success() {
         if let Some(provider) = provider {
@@ -219,7 +229,16 @@ async fn relay_whole(
 
     let anonymized = outgoing.anonymized.as_ref().filter(|found| !found.is_empty());
     let body = match provider {
-        Some(provider) if status.is_success() => complete(ctx, api, provider, outgoing, body)?,
+        Some(provider) if status.is_success() => {
+            let body = complete(ctx, api, provider, outgoing, body)?;
+            match ctx.responses.take() {
+                Some(echo) => {
+                    let chat = serde_json::from_slice(&body).map_err(Refusal::internal)?;
+                    responses::response_from_chat(chat, echo).to_string().into()
+                }
+                None => body,
+            }
+        }
         Some(provider) if api == Api::OpenAi => {
             // Redirections are not followed.
             if status.as_u16() < 400 {

@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.9.0] - 2026-12-23
+
+✨ New Features
+- `POST /v1/responses` in the unified API: the clients of the Responses API of OpenAI, such as Codex, can use the models of all the providers, with streaming and function calls, and the same rights, quotas, protections and audit as chat completions. Nothing is stored by the gateway, and the tools hosted by OpenAI are refused. See [docs/api-reference.md](docs/api-reference.md#responses-api)
+
+## [0.8.0] - 2026-12-23
+
+⚠️ Upgrade notes
+- **SIGHUP now reloads the configuration** instead of stopping the gateway. Use SIGTERM or SIGINT to stop it.
+- A location whose `proxy_pass` ends with `/embeddings` can't have `fallback_models`: the vectors of different models can't be compared. The gateway refuses to start with one.
+- Prompts given as token ids are refused with a 403 by the locations with `blacklist_words` or `pii_protection_url`, which could not check them.
+
+✨ New Features
+- Docker image, and [compose.yml](compose.yml) to start the gateway with the detection of personal data. See [docs/getting-started.md](docs/getting-started.md#docker)
+- `POST /v1/embeddings` in the unified API, for the providers compatible with OpenAI, with the same rights, quotas, prices, protections and audit as the other requests. The vectors are not stored in the audit. See [docs/configuration.md](docs/configuration.md#embeddings)
+- The models, quotas and trusted headers can be changed without a restart, and without interrupting the requests in progress. See [docs/configuration.md](docs/configuration.md#reload)
+
 ## [0.7.0] - 2026-12-22
 
 ⚠️ Upgrade notes

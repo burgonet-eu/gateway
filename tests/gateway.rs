@@ -167,6 +167,12 @@ fn mock_response(path: &str, headers: &[String], body: &[u8]) -> (u16, &'static 
                 "done": true, "done_reason": "stop", "prompt_eval_count": 3, "eval_count": 5});
             (200, "", response.to_string().into_bytes())
         }
+        "/v1/embeddings" => {
+            let data = json!([{"object": "embedding", "index": 0, "embedding": [0.1, -0.25]}]);
+            let usage = json!({"prompt_tokens": 4, "total_tokens": 4});
+            let response = json!({"object": "list", "data": data, "usage": usage});
+            (200, "", response.to_string().into_bytes())
+        }
         "/invalid" => {
             (400, "", br#"{"error":{"type":"invalid_request_error","message":"Bad"}}"#.to_vec())
         }
@@ -467,6 +473,13 @@ impl Gateway {
                     "proxy_pass": provider_url("broken"), "fallback_models": "anonymous-claude"})),
                 model("anonymous-down", json!({
                     "anonymization": anonymization("http://127.0.0.1:1".to_owned())})),
+                model("embed", json!({"proxy_pass": provider_url("v1/embeddings")})),
+                model("embed-guarded", json!({
+                    "proxy_pass": provider_url("v1/embeddings"), "blacklist_words": "mycorp"})),
+                model("embed-anonymous", json!({
+                    "proxy_pass": provider_url("v1/embeddings"), "anonymization": anonymous()})),
+                model("chat-to-embed", json!({
+                    "proxy_pass": provider_url("broken"), "fallback_models": "embed"})),
                 model("echo", json!({
                     "parser": "echo",
                     "proxy_pass": format!("http://127.0.0.1:{echo_port}/echo")})),
@@ -1163,7 +1176,7 @@ fn unified_api_errors() {
     check(post(url, "[]"), 400, json!("invalid_body"));
     check(post(url, "{}"), 400, json!("missing_required_parameter"));
     check(post(url, r#"{"model": "no-it", "model": "openai"}"#), 400, json!("invalid_body"));
-    check(post("/v1/embeddings", "{}"), 404, json!("unknown_url"));
+    check(post("/v1/images/generations", "{}"), 404, json!("unknown_url"));
     // These have no messages.
     for model in ["unknown", "echo", "llamacpp", "/openai"] {
         check(gateway.unified(model, json!({})), 404, json!("model_not_found"));
@@ -1528,4 +1541,188 @@ fn requests_are_audited() {
     assert_eq!((record.get("request"), record.get("response")), (None, None));
     assert!(record["request_bytes"].as_u64() > Some(0));
     assert!(!gateway.log().contains("Bonjour"));
+}
+
+#[test]
+fn embeddings() {
+    let gateway = with_audit("full");
+    let embed = |model: &str, input: Value| {
+        let request = gateway.request("/v1/embeddings").bearer_auth("your_token_here");
+        request.json(&json!({"model": model, "input": input})).send().unwrap()
+    };
+    let received = || gateway.provider.take("/v1/embeddings");
+
+    let response = embed("embed", json!(["Bonjour", "Hi"]));
+    assert_eq!(response.status(), 200);
+    let response: Value = response.json().unwrap();
+    assert_eq!(response["data"][0]["embedding"], json!([0.1, -0.25]));
+    let request = &received()[0];
+    assert_eq!(request.body, json!({"model": "embed", "input": ["Bonjour", "Hi"]}));
+    assert!(request.headers.contains("authorization: bearer provider-secret"));
+    // Token ids are accepted if there is nothing to check.
+    assert_eq!(embed("embed", json!([[1, 2]])).status(), 200);
+    let record = &gateway.audit("model=embed", 2)[0];
+    assert_eq!((&record["input_tokens"], &record["output_tokens"]), (&json!(4), &json!(0)));
+    assert!(record.to_string().contains("Bonjour"), "{record}");
+    assert!(!record.to_string().contains("-0.25"), "{record}");
+
+    received();
+    for input in [json!("At MyCorp"), json!([1, 2]), json!([[1, 2]])] {
+        assert_eq!(embed("embed-guarded", input).status(), 403);
+    }
+    assert_eq!(embed("embed-anonymous", json!([1, 2])).status(), 403);
+    assert_eq!(embed("embed-anonymous", json!("4111 1111")).status(), 403);
+    assert!(received().is_empty());
+    assert_eq!(embed("embed-anonymous", json!(["M. Peeters"])).status(), 200);
+    assert_eq!(received()[0].body["input"], json!(["M. [SURNAME_1]"]));
+    // The same checks apply on the location.
+    let native = gateway.request("/embed-guarded").bearer_auth("your_token_here");
+    assert_eq!(native.json(&json!({"input": [1, 2]})).send().unwrap().status(), 403);
+
+    // Each endpoint only has its own models, which can't replace each other.
+    assert_eq!(embed("openai", json!("Hi")).status(), 404);
+    assert_eq!(gateway.unified("embed", json!({})).status(), 404);
+    assert_eq!(gateway.unified("chat-to-embed", json!({})).status(), 503);
+    assert_eq!(gateway.chat("/chat-to-embed", "Hi").status(), 503);
+    assert!(received().is_empty());
+}
+
+#[test]
+fn configuration_is_reloaded() {
+    let gateway = Gateway::start();
+    let path = gateway.dir.path().join("conf.yml");
+    let mut conf: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let reload = |content: &str, expected: &str| {
+        let before = gateway.log().len();
+        std::fs::write(&path, content).unwrap();
+        let pid = gateway.process.id().to_string();
+        assert!(Command::new("kill").args(["-HUP", &pid]).status().unwrap().success());
+        let start = Instant::now();
+        while !gateway.log()[before..].contains(expected) {
+            assert!(start.elapsed() < Duration::from_secs(5), "{expected}: {}", gateway.log());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+
+    std::thread::scope(|scope| {
+        // Answered with the previous configuration, in which it has no blacklist.
+        let slow = scope.spawn(|| gateway.chat("/slow", "secret").status());
+        while gateway.provider.requests.lock().unwrap().iter().all(|r| r.path != "/slow") {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let models = conf["models"].as_array_mut().unwrap();
+        let mut added = models[0].clone();
+        added["location"] = json!("/added");
+        added["model_name"] = json!("added");
+        models.push(added);
+        models.retain(|model| model["location"] != "/gzip");
+        for model in models.iter_mut().filter(|model| model["location"] == "/slow") {
+            model["blacklist_words"] = json!("secret");
+        }
+        conf["trust_header_authentication"] = json!(["X-User"]);
+        conf["port"] = json!(1);
+        assert_eq!(gateway.chat("/added", "Hi").status(), 404);
+        reload(&conf.to_string(), "Restart to apply the changes of: port");
+        assert_eq!(slow.join().unwrap(), 200);
+    });
+    assert_eq!(gateway.chat("/added", "Hi").status(), 200);
+    assert_eq!(gateway.chat("/gzip", "Hi").status(), 404);
+    assert_eq!(gateway.chat("/slow", "secret").status(), 403);
+    let by = |header: &str| gateway.request("/openai").header(header, "bob").body("{}").send();
+    assert_eq!(by("X-User").unwrap().status(), 200);
+    assert_eq!(by("X-Forwarded-Email").unwrap().status(), 401);
+
+    // A wrong configuration changes nothing.
+    for wrong in [
+        "models: [",
+        r#"{"models": [{"location": "/m", "model_name": "m",
+        "proxy_pass": "http://a.eu", "fallback_models": "unknown"}]}"#,
+    ] {
+        reload(wrong, "Configuration not reloaded");
+        assert_eq!(gateway.chat("/added", "Hi").status(), 200);
+    }
+    assert!(!gateway.log().contains("panicked"));
+}
+
+/// Payloads of the events of the Responses API, whose names are checked.
+fn response_events(stream: &str) -> Vec<Value> {
+    let events = stream.split_terminator("\n\n").filter(|event| !event.starts_with(':'));
+    let events = events.map(|event| {
+        let (name, data) = event.split_once('\n').unwrap();
+        let data: Value = serde_json::from_str(data.strip_prefix("data: ").unwrap()).unwrap();
+        assert_eq!(name.strip_prefix("event: ").unwrap(), data["type"]);
+        data
+    });
+    events.collect()
+}
+
+#[test]
+fn responses_api() {
+    let gateway = with_audit("full");
+    let respond = |body: Value| {
+        let request = gateway.request("/v1/responses").bearer_auth("your_token_here");
+        request.json(&body).send().unwrap()
+    };
+    for (model, answer, (input, output)) in [
+        ("openai", "Héllo 👋 wörld", (19, 10)),
+        ("anthropic", "Okay, let's check ☀️:", (600, 89)),
+        ("gemini", "Let me chéck 🌍", (8, 43)),
+        ("ollama", "Let me chéck 🌍", (26, 28)),
+    ] {
+        let response = respond(json!({"model": model, "input": "Hi", "instructions": "Brief"}));
+        assert_eq!(response.status(), 200, "{model}");
+        let response: Value = response.json().unwrap();
+        let message =
+            response["output"].as_array().unwrap().iter().find(|i| i["type"] == "message");
+        assert_eq!(message.unwrap()["content"][0]["text"], "Hello", "{model}");
+        assert_eq!(
+            (&response["object"], &response["status"]),
+            (&json!("response"), &json!("completed"))
+        );
+
+        let stream = respond(json!({"model": model, "input": "Hi", "stream": true}));
+        assert_eq!(stream.headers()["content-type"], "text/event-stream");
+        let events = response_events(&stream.text().unwrap());
+        assert_eq!(events[0]["type"], "response.created", "{model}");
+        let deltas = events.iter().filter(|e| e["type"] == "response.output_text.delta");
+        let text: String = deltas.map(|event| event["delta"].as_str().unwrap()).collect();
+        assert_eq!(text, answer, "{model}");
+        let last = events.last().unwrap();
+        assert_eq!(last["type"], "response.completed", "{model}");
+        assert_eq!(last["response"]["usage"]["input_tokens"], input, "{model}");
+        assert_eq!(last["response"]["usage"]["output_tokens"], output, "{model}");
+    }
+
+    // Same checks, and the values are restored.
+    let ask = |model: &str, text: &str, stream: bool| {
+        respond(json!({"model": model, "input": text, "stream": stream}))
+    };
+    gateway.provider.take("/");
+    let response: Value = ask("anonymous", "M. Peeters", false).json().unwrap();
+    assert_eq!(response["output"][0]["content"][0]["text"], "Re: M. Peeters");
+    let events = response_events(&ask("anonymous", "M. Peeters", true).text().unwrap());
+    let last = &events.last().unwrap()["response"];
+    assert_eq!(last["output"][0]["content"][0]["text"], "M. Peeters");
+    for received in gateway.provider.take("/parrot") {
+        assert_eq!(received.body["messages"][0]["content"], "M. [SURNAME_1]");
+    }
+    assert_eq!(ask("anonymous", "4111 1111", false).status(), 403);
+    assert_eq!(ask("no-pii", "At MyCorp", false).status(), 403);
+    assert_eq!(ask("no-pii", "I am Dusse", false).status(), 403);
+    assert_eq!(ask("finance-only", "Hi", false).status(), 404);
+    assert!(gateway.provider.take("/parrot").is_empty());
+
+    // Refused before the checks: not kept.
+    let refused = respond(json!({"model": "anonymous", "input": "M. Peeters", "store": true}));
+    assert_eq!(refused.status(), 400);
+    let error = refused.json::<Value>().unwrap()["error"].take();
+    assert_eq!(error["param"], "store");
+    let records = gateway.audit("model=anonymous", 4);
+    assert!(!json!(records).to_string().contains("Peeters"), "{records:?}");
+
+    let failed = ask("error", "Hi", false);
+    assert_eq!(failed.status(), 429);
+    assert_eq!(failed.json::<Value>().unwrap()["error"]["message"], "provider overloaded");
+    let fallback = ask("fallback-status", "Hi", false);
+    assert_eq!(fallback.headers()["x-burgonet-model"], "no-pii");
 }

@@ -1,0 +1,33 @@
+# The gateway, with the detection of personal data. See docs/getting-started.md
+services:
+  gateway:
+    image: ghcr.io/burgonet-eu/gateway
+    build: .
+    env_file: .env
+    ports:
+      # Only from this machine. Use a reverse proxy with https to open them to others.
+      - "127.0.0.1:6189:6189" # Admin
+      - "127.0.0.1:6190:6190" # Chat
+      - "127.0.0.1:6191:6191" # Gateway
+    volumes:
+      # The directory: some editors replace the file, which would stay the old one here.
+      - ./docker:/etc/burgonet:ro
+      - data:/data
+    networks: [default, pii]
+    depends_on:
+      piiserver:
+        condition: service_healthy
+    restart: unless-stopped
+
+  piiserver:
+    image: ghcr.io/burgonet-eu/piiserver
+    networks: [pii]
+    restart: unless-stopped
+
+networks:
+  # The personal data can't leave through piiserver.
+  pii:
+    internal: true
+
+volumes:
+  data:

@@ -9,11 +9,11 @@ use super::mcp::{self, Mcp};
 use super::relay;
 use super::reply::{Api, Failure, Refusal, insert_cors_headers, send};
 use super::upstream::{self, Response};
-use crate::anonymize::{Outcome, Policy};
+use crate::anonymize::{Outcome, Policy, has_token_ids};
 use crate::audit::{self, Audit, Content, Record};
 use crate::auth::is_trusted_peer;
 use crate::config::{ContentMode, ModelConfig, ServerConf, split_list};
-use crate::convert::request_to_provider;
+use crate::convert::{request_to_provider, responses};
 use crate::cost::Amount;
 use crate::groups::Consumer;
 use crate::model_access::{check_requested_models, is_model_allowed};
@@ -23,7 +23,6 @@ use crate::streaming::{Provider, Tally, estimate_input_tokens, request_usage};
 use crate::token_limit::{add_usage, check_usage_limits};
 use crate::tokens;
 use anyhow::{Context, anyhow};
-use async_trait::async_trait;
 use bytes::Bytes;
 use http::{Method, header};
 use log::{error, info, warn};
@@ -62,10 +61,12 @@ fn provider(model: &ModelConfig) -> anyhow::Result<Option<Provider>> {
 }
 
 /// Whether the unified API gives access to a model. The /completion endpoint of
-/// llama.cpp has no messages.
+/// llama.cpp has no messages. Embeddings are not converted.
 fn is_unified(model: &ModelConfig) -> bool {
-    Provider::from_parser(&model.parser).is_some_and(|p| p != Provider::LlamaCpp)
-        && is_model_allowed(model, &model.model_name)
+    Provider::from_parser(&model.parser).is_some_and(|provider| match model.is_embeddings() {
+        true => provider.speaks_openai(),
+        false => provider != Provider::LlamaCpp,
+    }) && is_model_allowed(model, &model.model_name)
 }
 
 /// Whether two locations understand the same requests. The streaming mode of
@@ -78,7 +79,7 @@ fn have_same_format(a: &ModelConfig, b: &ModelConfig) -> bool {
             provider == Provider::Gemini && model.proxy_pass.contains(":streamGenerateContent");
         Some((provider, streams))
     };
-    format(a).is_some() && format(a) == format(b)
+    format(a).is_some() && format(a) == format(b) && !a.is_embeddings() && !b.is_embeddings()
 }
 
 /// Body of a request, which is empty or a JSON object.
@@ -114,6 +115,28 @@ pub async fn read_body(session: &mut Session, max: usize) -> Result<Bytes, Failu
     Ok(body.into())
 }
 
+/// Checks the anonymization of each location, by asking the PII services.
+pub fn anonymizers(conf: &ServerConf) -> anyhow::Result<HashMap<String, Policy>> {
+    let mut anonymizers = HashMap::new();
+    for model in &conf.models {
+        let Some(anonymization) = &model.anonymization else { continue };
+        let policy = Policy::new(anonymization.clone())
+            .and_then(|policy| policy.check_service().map(|()| policy))
+            .with_context(|| format!("Location {}", model.location))?;
+        anonymizers.insert(model.location.clone(), policy);
+        for name in split_list(&model.fallback_models) {
+            if conf.models.iter().any(|m| m.model_name == name && m.anonymization.is_none()) {
+                warn!(
+                    "⚠️ {} anonymizes its requests, but not its fallback model {name} ⚠️",
+                    model.location
+                );
+            }
+        }
+    }
+    Ok(anonymizers)
+}
+
+/// State of the service with one version of its configuration.
 pub struct BurgonetGateway {
     pub req_metric: prometheus::IntCounter,
     pub input_tokens: prometheus::IntCounter,
@@ -124,10 +147,12 @@ pub struct BurgonetGateway {
     /// By location
     pub anonymizers: HashMap<String, Policy>,
     pub mcp: Arc<Mcp>,
-    pub connector: Connector,
+    pub connector: Arc<Connector>,
 }
 
 pub struct GatewayContext {
+    /// Does not change if the configuration is reloaded during the request.
+    pub gateway: Arc<BurgonetGateway>,
     pub request_id: Uuid,
     time: chrono::DateTime<chrono::Utc>,
     start: Instant,
@@ -146,11 +171,34 @@ pub struct GatewayContext {
     pub anonymized: bool,
     keep_response: bool,
     pub tally: Tally,
+    /// The client expects the format of the Responses API.
+    pub responses: Option<responses::Echo>,
     /// Set for the requests to the MCP servers.
     pub mcp: Option<mcp::Trace>,
 }
 
 impl GatewayContext {
+    pub fn new(gateway: Arc<BurgonetGateway>) -> Self {
+        Self {
+            request_id: Uuid::new_v4(),
+            time: chrono::Utc::now(),
+            start: Instant::now(),
+            consumer: None,
+            model: None,
+            requested_model: None,
+            refusal: None,
+            detail: None,
+            request_body: Bytes::new(),
+            response_body: Vec::new(),
+            anonymized: false,
+            keep_response: gateway.audit.wants_content(),
+            tally: Tally::default(),
+            responses: None,
+            mcp: None,
+            gateway,
+        }
+    }
+
     pub fn mcp_trace(&mut self) -> &mut mcp::Trace {
         self.mcp.get_or_insert_default()
     }
@@ -178,6 +226,21 @@ pub struct Outgoing<'a> {
 }
 
 impl BurgonetGateway {
+    /// Same service, with the settings that a reload can change.
+    pub fn with_conf(&self, conf: ServerConf) -> anyhow::Result<Self> {
+        Ok(Self {
+            req_metric: self.req_metric.clone(),
+            input_tokens: self.input_tokens.clone(),
+            output_tokens: self.output_tokens.clone(),
+            anonymizers: anonymizers(&conf)?,
+            conf: Arc::new(conf),
+            db: self.db.clone(),
+            audit: self.audit.clone(),
+            mcp: self.mcp.clone(),
+            connector: self.connector.clone(),
+        })
+    }
+
     /// Identifies the user from the bearer token, or else from a trusted header.
     pub fn authenticate(&self, session: &Session) -> anyhow::Result<Option<String>> {
         let headers = &session.req_header().headers;
@@ -258,13 +321,17 @@ impl BurgonetGateway {
             }
             None => {
                 let request = session.req_header();
-                match (request.method.as_str(), request.uri.path()) {
-                    ("POST", "/v1/chat/completions") => {}
+                let path = request.uri.path().to_owned();
+                let embeddings = match (request.method.as_str(), path.as_str()) {
+                    ("POST", "/v1/chat/completions" | "/v1/responses") => false,
+                    ("POST", "/v1/embeddings") => true,
                     ("GET", "/v1/models") => {
                         return Ok(self.respond_models(session, &consumer).await?);
                     }
                     _ => return Err(Refusal::new(404, "unknown_url", "Unknown URL").into()),
-                }
+                };
+                let is_suitable =
+                    |model: &ModelConfig| is_unified(model) && model.is_embeddings() == embeddings;
                 ctx.request_body = read_body(session, MAX_REQUEST_BYTES).await?;
                 let json = parse_body(&ctx.request_body)?;
                 ctx.requested_model = named(&json);
@@ -272,10 +339,11 @@ impl BurgonetGateway {
                     Refusal::new(400, "missing_required_parameter", "model: missing")
                 })?;
                 // Same answer whether the model exists or not.
-                let model = self.find_model(name, &consumer, is_unified).ok_or_else(|| {
-                    let message = format!("The model {name:?} does not exist or is not allowed");
+                let model = self.find_model(name, &consumer, is_suitable).ok_or_else(|| {
+                    let message =
+                        format!("The model {name:?} does not exist or is not allowed for {path}");
                     let mut refusal = Refusal::new(404, "model_not_found", &message);
-                    if self.conf.models.iter().any(|m| m.model_name == name && is_unified(m)) {
+                    if self.conf.models.iter().any(|m| m.model_name == name && is_suitable(m)) {
                         refusal.reason = Some(audit::Refusal::Group);
                     }
                     refusal
@@ -285,7 +353,28 @@ impl BurgonetGateway {
                 (model, json)
             }
         };
-        let body = ctx.request_body.clone();
+        let is_responses = location.is_none() && session.req_header().uri.path() == "/v1/responses";
+        let (json, body) = if is_responses {
+            // Checked and sent as a chat completion.
+            let max_tokens = match provider(model)? {
+                Some(Provider::DeepSeek) => "max_tokens",
+                _ => "max_completion_tokens",
+            };
+            let converted = responses::request_to_chat(&json, max_tokens);
+            if converted.is_err()
+                && (self.anonymizers.contains_key(&model.location)
+                    || !model.pii_protection_url.is_empty())
+            {
+                // Not checked: must not be found in the audit.
+                ctx.request_body = Bytes::new();
+            }
+            let (json, echo) = converted.map_err(Refusal::from)?;
+            ctx.responses = Some(echo);
+            let body = Bytes::from(json.to_string());
+            (json, body)
+        } else {
+            (json, ctx.request_body.clone())
+        };
         let outgoing = self.prepare(api, model, &consumer, &body, &json).await;
         if outgoing.is_err() && self.anonymizers.contains_key(&model.location) {
             // Not anonymized: must not be found in the audit.
@@ -344,6 +433,11 @@ impl BurgonetGateway {
             let message = "Blacklisted word found in request body";
             return Err(Refusal::new(403, "content_not_allowed", message));
         }
+        let is_checked = !model.blacklist_words.is_empty() || !model.pii_protection_url.is_empty();
+        if is_checked && has_token_ids(json) {
+            let message = "Token ids can't be checked: send the text";
+            return Err(Refusal::new(403, "content_not_allowed", message));
+        }
         if !model.pii_protection_url.is_empty() {
             check_pii_protection(&model.pii_protection_url, body).await?;
         }
@@ -362,7 +456,7 @@ impl BurgonetGateway {
         let stream = request["stream"] == true;
         let (hide_usage, estimated_input);
         match (api, provider) {
-            (Api::OpenAi, Some(provider)) => {
+            (Api::OpenAi, Some(provider)) if !model.is_embeddings() => {
                 hide_usage = request_usage(Provider::OpenAi, &mut request);
                 estimated_input = estimate_input_tokens(&request);
                 request = request_to_provider(provider, &request, &model.model_name)?;
@@ -486,7 +580,7 @@ impl BurgonetGateway {
         for name in names {
             let is_suitable = |model: &ModelConfig| match api {
                 Api::Native => have_same_format(requested, model),
-                Api::OpenAi => is_unified(model),
+                Api::OpenAi => is_unified(model) && !model.is_embeddings(),
             };
             let Some(model) = self.find_model(name, consumer, is_suitable) else {
                 warn!("Fallback model {name} can't be used by {}", consumer.user);
@@ -519,44 +613,19 @@ async fn respond_json(session: &mut Session, body: &Value) -> Result<()> {
     send(session, response, body.to_string().into()).await
 }
 
-#[async_trait]
-impl ProxyHttp for BurgonetGateway {
-    type CTX = GatewayContext;
-
-    fn new_ctx(&self) -> Self::CTX {
-        GatewayContext {
-            request_id: Uuid::new_v4(),
-            time: chrono::Utc::now(),
-            start: Instant::now(),
-            consumer: None,
-            model: None,
-            requested_model: None,
-            refusal: None,
-            detail: None,
-            request_body: Bytes::new(),
-            response_body: Vec::new(),
-            anonymized: false,
-            keep_response: self.audit.wants_content(),
-            tally: Tally::default(),
-            mcp: None,
-        }
-    }
-
-    /// Answers all the requests.
-    ///
-    /// Pingora could forward them itself, but it only keeps the first 64 KB of a
-    /// request to send it again to another provider.
-    async fn request_filter(&self, session: &mut Session, ctx: &mut Self::CTX) -> Result<bool> {
+impl BurgonetGateway {
+    /// Answers a request, or breaks the connection if it returns an error.
+    pub async fn answer(&self, session: &mut Session, ctx: &mut GatewayContext) -> Result<()> {
         let path = session.req_header().uri.path().to_owned();
         let location = self.conf.models.iter().find(|m| m.location == path);
         if location.is_none() && self.respond_mcp_metadata(session, &path).await? {
-            return Ok(true);
+            return Ok(());
         }
         if location.is_none() && self.mcp.is_path(&path) {
             // Never in the text log
             ctx.keep_response = self.conf.audit.content == Some(ContentMode::Full);
             self.handle_mcp(session, ctx, &path).await?;
-            return Ok(true);
+            return Ok(());
         }
 
         // CORS preflight
@@ -566,42 +635,33 @@ impl ProxyHttp for BurgonetGateway {
             response.insert_header("Access-Control-Max-Age", "86400")?; // 24 hours
             response.insert_header(header::CONTENT_LENGTH, 0)?;
             session.write_response_header(Box::new(response), true).await?;
-            return Ok(true);
+            return Ok(());
         }
 
         if path == "/" {
             self.respond_locations(session).await?;
-            return Ok(true);
+            return Ok(());
         }
 
         // Before the unified API: a location may already have one of its paths.
         let is_unified = location.is_none() && path.starts_with("/v1/");
         let api = if is_unified { Api::OpenAi } else { Api::Native };
         match self.serve(session, ctx, api, location).await {
-            Ok(()) => Ok(true),
+            Ok(()) => Ok(()),
             Err(Failure::Refused(refusal)) => {
                 let user = ctx.consumer.as_ref().map_or("unknown", |consumer| &consumer.user);
                 warn!("Request of {user} on {path} refused: {refusal}");
                 ctx.refusal = refusal.reason;
                 ctx.detail = Some(refusal.message().to_owned());
                 refusal.send(session, api).await?;
-                Ok(true)
+                Ok(())
             }
             Err(Failure::Broken(e)) => Err(e),
         }
     }
 
-    async fn upstream_peer(
-        &self,
-        _session: &mut Session,
-        _ctx: &mut Self::CTX,
-    ) -> Result<Box<HttpPeer>> {
-        Error::e_explain(ErrorType::InternalError, "Requests are answered by request_filter")
-    }
-
-    async fn logging(&self, session: &mut Session, _e: Option<&Error>, ctx: &mut Self::CTX) {
-        let status = session.response_written().map_or(0, |resp| resp.status.as_u16());
-        info!("{} response code: {status}", self.request_summary(session, ctx));
+    /// Counts and audits a request, once it is over.
+    pub async fn record(&self, session: &Session, ctx: &mut GatewayContext, status: u16) {
         let path = session.req_header().uri.path();
         let is_public = path == "/" || self.mcp_metadata_path(path).is_some();
         if is_public || session.req_header().method == Method::OPTIONS {
