@@ -4,12 +4,14 @@
 // See the LICENSE file for full license details.
 
 use crate::anonymize::AnonymizationConf;
-use crate::auth::{AdminAuthConf, McpAuthConf, TrustedProxy};
+use crate::auth::{AdminAuthConf, McpAuthConf, TrustedProxy, is_loopback};
 use crate::cost::{Amount, Prices};
 use crate::mcp::McpServerConf;
 use crate::mcp::accounts::AccountsConf;
 use anyhow::{Context, Result, bail};
+use log::warn;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -108,7 +110,7 @@ impl Default for AuditConf {
     }
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct ServerConf {
     pub models: Vec<ModelConfig>,
     #[serde(default = "default_db_filepath")]
@@ -159,7 +161,13 @@ pub struct ServerConf {
     /// Web pages that can use the MCP servers, e.g. `https://chat.example.com`.
     #[serde(default)]
     pub mcp_allowed_origins: Vec<String>,
+    /// What the file contains, to find what has changed since.
+    #[serde(skip)]
+    settings: serde_yaml::Mapping,
 }
+
+/// Settings that apply without restarting.
+const RELOADABLE: &[&str] = &["models", "trust_header_authentication", "trusted_proxies"];
 
 /// Iterates over the items of a comma separated list.
 pub fn split_list(list: &str) -> impl Iterator<Item = &str> {
@@ -242,6 +250,8 @@ impl ServerConf {
             format!("Unable to parse yaml conf from {}", path.as_ref().display())
         })?;
 
+        // Already parsed: it can't fail.
+        conf.settings = serde_yaml::from_str(&conf_str)?;
         for model in &mut conf.models {
             model.resolve_api_key(|name| std::env::var(name).ok());
         }
@@ -250,8 +260,20 @@ impl ServerConf {
     }
 
     /// Refuses the settings that would silently have no effect.
-    fn check(&self) -> Result<()> {
+    pub fn check(&self) -> Result<()> {
         for model in &self.models {
+            if let Some(server) =
+                self.mcp_servers.iter().find(|s| model.location == format!("/mcp/{}", s.name))
+            {
+                bail!("MCP server {}: {} is the location of a model", server.name, model.location);
+            }
+            if model.is_embeddings() && split_list(&model.fallback_models).next().is_some() {
+                bail!(
+                    "Location {}: no fallback is possible for embeddings, the vectors of \
+                     different models can't be compared",
+                    model.location
+                );
+            }
             let quotas = model.quotas.as_deref().unwrap_or_default();
             if model.prices.is_none() && quotas.iter().any(|quota| quota.max_cost.is_some()) {
                 bail!("Location {}: max_cost requires prices", model.location);
@@ -265,6 +287,42 @@ impl ServerConf {
         Ok(())
     }
 
+    /// Names of the settings that differ, and that a reload can't apply.
+    pub fn changes_needing_restart(&self, started: &Self) -> Vec<String> {
+        let names = self.settings.keys().chain(started.settings.keys());
+        let changed: BTreeSet<_> = names
+            .filter(|name| self.settings.get(*name) != started.settings.get(*name))
+            .filter_map(|name| name.as_str())
+            .filter(|name| !RELOADABLE.contains(name))
+            .map(str::to_owned)
+            .collect();
+        changed.into_iter().collect()
+    }
+
+    /// The settings of `started`, except those that a reload can apply.
+    pub fn reloadable_over(self, started: &Self) -> Self {
+        Self {
+            models: self.models,
+            trust_header_authentication: self.trust_header_authentication,
+            trusted_proxies: self.trusted_proxies,
+            ..started.clone()
+        }
+    }
+
+    /// Warns if the clients can choose who they are.
+    pub fn warn_impersonation(&self) {
+        if !self.trust_header_authentication.is_empty()
+            && self.trusted_proxies.is_none()
+            && !is_loopback(&self.host)
+        {
+            warn!(
+                "⚠️ Any client that can reach {}:{} can impersonate a user with the headers of \
+                 trust_header_authentication. Set trusted_proxies ⚠️",
+                self.host, self.port
+            );
+        }
+    }
+
     pub fn audit_directory(&self) -> PathBuf {
         let default = || Path::new(&self.db_filepath).with_file_name("audit");
         self.audit.directory.clone().unwrap_or_else(default)
@@ -272,6 +330,12 @@ impl ServerConf {
 }
 
 impl ModelConfig {
+    /// Whether the provider computes vectors, instead of answering messages.
+    pub fn is_embeddings(&self) -> bool {
+        let path = self.proxy_pass.split(['?', '#']).next().unwrap_or_default();
+        path.trim_end_matches('/').ends_with("/embeddings")
+    }
+
     /// Replaces `$VARIABLE` by its value in `api_key` and `proxy_pass`.
     ///
     /// When the key is part of the URL, it is not sent in the Authorization header.
@@ -320,6 +384,40 @@ mod tests {
         assert!(check(quotas).unwrap_err().contains("requires prices"));
         assert_eq!(check("fallback_models: 'm'"), Ok(()));
         assert!(check("fallback_models: 'm, other'").unwrap_err().ends_with("model other"));
+    }
+
+    #[test]
+    fn embeddings_have_no_fallback() {
+        let conf = |proxy_pass: &str, settings: &str| {
+            let model = format!("location: /m, model_name: m, proxy_pass: '{proxy_pass}'");
+            serde_yaml::from_str::<ServerConf>(&format!("models: [{{{model}, {settings}}}]"))
+                .unwrap()
+        };
+        for url in ["https://a.eu/v1/embeddings", "https://a.eu/embeddings?api-version=1"] {
+            let error = conf(url, "fallback_models: m").check().unwrap_err().to_string();
+            assert!(error.contains("no fallback"), "{error}");
+            conf(url, "").check().unwrap();
+        }
+        assert!(!conf("https://a.eu/chat?next=/embeddings", "").models[0].is_embeddings());
+    }
+
+    #[test]
+    fn reload_keeps_what_needs_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("conf.yml");
+        let load = |yaml: &str| {
+            fs::write(&path, yaml).unwrap();
+            ServerConf::from_file(&path).unwrap()
+        };
+        let started = load("{models: [], port: 1, currency: EUR, echo_port: 7}");
+        let model = "{location: /m, model_name: m, proxy_pass: ''}";
+        let new = load(&format!(
+            "{{models: [{model}], port: 2, currency: EUR, trust_header_authentication: [X-User]}}"
+        ));
+        assert_eq!(new.changes_needing_restart(&started), ["echo_port", "port"]);
+        let merged = new.reloadable_over(&started);
+        assert_eq!((merged.models.len(), merged.port, merged.echo_port), (1, 1, 7));
+        assert_eq!(merged.trust_header_authentication, ["X-User"]);
     }
 
     #[test]

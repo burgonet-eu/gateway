@@ -6,6 +6,20 @@ The configuration file is a YAML file that contains all the settings for the gat
 --8<-- "conf.yml"
 ```
 
+## Reload
+
+Send SIGHUP to the gateway to apply the changes of the file without a restart:
+
+```bash
+kill -HUP <pid>                          # or
+docker compose kill -s HUP gateway
+```
+
+- `models` (with their quotas, prices and protections), `trust_header_authentication` and `trusted_proxies` are applied to the next requests. Those in progress end with the previous configuration.
+- **The other settings need a restart**, including `mcp_servers` and `admin_auth`. The log gives the names of those that have changed.
+- If the file has an error, the log explains it and the gateway goes on with the previous configuration.
+- Environment variables are those of the start: a new `$VARIABLE` for an `api_key` needs a restart.
+
 ## Models that requests can name
 
 `model_name` is the name of the model, as expected by the provider. A request that names another one is refused with a 403: the API key of the provider usually gives access to costlier models. To accept several models, list them in `allowed_models`:
@@ -74,6 +88,23 @@ models:
 - If several locations have the same `model_name`, the first one that the groups of the user can access is used.
 - The other models of `allowed_models` are only available on the location. Declare them with their own `model_name` to have them here.
 - A location named `/v1/chat/completions` replaces the unified API.
+
+## Embeddings
+
+```yaml
+  - location: "/openai/embeddings"
+    model_name: "text-embedding-3-small"
+    proxy_pass: "https://api.openai.com/v1/embeddings"
+    api_key: "$OPENAI_API_KEY"
+    parser: "openai"
+```
+
+A location whose `proxy_pass` ends with `/embeddings` is served by `POST /v1/embeddings`, and not by `/v1/chat/completions`.
+
+- The provider must have the API of OpenAI. It is also the case of Mistral, Ollama (`http://127.0.0.1:11434/v1/embeddings`), vLLM and the server of llama.cpp. Use `parser: "openai"` for all of them.
+- Some libraries send token ids instead of the text. They are refused with a 403 if the location has `blacklist_words`, `pii_protection_url` or `anonymization`, which can't check them. With LangChain, set `check_embedding_ctx_length=False`.
+- With `anonymization`, the vectors are those of the text with its placeholders: a search by name won't find much. Use the same setting for the documents and the searches.
+- `fallback_models` is refused: the vectors of different models can't be compared.
 
 ## Fallback
 

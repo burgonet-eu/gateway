@@ -869,6 +869,22 @@ const PART_SKIPPED: &str = "type, id, tool_use_id, media_type, signature, though
 const FILE_SKIPPED: &str = "type, detail, format, media_type, mimeType, mime_type, data, \
     file_data, file_id, fileUri, file_uri";
 
+/// Whether a prompt, or a text to embed, is given as numbers.
+pub fn has_token_ids(request: &Value) -> bool {
+    fn has_numbers(value: &Value) -> bool {
+        match value {
+            Value::Number(_) => true,
+            Value::Array(items) => items.iter().any(has_numbers),
+            _ => false,
+        }
+    }
+    let Some(fields) = request.as_object() else { return false };
+    // Ollama ignores the case of the names.
+    fields.iter().any(|(name, value)| {
+        ["input", "prompt"].iter().any(|text| name.eq_ignore_ascii_case(text)) && has_numbers(value)
+    })
+}
+
 /// Visits all the texts of a request, in an order that doesn't depend on the one
 /// of its fields. The messages come last: the placeholders already given don't
 /// change when the conversation goes on, neither does the cached prompt.

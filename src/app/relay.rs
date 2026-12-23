@@ -197,7 +197,10 @@ async fn relay_whole(
             Err(e) => break Err(e),
         }
     };
-    ctx.audit_response(&body);
+    // Vectors can't be read, and can reveal the texts.
+    if !(status.is_success() && outgoing.model.is_embeddings()) {
+        ctx.audit_response(&body);
+    }
     let provider = outgoing.provider;
     if status.is_success() {
         if let Some(provider) = provider {

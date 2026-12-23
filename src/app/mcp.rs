@@ -87,11 +87,6 @@ impl Mcp {
                 servers.iter().all(|other| other.conf.name != *name),
                 "MCP server {name}: two servers have this name"
             );
-            let location = format!("{PREFIX}{name}");
-            ensure!(
-                conf.models.iter().all(|model| model.location != location),
-                "MCP server {name}: {location} is the location of a model"
-            );
             let server = McpServer::new(server, accounts.clone());
             servers.push(server.with_context(|| format!("MCP server {name}"))?);
         }

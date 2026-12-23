@@ -8,6 +8,7 @@ Served on `host:port` (default: `127.0.0.1:6191`), compatible with the SDKs of O
 |---------|---|
 | `GET /v1/models` | Models that the user can use |
 | `POST /v1/chat/completions` | [Chat completion](https://platform.openai.com/docs/api-reference/chat/create), streamed with `"stream": true` |
+| `POST /v1/embeddings` | [Embeddings](configuration.md#embeddings), for the providers compatible with OpenAI |
 
 ```bash
 curl http://localhost:6191/v1/chat/completions \
@@ -15,7 +16,7 @@ curl http://localhost:6191/v1/chat/completions \
   -d '{"model": "claude-haiku-5-5", "stream": true, "messages": [{"role": "user", "content": "Bonjour"}]}'
 ```
 
-Requests are converted for Anthropic, Gemini and Ollama: messages, images, tools, structured outputs and sampling parameters. A parameter without equivalent is refused with a 400 rather than ignored, except `user` and `safety_identifier`, which only identify the end user.
+Chat completions are converted for Anthropic, Gemini and Ollama: messages, images, tools, structured outputs and sampling parameters. A parameter without equivalent is refused with a 400 rather than ignored, except `user` and `safety_identifier`, which only identify the end user.
 
 The `X-Burgonet-Model` header of the response names the model that answered, which can be a [fallback](configuration.md#fallback).
 
@@ -26,7 +27,7 @@ Errors have the format of OpenAI, `{"error": {"message", "type", "param", "code"
 | 400 | `invalid_body`, `missing_required_parameter` | |
 | 401 | `invalid_api_key` | Unknown or expired token |
 | 403 | `model_not_allowed`, `content_not_allowed`, `pii_found` | |
-| 404 | `model_not_found` | Unknown model, or excluded for the groups of the user |
+| 404 | `model_not_found` | Unknown model, excluded for the groups of the user, or made for another endpoint |
 | 429 | `rate_limit_exceeded` | See the `X-Rate-Limit-*` headers |
 | 429 | `insufficient_quota` | Tokens (`X-Token-Limit-*`) or cost (`X-Cost-Limit-*`) |
 | 413 | `request_too_large` | More than 128 MB |
