@@ -20,6 +20,23 @@ docker compose kill -s HUP gateway
 - If the file has an error, the log explains it and the gateway goes on with the previous configuration.
 - Environment variables are those of the start: a new `$VARIABLE` for an `api_key` needs a restart.
 
+## Credentials of the providers
+
+`api_key` is a fixed key, given in the file or, better, as a `$VARIABLE`. It is read at startup.
+
+Use `credentials` instead for a key that changes while the gateway is running:
+
+```yaml
+    credentials:
+      type: file
+      path: /run/secrets/provider-token
+```
+
+- `type: file` reads the key in a file that something else keeps up to date, such as a mounted secret of Kubernetes, the agent of Vault or a scheduled task. A new key is used from the next request. Replace the file in one operation (write another one, then rename it): a request could read half of it.
+- The other types, such as the identities of the clouds, are added by [extensions](extensions.md). The gateway doesn't start with a type that it doesn't have.
+- The key is sent in the `Authorization: Bearer` header. `credentials` can't be used with `api_key`.
+- If the key can't be obtained, nothing is sent to the provider: the [fallback models](#fallback) are tried, and the log explains why.
+
 ## Models that requests can name
 
 `model_name` is the name of the model, as expected by the provider. A request that names another one is refused with a 403: the API key of the provider usually gives access to costlier models. To accept several models, list them in `allowed_models`:
@@ -30,7 +47,7 @@ docker compose kill -s HUP gateway
 ```
 
 - `allowed_models` replaces `model_name`: include it in the list.
-- Requests that don't name a model are accepted: either the URL determines it (Gemini, llama.cpp, Azure deployments) or the provider refuses them.
+- Requests that don't name a model are accepted: either the URL determines it (Gemini, llama.cpp) or the provider refuses them.
 - Use `"*"` when the URL determines the model and clients send arbitrary names.
 - The models named in `fallbacks` and `tools` (Anthropic) or `models` (OpenRouter) are checked too. `"fallbacks": "default"` lets the provider choose: it requires `"*"`.
 

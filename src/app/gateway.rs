@@ -15,6 +15,7 @@ use crate::auth::is_trusted_peer;
 use crate::config::{ContentMode, ModelConfig, ServerConf, split_list};
 use crate::convert::{request_to_provider, responses};
 use crate::cost::Amount;
+use crate::credentials::{self, Credentials, Extensions};
 use crate::groups::Consumer;
 use crate::model_access::{check_requested_models, is_model_allowed};
 use crate::pii_protection::check_pii_protection;
@@ -146,6 +147,9 @@ pub struct BurgonetGateway {
     pub audit: Arc<Audit>,
     /// By location
     pub anonymizers: HashMap<String, Policy>,
+    pub extensions: Arc<Extensions>,
+    /// By location
+    pub credentials: HashMap<String, Arc<dyn Credentials>>,
     pub mcp: Arc<Mcp>,
     pub connector: Arc<Connector>,
 }
@@ -233,6 +237,8 @@ impl BurgonetGateway {
             input_tokens: self.input_tokens.clone(),
             output_tokens: self.output_tokens.clone(),
             anonymizers: anonymizers(&conf)?,
+            credentials: self.extensions.credentials(&conf)?,
+            extensions: self.extensions.clone(),
             conf: Arc::new(conf),
             db: self.db.clone(),
             audit: self.audit.clone(),
@@ -539,7 +545,18 @@ impl BurgonetGateway {
         api: Api,
         outgoing: &Outgoing<'_>,
     ) -> Result<Result<Response>, Failure> {
-        let header = upstream::request_header(outgoing, api, session.req_header(), &self.conf)?;
+        let token = match self.credentials.get(&outgoing.model.location) {
+            Some(credentials) => match credentials::token(&**credentials).await {
+                Ok(token) => Some(token),
+                Err(e) => {
+                    let message = format!("no credentials: {e:#}");
+                    return Ok(Error::e_explain(ErrorType::Custom("Credentials"), message));
+                }
+            },
+            None => None,
+        };
+        let client = session.req_header();
+        let header = upstream::request_header(outgoing, api, client, &self.conf, token.as_deref())?;
         loop {
             let timeout = Duration::from_secs(outgoing.model.timeout_seconds);
             let connection = match upstream::connect(&self.connector, &outgoing.url, timeout).await

@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.10.0] - Unreleased
+
+✨ New Features
+- `credentials` of a model: a key read in a file, which can change without a restart. See [docs/configuration.md](docs/configuration.md#credentials-of-the-providers)
+- The gateway is also a Rust library, to which other programs can add types of `credentials`. See [docs/extensions.md](docs/extensions.md)
+
+🐛 Fixes
+- The example for Azure OpenAI in `conf.yml` uses the v1 API instead of an old address, which was not the one of the chat completions
+
 ## [0.9.0] - 2026-12-23
 
 ✨ New Features

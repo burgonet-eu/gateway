@@ -100,11 +100,14 @@ pub fn url(api: Api, provider: Option<Provider>, proxy_pass: &str, stream: bool)
 }
 
 /// Header of the request to the provider, from the one of the client.
+///
+/// `token` replaces the API key of the configuration.
 pub fn request_header(
     outgoing: &Outgoing,
     api: Api,
     client: &RequestHeader,
     conf: &ServerConf,
+    token: Option<&str>,
 ) -> pingora::Result<RequestHeader> {
     let url = &outgoing.url;
     let path = &url[Position::BeforePath..Position::AfterQuery];
@@ -134,7 +137,8 @@ pub fn request_header(
 
     request.insert_header(header::HOST, &url[Position::BeforeHost..Position::AfterPort])?;
     if outgoing.model.authorization_header {
-        let credentials = format!("Bearer {}", outgoing.model.api_key);
+        let key = token.unwrap_or(&outgoing.model.api_key);
+        let credentials = format!("Bearer {key}");
         request.insert_header(header::AUTHORIZATION, credentials)?;
     }
     request.insert_header(header::CONTENT_TYPE, "application/json")?;

@@ -193,12 +193,11 @@ models:
     api_key: "$ANTHROPIC_API_KEY"
 
   - location: "/openai.azure.com/v1/chat/completions"
-    model_name: "azuregpt4"
-    # The deployment set in the URL determines the model
-    allowed_models: "*"
+    # Name of the deployment
+    model_name: "YOUR_DEPLOYMENT_NAME"
     parser: "openai"
-    proxy_pass: "https://YOUR_RESOURCE_NAME.openai.azure.com/openai/deployments/YOUR_DEPLOYMENT_ID-id/completions?api-version=2024-10-21"
-    api_key: "YOUR_API_KEY"
+    proxy_pass: "https://YOUR_RESOURCE_NAME.openai.azure.com/openai/v1/chat/completions"
+    api_key: "$AZURE_OPENAI_API_KEY"
 
   - location: "/gemini"
     model_name: "gemini-flash-latest"

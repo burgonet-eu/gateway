@@ -22,6 +22,7 @@ nav:
   - Technical Documentation:
     - Architecture: technical.md
     - Features: features.md
+    - Extensions: extensions.md
   - Administration:
     - Monitoring: monitoring.md
     - Audit: audit.md

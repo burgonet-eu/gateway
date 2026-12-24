@@ -6,6 +6,7 @@
 use crate::anonymize::AnonymizationConf;
 use crate::auth::{AdminAuthConf, McpAuthConf, TrustedProxy, is_loopback};
 use crate::cost::{Amount, Prices};
+use crate::credentials::CredentialsConf;
 use crate::mcp::McpServerConf;
 use crate::mcp::accounts::AccountsConf;
 use anyhow::{Context, Result, bail};
@@ -56,6 +57,9 @@ pub struct ModelConfig {
     pub authorization_header: bool,
     #[serde(default)]
     pub api_key: String,
+    /// Instead of `api_key`, when it changes while the gateway is running.
+    #[serde(default)]
+    pub credentials: Option<CredentialsConf>,
     #[serde(default)]
     pub disabled_groups: String,
     #[serde(default)]
@@ -267,6 +271,15 @@ impl ServerConf {
             {
                 bail!("MCP server {}: {} is the location of a model", server.name, model.location);
             }
+            if model.credentials.is_some()
+                && !(model.api_key.is_empty() && model.authorization_header)
+            {
+                bail!(
+                    "Location {}: credentials can't be used with api_key or \
+                     authorization_header: false",
+                    model.location
+                );
+            }
             if model.is_embeddings() && split_list(&model.fallback_models).next().is_some() {
                 bail!(
                     "Location {}: no fallback is possible for embeddings, the vectors of \
@@ -379,6 +392,11 @@ mod tests {
                 format!("models: [{{location: /m, model_name: m, proxy_pass: '', {settings}}}]");
             serde_yaml::from_str::<ServerConf>(&yaml).unwrap().check().map_err(|e| e.to_string())
         };
+        let credentials = "credentials: {type: file, path: /key}";
+        assert_eq!(check(credentials), Ok(()));
+        for other in ["api_key: key", "authorization_header: false"] {
+            assert!(check(&format!("{credentials}, {other}")).unwrap_err().contains("api_key"));
+        }
         let quotas = "quotas: [{max_cost: {month: 0.5}}]";
         assert_eq!(check(&format!("{quotas}, prices: {{input: 1, output: 2}}")), Ok(()));
         assert!(check(quotas).unwrap_err().contains("requires prices"));

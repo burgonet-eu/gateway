@@ -1644,6 +1644,58 @@ fn configuration_is_reloaded() {
     assert!(!gateway.log().contains("panicked"));
 }
 
+#[test]
+fn credentials_are_renewed() {
+    let mock = Arc::<Provider>::default();
+    let url = format!("http://127.0.0.1:{}", start_mock(mock.clone()));
+    let model = |name: &str, extra: Value| {
+        let mut model = json!({
+            "location": format!("/{name}"), "model_name": name, "parser": "openai",
+            "proxy_pass": format!("{url}/{name}")});
+        model.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        model
+    };
+    let credentials = json!({"type": "file", "path": "key"});
+    let models = json!([
+        model("renewed", json!({"credentials": credentials})),
+        model("with-fallback", json!({"credentials": credentials, "fallback_models": "static"})),
+        model("static", json!({"api_key": "$PROVIDER_KEY"})),
+    ]);
+    // The mock repeats the headers in its answers, which must not hide a leak in the log.
+    let settings = json!({"models": models, "audit": {"content": "none"}});
+    let gateway = Gateway::start_conf(settings, |dir| {
+        std::fs::write(dir.join("key"), "first-key\n").unwrap();
+    });
+    let key = gateway.dir.path().join("key");
+    let sent = |path: &str| {
+        let requests = mock.take(path);
+        assert_eq!(requests.len(), 1, "{path}");
+        let headers = requests[0].headers.lines();
+        headers.filter(|h| h.starts_with("authorization:")).map(str::to_owned).collect::<Vec<_>>()
+    };
+
+    for value in ["first-key", "second-key"] {
+        std::fs::write(&key, value).unwrap();
+        assert_eq!(gateway.chat("/renewed", "Hi").status(), 200);
+        assert_eq!(sent("/renewed"), [format!("authorization: bearer {value}")]);
+    }
+
+    // Nothing is sent without credentials, and the client doesn't know why.
+    std::fs::write(&key, "").unwrap();
+    let response = gateway.chat("/renewed", "Hi");
+    assert_eq!(response.status(), 502);
+    assert!(!response.text().unwrap().contains("key"));
+    assert!(mock.take("/renewed").is_empty());
+    assert_eq!(gateway.unified("with-fallback", json!({})).status(), 200);
+    assert_eq!(sent("/static"), ["authorization: bearer provider-secret"]);
+    assert!(mock.take("/with-fallback").is_empty());
+
+    let log = gateway.log();
+    assert!(log.contains("no credentials: Unable to read a token in key"), "{log}");
+    let leaks: Vec<_> = log.lines().filter(|line| line.contains("-key")).collect();
+    assert!(leaks.is_empty(), "{leaks:#?}");
+}
+
 /// Payloads of the events of the Responses API, whose names are checked.
 fn response_events(stream: &str) -> Vec<Value> {
     let events = stream.split_terminator("\n\n").filter(|event| !event.starts_with(':'));
