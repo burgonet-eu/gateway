@@ -108,7 +108,7 @@ mcp_auth:
   #audiences: [...]
 ```
 
-`admin_auth.oidc` must be configured: the issuer, the names of the users (`username_claim`) and the accounts that have access (`roles`) are the same as for the web UI. The groups are always those of the gateway. Tokens of the gateway still work.
+`admin_auth.oidc` must be configured: the issuer, the names of the users (`username_claim`) and the accounts that have access (`roles`) are the same as for the web UI. The groups are those of the gateway, and of the provider with [`groups_claim`](authentication.md#groups-of-the-identity-provider). Tokens of the gateway still work.
 
 | Setting | Default | Description |
 |---------|---------|-------------|
@@ -123,7 +123,7 @@ An access token is accepted if it is a JWT signed with a key of the provider (RS
 
 The claims `username_claim` and `roles_claim` must be in the **access** token, not only in the ID token. With `username_claim: email`, `email_verified` too.
 
-- These tokens only give access to the MCP servers, not to the models.
+- These tokens only give access to the MCP servers. For the models, see [`api_auth`](authentication.md#applications-of-the-users).
 - They are never sent to a server.
 - Somebody who is removed from the provider keeps their access until the token expires: keep them short, an hour at most.
 - The same name is the same person, whether they use a token of the provider, a token of the gateway or the web UI: they share rights, quotas and linked accounts. Give your technical tokens names that nobody can have in the provider, such as `service:reports`.

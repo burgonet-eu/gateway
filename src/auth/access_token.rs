@@ -41,10 +41,31 @@ pub enum TokenError {
     Unavailable(anyhow::Error),
 }
 
-pub struct AccessTokens {
-    conf: McpAuthConf,
+/// Lets the applications of the users call the models with the tokens of the
+/// identity provider, see docs/authentication.md.
+#[derive(Debug, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct ApiAuthConf {
+    /// Accepted in the tokens: they must have been made for the gateway.
+    pub audiences: Vec<String>,
+}
+
+/// Checks the tokens of the identity provider of the web pages.
+struct Verifier {
     oidc: OidcConf,
     provider: Provider,
+}
+
+/// Tokens accepted by the models
+pub struct ApiTokens {
+    audiences: Vec<String>,
+    verifier: Verifier,
+}
+
+/// Tokens accepted by the MCP servers
+pub struct AccessTokens {
+    conf: McpAuthConf,
+    verifier: Verifier,
     /// Without final slash
     public_url: String,
 }
@@ -131,25 +152,67 @@ fn has_valid_signature(token: &Unverified, metadata: &CoreProviderMetadata) -> b
     })
 }
 
-impl AccessTokens {
+impl Verifier {
     /// The provider and the names of the users are those of the web pages.
-    pub fn new(conf: &McpAuthConf, admin_auth: Option<&AdminAuthConf>) -> Result<Self> {
+    fn new(audiences: &[String], admin_auth: Option<&AdminAuthConf>) -> Result<Self> {
         let oidc = admin_auth.and_then(|auth| auth.oidc.clone());
         let oidc = oidc.context("requires admin_auth.oidc")?;
+        ensure!(audiences.iter().all(|audience| !audience.is_empty()), "audiences: empty audience");
+        // Every application that logs users in with it gets such tokens.
+        ensure!(
+            !audiences.contains(&oidc.client_id),
+            "audiences: {} is the client of the web pages, register another application",
+            oidc.client_id
+        );
+        Ok(Self { provider: Provider::new(&oidc.issuer)?, oidc })
+    }
+
+    /// Returns who a token represents, if it was made for one of the `audiences`.
+    async fn identify(&self, token: &str, audiences: &[&str]) -> Result<Identity, TokenError> {
+        let invalid = |reason: &str| TokenError::Invalid(reason.to_owned());
+        let token = parse(token).map_err(invalid)?;
+        let now = chrono::Utc::now().timestamp_millis() as f64 / 1000.0;
+        check_claims(&token.claims, &self.oidc.issuer, audiences, now)
+            .map_err(TokenError::Invalid)?;
+
+        let metadata = self.provider.metadata_at_most(false).await;
+        let metadata = metadata.map_err(TokenError::Unavailable)?;
+        if !has_valid_signature(&token, &metadata) {
+            // The keys may have been rotated since they were fetched.
+            let metadata = self.provider.metadata_at_most(true).await;
+            let metadata = metadata.map_err(TokenError::Unavailable)?;
+            if !has_valid_signature(&token, &metadata) {
+                return Err(invalid("signature"));
+            }
+        }
+        identify(&self.oidc, &token.claims).map_err(|e| match e {
+            LoginError::Denied(reason) => TokenError::Denied(reason),
+            LoginError::Failed(e) => TokenError::Denied(format!("{e:#}")),
+            LoginError::Expired => invalid("expired"),
+        })
+    }
+}
+
+impl ApiTokens {
+    pub fn new(conf: &ApiAuthConf, admin_auth: Option<&AdminAuthConf>) -> Result<Self> {
+        ensure!(!conf.audiences.is_empty(), "audiences: empty list, no token could be accepted");
+        let verifier = Verifier::new(&conf.audiences, admin_auth)?;
+        Ok(Self { audiences: conf.audiences.clone(), verifier })
+    }
+
+    pub async fn identify(&self, token: &str) -> Result<Identity, TokenError> {
+        let audiences: Vec<_> = self.audiences.iter().map(String::as_str).collect();
+        self.verifier.identify(token, &audiences).await
+    }
+}
+
+impl AccessTokens {
+    pub fn new(conf: &McpAuthConf, admin_auth: Option<&AdminAuthConf>) -> Result<Self> {
+        let verifier = Verifier::new(&conf.audiences, admin_auth)?;
         let public_url = super::parse_public_url(&conf.public_url).context("public_url")?;
         ensure!(
             public_url.scheme() == "https" || public_url.host_str().is_some_and(is_loopback),
             "public_url must start with https://"
-        );
-        ensure!(
-            conf.audiences.iter().all(|audience| !audience.is_empty()),
-            "audiences: empty audience"
-        );
-        // Every application that logs users in with it gets such tokens.
-        ensure!(
-            !conf.audiences.contains(&oidc.client_id),
-            "audiences: {} is the client of the web pages, register another application",
-            oidc.client_id
         );
         let is_scope = |scope: &String| {
             !scope.is_empty()
@@ -158,8 +221,7 @@ impl AccessTokens {
         ensure!(conf.scopes.iter().all(is_scope), "scopes: invalid scope");
         Ok(Self {
             conf: conf.clone(),
-            provider: Provider::new(&oidc.issuer)?,
-            oidc,
+            verifier,
             public_url: public_url.as_str().trim_end_matches('/').to_owned(),
         })
     }
@@ -177,7 +239,7 @@ impl AccessTokens {
     pub fn describe(&self, path: &str) -> Value {
         let mut description = json!({
             "resource": self.resource(path),
-            "authorization_servers": [self.oidc.issuer],
+            "authorization_servers": [self.verifier.oidc.issuer],
             "bearer_methods_supported": ["header"],
             "resource_name": "Burgonet",
         });
@@ -205,30 +267,10 @@ impl AccessTokens {
 
     /// Returns who a token represents, if it was made for the resource at `path`.
     pub async fn identify(&self, token: &str, path: &str) -> Result<Identity, TokenError> {
-        let invalid = |reason: &str| TokenError::Invalid(reason.to_owned());
-        let token = parse(token).map_err(invalid)?;
         let resource = self.resource(path);
         let audiences: Vec<_> =
             self.conf.audiences.iter().chain([&resource]).map(|a| &**a).collect();
-        let now = chrono::Utc::now().timestamp_millis() as f64 / 1000.0;
-        check_claims(&token.claims, &self.oidc.issuer, &audiences, now)
-            .map_err(TokenError::Invalid)?;
-
-        let metadata = self.provider.metadata_at_most(false).await;
-        let metadata = metadata.map_err(TokenError::Unavailable)?;
-        if !has_valid_signature(&token, &metadata) {
-            // The keys may have been rotated since they were fetched.
-            let metadata = self.provider.metadata_at_most(true).await;
-            let metadata = metadata.map_err(TokenError::Unavailable)?;
-            if !has_valid_signature(&token, &metadata) {
-                return Err(invalid("signature"));
-            }
-        }
-        identify(&self.oidc, &token.claims).map_err(|e| match e {
-            LoginError::Denied(reason) => TokenError::Denied(reason),
-            LoginError::Failed(e) => TokenError::Denied(format!("{e:#}")),
-            LoginError::Expired => invalid("expired"),
-        })
+        self.verifier.identify(token, &audiences).await
     }
 }
 

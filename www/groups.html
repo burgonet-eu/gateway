@@ -62,6 +62,7 @@
                 <tr>
                     <th>User</th>
                     <th>Groups</th>
+                    <th>From the identity provider</th>
                     <th>Actions</th>
                 </tr>
             </thead>
@@ -125,10 +126,11 @@
         function showGroups(users) {
             const tbody = document.querySelector('#groups-table tbody');
             tbody.replaceChildren();
-            for (const { user, groups } of users) {
+            for (const { user, groups, identity_provider_groups: others = [] } of users) {
                 const row = tbody.insertRow();
                 row.insertCell().textContent = user;
                 row.insertCell().textContent = groups.join(', ');
+                row.insertCell().textContent = others.join(', ');
                 const actions = row.insertCell();
                 if (!canEdit) {
                     continue;
@@ -137,6 +139,9 @@
                     field('user').value = user;
                     field('groups').value = groups.join(', ');
                 });
+                if (!groups.length) {
+                    continue;
+                }
                 addButton(actions, 'Delete', () => {
                     if (confirm(`Remove ${user} from all groups?`)) {
                         run(() => request('DELETE', { users: [user] }));

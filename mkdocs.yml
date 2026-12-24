@@ -19,6 +19,7 @@ nav:
     - MCP Servers: mcp.md
     - API Reference: api-reference.md
     - Chat Interface: chat-interface.md
+  - Cloud Integrations: integrations.md
   - Technical Documentation:
     - Architecture: technical.md
     - Features: features.md

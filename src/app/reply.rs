@@ -47,6 +47,8 @@ pub struct Refusal {
     pub status: u16,
     /// `None` if the gateway or the provider failed.
     pub reason: Option<audit::Refusal>,
+    /// For the log and the audit, instead of the message.
+    pub detail: Option<Box<str>>,
     body: Value,
     headers: Vec<(String, String)>,
 }
@@ -55,7 +57,7 @@ pub struct Refusal {
 fn reason(code: &str) -> Option<audit::Refusal> {
     use audit::Refusal::*;
     Some(match code {
-        "invalid_api_key" => Authentication,
+        "invalid_api_key" | "account_not_allowed" => Authentication,
         "unknown_url" => Location,
         "group_not_allowed" => Group,
         "rate_limit_exceeded" => RateLimit,
@@ -79,7 +81,7 @@ pub enum Failure {
 
 impl fmt::Display for Refusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} {}", self.status, self.message())
+        write!(f, "{} {}", self.status, self.detail.as_deref().unwrap_or(self.message()))
     }
 }
 
@@ -93,7 +95,7 @@ impl Refusal {
             _ => "api_error",
         };
         let body = error_body(message, kind, Value::Null, json!(code));
-        Self { status, reason: reason(code), body, headers: Vec::new() }
+        Self { status, reason: reason(code), detail: None, body, headers: Vec::new() }
     }
 
     /// What the client is told.
@@ -187,7 +189,7 @@ impl From<ConvertError> for Refusal {
     fn from(ConvertError { status, body }: ConvertError) -> Self {
         // The request can't be converted, or else the response.
         let reason = (400..500).contains(&status).then_some(audit::Refusal::InvalidBody);
-        Self { status, reason, body, headers: Vec::new() }
+        Self { status, reason, detail: None, body, headers: Vec::new() }
     }
 }
 

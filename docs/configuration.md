@@ -16,7 +16,7 @@ docker compose kill -s HUP gateway
 ```
 
 - `models` (with their quotas, prices and protections), `trust_header_authentication` and `trusted_proxies` are applied to the next requests. Those in progress end with the previous configuration.
-- **The other settings need a restart**, including `mcp_servers` and `admin_auth`. The log gives the names of those that have changed.
+- **The other settings need a restart**, including `mcp_servers`, `admin_auth` and `api_auth`. The log gives the names of those that have changed.
 - If the file has an error, the log explains it and the gateway goes on with the previous configuration.
 - Environment variables are those of the start: a new `$VARIABLE` for an `api_key` needs a restart.
 
@@ -142,6 +142,18 @@ When the provider can't be reached, doesn't answer within `timeout_seconds` (def
 - On a location, whose requests are not converted, only the models with the same format are tried: the same provider, or two providers compatible with OpenAI. The unified API has no such limit.
 
 `timeout_seconds` also limits the silences during a response. Without streaming, a provider is silent until the answer is complete: leave enough time to the models that think.
+
+## Azure OpenAI
+
+```yaml
+  - location: "/azure/chat"
+    model_name: "<name of the deployment>"
+    parser: "openai"
+    proxy_pass: "https://<resource>.openai.azure.com/openai/v1/chat/completions"
+    api_key: "$AZURE_OPENAI_API_KEY"
+```
+
+The [v1 API](https://learn.microsoft.com/azure/foundry/openai/api-version-lifecycle) has the format of OpenAI, without `api-version`. The `model` of the requests is the name of the deployment, not the one of the model. To do without a key, see the [integrations](integrations.md).
 
 ## Anthropic
 

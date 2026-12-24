@@ -17,6 +17,16 @@ pub enum Role {
 pub struct Identity {
     pub user: String,
     pub role: Role,
+    /// `None` if the groups are only managed in the gateway.
+    pub groups: Option<ProviderGroups>,
+}
+
+/// Groups given by the identity provider.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderGroups {
+    /// When the token was issued: the most recent one is right.
+    pub issued_at: u64,
+    pub names: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -110,7 +120,7 @@ mod tests {
     #[test]
     fn permissions() {
         let access = |role, method: &str, path: &str| {
-            authorize(method, path, &Identity { user: "bob".to_string(), role })
+            authorize(method, path, &Identity { user: "bob".to_string(), role, groups: None })
         };
         let own = Access::Own("bob".to_string());
         for (method, path, auditor, user) in [

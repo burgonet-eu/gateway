@@ -13,7 +13,7 @@ The license is the only reference, this summary doesn't replace it. The versions
 ## Commercial offer
 
 - A commercial license, for those who can't accept the obligations of the AGPL
-- [Extensions](extensions.md) for the clouds, maintained and tested
+- [Integrations](integrations.md) with your cloud and your tools
 - Priority support, custom features and compliance consulting
 
 Contact [sebastien.campion@foss4.eu](mailto:sebastien.campion@foss4.eu) to discuss licensing options and enterprise support.

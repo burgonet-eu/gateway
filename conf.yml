@@ -70,6 +70,9 @@ audit:
 #  #audiences: ["<application-id>"]   # accepted besides the URL, needed by Entra ID
 # Web pages that can use the MCP servers
 #mcp_allowed_origins: ["https://chat.example.com"]
+# Calls to the models with the access tokens of the identity provider of admin_auth
+#api_auth:
+#  audiences: ["api://burgonet"]
 
 # Label of the prices and costs
 #currency: EUR

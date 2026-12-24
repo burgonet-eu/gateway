@@ -2,7 +2,7 @@
 
 Two services authenticate their users separately:
 
-- the **gateway** (port 6191) identifies the author of each AI request, from an access token or a [trusted header](#trusted-headers). MCP clients can also [log in with the identity provider](mcp.md#login-of-the-clients);
+- the **gateway** (port 6191) identifies the author of each AI request, from an access token of the gateway or of your [identity provider](#applications-of-the-users), or a [trusted header](#trusted-headers). MCP clients can also [log in with the identity provider](mcp.md#login-of-the-clients);
 - the **admin service** (port 6189) manages these tokens and shows the usage. It is protected by `admin_auth`, described here.
 
 Without `admin_auth`, the admin service has no authentication: it only starts if `admin_host` is a loopback address such as `127.0.0.1`, and logs a warning. The [audit](audit.md) can then not be read.
@@ -133,6 +133,52 @@ Create an *OAuth2/OpenID* provider with a signing key: tokens signed with the cl
       admin: [burgonet-admins]
       user: ["*"]
 ```
+
+## Groups of the identity provider
+
+By default, the groups are only managed in the gateway. With `groups_claim`, those of your company are used too, by the quotas, `disabled_groups` and the rights of the MCP servers:
+
+```yaml
+admin_auth:
+  oidc:
+    # ...
+    groups_claim: groups
+    groups:                 # value of the claim: name in the gateway
+      "5b0c7d0e-...": it
+      "9f1e33a2-...": finance
+```
+
+- Without `groups`, all the values of the claim are used as they are. With it, the others are ignored.
+- They are added to the groups given in the gateway. The *Groups* page shows both.
+- They are known from the last token of the user, at the login in the web UI or in a request, and then apply **whatever the user authenticates with**: a token of the gateway doesn't give other rights. Somebody who leaves a group therefore keeps its rights until their next token.
+- **A token without this claim is refused**, because being in no group can give more rights. Put it in the ID tokens and in the access tokens.
+- Entra ID leaves out the list of the members of [many groups](https://learn.microsoft.com/entra/identity-platform/access-token-claims-reference): they are refused too. Use app roles, with `groups_claim: roles`, or only the groups assigned to the application.
+
+Removing `groups_claim` erases these groups at the next start.
+
+## Applications of the users
+
+The applications can call the models with an access token of your identity provider, instead of a token of the gateway:
+
+```yaml
+api_auth:
+  audiences: ["api://burgonet"]
+```
+
+`admin_auth.oidc` must be configured: the issuer, the names of the users and the accounts that have access (`roles`) are the same as for the web UI. Tokens of the gateway still work.
+
+```python
+client = OpenAI(base_url="https://burgonet.example.com/v1", api_key=access_token)
+```
+
+A token is accepted if it is a JWT signed by the provider, not expired, and made for one of the `audiences`. ID tokens are refused, with the [same rules](mcp.md#login-of-the-clients) as for the MCP servers. The log and the audit say why a token is refused.
+
+- `username_claim`, `roles_claim` and `groups_claim` must be in the **access** token.
+- Register an application for the gateway, other than the one of the web UI, whose id is refused as an audience: every application that logs users in would get such tokens.
+- Somebody who is removed from the provider keeps their access until the token expires: keep them short, an hour at most.
+- The accounts of services have no name of user in general: give them a token of the gateway.
+
+With **Entra ID**: in *App registrations*, create an application for the gateway, with a scope in *Expose an API* and `requestedAccessTokenVersion: 2` in its manifest. The audience of its tokens is its application id. Declare the app roles in this application too, and assign them.
 
 ## Roles
 

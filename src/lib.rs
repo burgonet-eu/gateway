@@ -30,7 +30,7 @@ use crate::app::gateway::{BurgonetGateway, anonymizers};
 use crate::app::mcp::Mcp;
 use crate::app::proxy::{Proxy, Reloader};
 use crate::audit::Audit;
-use crate::auth::AdminAuth;
+use crate::auth::{AdminAuth, ApiTokens};
 use anyhow::{Context, Result, anyhow};
 use config::ServerConf;
 use log::{info, warn};
@@ -65,7 +65,6 @@ pub fn run(extensions: Extensions) -> Result<()> {
     init_logging(&conf)?;
     info!("Configuration loaded with {} models 👌", conf.models.len());
 
-    let admin_auth = AdminAuth::new(conf.admin_auth.as_ref(), &conf.admin_host)?;
     conf.warn_impersonation();
 
     let db_path = Path::new(&conf.db_filepath);
@@ -77,6 +76,18 @@ pub fn run(extensions: Extensions) -> Result<()> {
         );
     }
     let db = Arc::new(db::open(db_path)?);
+    let oidc = conf.admin_auth.as_ref().and_then(|auth| auth.oidc.as_ref());
+    if oidc.is_none_or(|oidc| oidc.groups_claim.is_none()) {
+        groups::forget_provider(&db)?;
+    }
+    let admin_auth = AdminAuth::new(conf.admin_auth.as_ref(), &conf.admin_host, db.clone())?;
+    let api_tokens = match &conf.api_auth {
+        Some(auth) => {
+            let tokens = ApiTokens::new(auth, conf.admin_auth.as_ref()).context("api_auth")?;
+            Some(Arc::new(tokens))
+        }
+        None => None,
+    };
 
     let anonymizers = anonymizers(&conf)?;
     let credentials = extensions.credentials(&conf)?;
@@ -112,6 +123,7 @@ pub fn run(extensions: Extensions) -> Result<()> {
         extensions: Arc::new(extensions),
         credentials,
         mcp: mcp.clone(),
+        api_tokens,
         connector: Arc::new(Connector::new(Some(ConnectorOptions::from_server_conf(
             &server.configuration,
         )))),

@@ -4,6 +4,8 @@
 mod accounts;
 #[path = "auth/clients.rs"]
 mod clients;
+#[path = "auth/models.rs"]
+mod models;
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as BASE64URL};
 use openssl::{

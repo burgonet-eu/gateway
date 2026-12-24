@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 use crate::anonymize::AnonymizationConf;
-use crate::auth::{AdminAuthConf, McpAuthConf, TrustedProxy, is_loopback};
+use crate::auth::{AdminAuthConf, ApiAuthConf, McpAuthConf, TrustedProxy, is_loopback};
 use crate::cost::{Amount, Prices};
 use crate::credentials::CredentialsConf;
 use crate::mcp::McpServerConf;
@@ -160,6 +160,10 @@ pub struct ServerConf {
     /// Lets the MCP clients log in with the identity provider of `admin_auth`.
     #[serde(default, skip_serializing)]
     pub mcp_auth: Option<McpAuthConf>,
+    /// Lets the applications call the models with a token of the identity provider of
+    /// `admin_auth`.
+    #[serde(default, skip_serializing)]
+    pub api_auth: Option<ApiAuthConf>,
     /// Web pages that can use the MCP servers, e.g. `https://chat.example.com`.
     #[serde(default)]
     pub mcp_allowed_origins: Vec<String>,

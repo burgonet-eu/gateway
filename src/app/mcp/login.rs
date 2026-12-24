@@ -6,6 +6,7 @@ use super::{HUB_PATH, PREFIX, shorten};
 use crate::app::gateway::BurgonetGateway;
 use crate::audit;
 use crate::auth::{RESOURCE_METADATA_PATH, TokenError};
+use crate::groups;
 use crate::mcp::is_server_name;
 use crate::mcp::message::{INVALID_REQUEST, Rejection};
 use http::{Method, header};
@@ -18,7 +19,7 @@ fn is_resource(path: &str) -> bool {
     path == HUB_PATH || path.strip_prefix(PREFIX).is_some_and(is_server_name)
 }
 
-fn bearer(session: &HttpSession) -> Option<&str> {
+pub fn bearer(session: &HttpSession) -> Option<&str> {
     let value = session.req_header().headers.get(header::AUTHORIZATION)?;
     value.to_str().ok()?.strip_prefix("Bearer ")
 }
@@ -26,7 +27,7 @@ fn bearer(session: &HttpSession) -> Option<&str> {
 impl BurgonetGateway {
     /// Identifies the user of a request at `path`.
     ///
-    /// The tokens of the identity provider are only accepted here, not by the models.
+    /// The tokens of the identity provider made for the models are not accepted here.
     /// They give the same names as the web pages, where somebody can already
     /// create tokens of the gateway with their own name: the same name is the
     /// same person.
@@ -47,7 +48,10 @@ impl BurgonetGateway {
         };
         let token = bearer(session).ok_or_else(invalid)?;
         match tokens.identify(token, path).await {
-            Ok(identity) => Ok(identity.user),
+            Ok(identity) => {
+                groups::remember(&self.db, &identity).await?;
+                Ok(identity.user)
+            }
             Err(TokenError::Invalid(reason)) => {
                 let detail = Some(format!("Invalid token: {}", shorten(&reason)));
                 Err(Rejection { detail, ..invalid() })

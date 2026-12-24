@@ -5,6 +5,7 @@
 use anyhow::{Context, Result, bail};
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::net::IpAddr;
 
@@ -63,6 +64,12 @@ pub struct OidcConf {
     #[serde(default = "default_roles_claim")]
     pub roles_claim: String,
     pub roles: RoleMapping,
+    /// Claim that contains the groups of the user, which are then those of the gateway too.
+    pub groups_claim: Option<String>,
+    /// Names of the groups for the gateway, from the values of the claim. The other
+    /// values are ignored, unless it is empty: all of them are then used as they are.
+    #[serde(default)]
+    pub groups: BTreeMap<String, String>,
 }
 
 /// Values of the claim that give each role. Accounts matching none can't log in.

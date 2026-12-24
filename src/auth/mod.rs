@@ -9,23 +9,26 @@ mod policy;
 mod provider;
 mod session;
 
-pub use access_token::{AccessTokens, McpAuthConf, TokenError};
+pub use access_token::{AccessTokens, ApiAuthConf, ApiTokens, McpAuthConf, TokenError};
 pub use config::{AdminAuthConf, Secret, TrustedProxy, is_loopback, is_trusted_peer};
-pub use policy::Access;
+pub use policy::{Access, Identity, ProviderGroups};
 pub use session::{Store, random_id};
 
 use crate::app::http_util::{is_asset, json_error, json_response, read_body, response};
+use crate::groups;
 use crate::mcp::accounts::{CALLBACK_PATH, CLIENT_PATH};
 use anyhow::{Context, Result, bail};
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Response, StatusCode, header};
 use log::{error, info, warn};
 use oidc::{Callback, LoginError, Oidc};
 use pingora::protocols::http::ServerSession;
-use policy::{Identity, Role, authorize, is_page};
+use policy::{Role, authorize, is_page};
+use redb::Database;
 use serde::Deserialize;
 use serde_json::json;
 use session::Session;
 use std::ops::ControlFlow;
+use std::sync::Arc;
 use std::time::Duration;
 use subtle::ConstantTimeEq;
 use url::Url;
@@ -47,6 +50,7 @@ pub struct AdminAuth {
     /// The browser of the users reaches the service with https.
     https: bool,
     sessions: Store<Session>,
+    db: Arc<Database>,
 }
 
 struct Methods {
@@ -78,7 +82,7 @@ struct SecretLogin {
 
 impl AdminAuth {
     /// Fails when the service would be open to the network.
-    pub fn new(conf: Option<&AdminAuthConf>, admin_host: &str) -> Result<Self> {
+    pub fn new(conf: Option<&AdminAuthConf>, admin_host: &str, db: Arc<Database>) -> Result<Self> {
         let Some(conf) = conf else {
             if !is_loopback(admin_host) {
                 bail!(
@@ -94,6 +98,7 @@ impl AdminAuth {
                 methods: None,
                 https: false,
                 sessions: Store::new(Duration::ZERO, 1),
+                db,
             });
         };
 
@@ -132,6 +137,7 @@ impl AdminAuth {
             methods: Some(Methods { secret, oidc }),
             https,
             sessions: Store::new(lifetime, MAX_SESSIONS),
+            db,
         })
     }
 
@@ -375,6 +381,13 @@ impl AdminAuth {
             error: parameter(query, "error"),
         };
         let result = oidc.finish(self.cookie(headers, LOGIN_COOKIE), callback).await;
+        let result = match result {
+            Ok((identity, return_to)) => match groups::remember(&self.db, &identity).await {
+                Ok(()) => Ok((identity, return_to)),
+                Err(e) => Err(LoginError::Failed(e)),
+            },
+            result => result,
+        };
         let mut response = match result {
             Ok((identity, return_to)) => {
                 let mut response = redirect(&return_to);
@@ -411,7 +424,7 @@ impl Methods {
 
 /// The holder of the secret is not a known person.
 fn secret_identity() -> Identity {
-    Identity { user: "admin".to_string(), role: Role::Admin }
+    Identity { user: "admin".to_string(), role: Role::Admin, groups: None }
 }
 
 fn parse_public_url(url: &str) -> Result<Url> {
@@ -487,6 +500,11 @@ pub fn protect(mut response: HttpResponse) -> HttpResponse {
 mod tests {
     use super::*;
 
+    fn db() -> Arc<Database> {
+        let memory = redb::backends::InMemoryBackend::new();
+        Arc::new(Database::builder().create_with_backend(memory).unwrap())
+    }
+
     #[test]
     fn return_path_stays_on_the_service() {
         for path in ["/", "/usage.html", "/tokens.html?a=b"] {
@@ -515,7 +533,7 @@ mod tests {
     fn configurations() {
         let new = |yaml: &str, host: &str| {
             let conf: AdminAuthConf = serde_yaml::from_str(yaml).unwrap();
-            AdminAuth::new(Some(&conf), host).is_ok()
+            AdminAuth::new(Some(&conf), host, db()).is_ok()
         };
         let secret = "s".repeat(32);
         assert!(new(&format!("secret: {secret}"), "0.0.0.0"));
@@ -529,7 +547,7 @@ mod tests {
         assert!(new(&format!("{{public_url: 'https://a', {oidc}}}"), "0.0.0.0"));
         assert!(serde_yaml::from_str::<AdminAuthConf>("secrets: a").is_err());
 
-        assert!(AdminAuth::new(None, "127.0.0.1").is_ok());
-        assert!(AdminAuth::new(None, "0.0.0.0").is_err());
+        assert!(AdminAuth::new(None, "127.0.0.1", db()).is_ok());
+        assert!(AdminAuth::new(None, "0.0.0.0", db()).is_err());
     }
 }

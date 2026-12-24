@@ -14,6 +14,9 @@ use std::path::{Path, PathBuf};
 /// SHA-256 of a token -> what is known about it.
 pub const TOKENS: TableDefinition<&[u8; 32], TokenRecord> = TableDefinition::new("token_hashes");
 pub const GROUPS: TableDefinition<&str, &str> = TableDefinition::new("groups");
+/// User -> time of the token that gave them, groups of the identity provider.
+pub const PROVIDER_GROUPS: TableDefinition<&str, (u64, &str)> =
+    TableDefinition::new("provider_groups");
 /// Usage of each user, all models together, e.g. `H:2025012917:alice:in`.
 pub const USAGE: TableDefinition<&str, u64> = TableDefinition::new("usage");
 /// Period (e.g. `H:2025012917`), kind of owner (`user` or `group`), owner, model
@@ -63,6 +66,7 @@ fn create_tables(db: &Database) -> Result<()> {
     let txn = db.begin_write()?;
     txn.open_table(TOKENS)?;
     txn.open_table(GROUPS)?;
+    txn.open_table(PROVIDER_GROUPS)?;
     txn.open_table(USAGE)?;
     txn.open_table(MODEL_USAGE)?;
     txn.open_table(MODEL_COST)?;

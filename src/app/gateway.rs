@@ -9,12 +9,12 @@ use super::reply::{Api, Failure, Refusal, insert_cors_headers, send};
 use super::upstream::{self, Response};
 use crate::anonymize::{Outcome, Policy, has_token_ids};
 use crate::audit::{self, Audit, Content, Record};
-use crate::auth::is_trusted_peer;
+use crate::auth::{ApiTokens, TokenError, is_trusted_peer};
 use crate::config::{ContentMode, ModelConfig, ServerConf, split_list};
 use crate::convert::{request_to_provider, responses};
 use crate::cost::Amount;
 use crate::credentials::{self, Credentials, Extensions};
-use crate::groups::Consumer;
+use crate::groups::{self, Consumer};
 use crate::model_access::{check_requested_models, is_model_allowed};
 use crate::pii_protection::check_pii_protection;
 use crate::rate_limit::check_rate_limits;
@@ -149,6 +149,8 @@ pub struct BurgonetGateway {
     /// By location
     pub credentials: HashMap<String, Arc<dyn Credentials>>,
     pub mcp: Arc<Mcp>,
+    /// Tokens of the identity provider that give access to the models
+    pub api_tokens: Option<Arc<ApiTokens>>,
     pub connector: Arc<Connector>,
 }
 
@@ -241,6 +243,7 @@ impl BurgonetGateway {
             db: self.db.clone(),
             audit: self.audit.clone(),
             mcp: self.mcp.clone(),
+            api_tokens: self.api_tokens.clone(),
             connector: self.connector.clone(),
         })
     }
@@ -264,6 +267,37 @@ impl BurgonetGateway {
             .find_map(|name| header_value(name))
             .filter(|user| !user.is_empty())
             .map(str::to_owned))
+    }
+
+    /// Identifies the user from a token of the identity provider.
+    async fn authenticate_api(&self, session: &Session) -> Result<String, Refusal> {
+        let invalid = || Refusal::new(401, "invalid_api_key", "Missing or invalid token");
+        let (Some(tokens), Some(token)) = (&self.api_tokens, mcp::login::bearer(session)) else {
+            return Err(invalid());
+        };
+        let explain = |mut refusal: Refusal, what: &str, reason: &str| {
+            let detail = format!("{what}: {}", mcp::shorten(reason));
+            refusal.detail = Some(detail.into());
+            refusal
+        };
+        match tokens.identify(token).await {
+            Ok(identity) => {
+                groups::remember(&self.db, &identity).await?;
+                Ok(identity.user)
+            }
+            Err(TokenError::Invalid(reason)) => Err(explain(invalid(), "Invalid token", &reason)),
+            // Another token would not change anything.
+            Err(TokenError::Denied(reason)) => {
+                let message = "Your account has no access";
+                let refusal = Refusal::new(403, "account_not_allowed", message);
+                Err(explain(refusal, "Account refused", &reason))
+            }
+            Err(TokenError::Unavailable(e)) => {
+                error!("Access token not checked: {e:#}");
+                let message = "The identity provider is unavailable";
+                Err(Refusal::new(503, "identity_provider_unavailable", message))
+            }
+        }
     }
 
     /// Returns the parser and location of each model.
@@ -306,9 +340,9 @@ impl BurgonetGateway {
         api: Api,
         location: Option<&ModelConfig>,
     ) -> Result<(), Failure> {
-        let Some(user) = self.authenticate(session)? else {
-            warn!("Unauthenticated request: {}", session.req_header().uri.path());
-            return Err(Refusal::new(401, "invalid_api_key", "Missing or invalid token").into());
+        let user = match self.authenticate(session)? {
+            Some(user) => user,
+            None => self.authenticate_api(session).await?,
         };
         let consumer = Consumer::load(&self.db, user)?;
         ctx.consumer = Some(consumer.clone());
@@ -667,7 +701,8 @@ impl BurgonetGateway {
                 let user = ctx.consumer.as_ref().map_or("unknown", |consumer| &consumer.user);
                 warn!("Request of {user} on {path} refused: {refusal}");
                 ctx.refusal = refusal.reason;
-                ctx.detail = Some(refusal.message().to_owned());
+                let detail = refusal.detail.as_deref().unwrap_or(refusal.message());
+                ctx.detail = Some(detail.to_owned());
                 refusal.send(session, api).await?;
                 Ok(())
             }

@@ -103,7 +103,7 @@ Only the SHA-256 of the tokens is stored: they can't be displayed again after th
 | `POST /groups` | `{"groups": {"alice": ["it", "hr"]}}` |
 | `DELETE /groups` | `{"users": ["alice"]}` |
 
-`GET` returns `[{"user": "alice", "groups": ["hr", "it"]}]`. `POST` replaces all the groups of the given users. `DELETE` removes the users from all their groups.
+`GET` returns `[{"user": "alice", "groups": ["hr", "it"]}]`. `identity_provider_groups` is added for the [groups of the identity provider](authentication.md#groups-of-the-identity-provider), that can't be changed here. `POST` replaces all the groups of the given users. `DELETE` removes the users from all their groups.
 
 ### Usage
 

@@ -5,7 +5,7 @@
 //!
 //! The protocol and the verification of the ID tokens are left to the openidconnect crate.
 use super::config::{OidcConf, RoleMapping};
-use super::policy::{Identity, Role};
+use super::policy::{Identity, ProviderGroups, Role};
 use super::provider::{Provider, SIGNING_ALGORITHMS};
 use super::session::{Store, random_id};
 use anyhow::{Context, Result, anyhow, bail};
@@ -265,7 +265,39 @@ pub(super) fn identify(conf: &OidcConf, claims: &Value) -> Result<Identity, Logi
     } else {
         return Err(LoginError::Denied(format!("no role for user {user:?}")));
     };
-    Ok(Identity { user: user.to_owned(), role })
+    Ok(Identity { user: user.to_owned(), role, groups: provider_groups(conf, claims)? })
+}
+
+/// Reads the groups of the user, if they come from the provider.
+///
+/// Groups can take rights away: without the claim, the account is refused rather
+/// than considered as being in no group.
+fn provider_groups(conf: &OidcConf, claims: &Value) -> Result<Option<ProviderGroups>, LoginError> {
+    let Some(name) = &conf.groups_claim else { return Ok(None) };
+    let denied = |reason: String| Err(LoginError::Denied(reason));
+    // Entra ID replaces a list that is too long by a link.
+    let is_too_long = claims["_claim_names"].get(name).is_some()
+        || name == "groups" && claims["hasgroups"] == true;
+    if is_too_long {
+        return denied(format!("too many groups for the claim {name:?}"));
+    }
+    let values: Vec<&str> = match find_claim(claims, name) {
+        Some(Value::String(value)) => vec![value],
+        Some(Value::Array(values)) => values.iter().filter_map(Value::as_str).collect(),
+        _ => return denied(format!("no usable claim {name:?} in the token")),
+    };
+    let known = values.into_iter().filter_map(|value| match conf.groups.is_empty() {
+        true => Some(value),
+        false => conf.groups.get(value).map(String::as_str),
+    });
+    // The configuration can't name the others.
+    let is_usable =
+        |name: &&str| !name.is_empty() && !name.contains(|c: char| c == ',' || c.is_control());
+    let mut names: Vec<_> = known.map(str::trim).filter(is_usable).map(str::to_owned).collect();
+    names.sort();
+    names.dedup();
+    let issued_at = claims["iat"].as_f64().unwrap_or_default() as u64;
+    Ok(Some(ProviderGroups { issued_at, names }))
 }
 
 #[cfg(test)]
@@ -279,6 +311,37 @@ mod tests {
 
     fn role(conf: &OidcConf, claims: Value) -> Option<Role> {
         identify(conf, &claims).ok().map(|identity| identity.role)
+    }
+
+    #[test]
+    fn groups_of_the_provider() {
+        let groups = |yaml: &str, claims: Value| {
+            let conf = conf(&format!("roles: {{user: ['*']}}, {yaml}"));
+            let mut all = json!({"preferred_username": "bob", "iat": 7});
+            all.as_object_mut().unwrap().extend(claims.as_object().unwrap().clone());
+            match identify(&conf, &all) {
+                Ok(identity) => Ok(identity.groups.map(|groups| groups.names)),
+                Err(LoginError::Denied(reason)) => Err(reason),
+                Err(_) => panic!(),
+            }
+        };
+        let names = |names: &[&str]| Ok(Some(names.iter().map(|n| n.to_string()).collect()));
+        assert_eq!(groups("scopes: []", json!({"groups": ["it"]})), Ok(None));
+        let all = "groups_claim: groups";
+        let claims = json!({"groups": ["it", " hr", "it", "a,b", "", 3]});
+        assert_eq!(groups(all, claims), names(&["hr", "it"]));
+        assert_eq!(groups(all, json!({"groups": []})), names(&[]));
+        assert_eq!(groups(all, json!({"groups": "it"})), names(&["it"]));
+        let mapped = "groups_claim: a.b, groups: {id-1: it}";
+        assert_eq!(groups(mapped, json!({"a": {"b": ["id-1", "id-2", "it2"]}})), names(&["it"]));
+
+        // Being in no group could give rights: an incomplete token is refused.
+        assert!(groups(all, json!({})).unwrap_err().contains("no usable claim"));
+        for claims in [json!({"_claim_names": {"groups": "src1"}}), json!({"hasgroups": true})] {
+            assert!(groups(all, claims).unwrap_err().contains("too many groups"));
+        }
+        let roles = json!({"roles": ["it"], "_claim_names": {"groups": "src1"}});
+        assert_eq!(groups("groups_claim: roles", roles), names(&["it"]));
     }
 
     #[test]

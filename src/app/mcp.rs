@@ -7,7 +7,7 @@
 //! A message is never relayed as it is: only what has been understood and
 //! checked is written again.
 mod hub;
-mod login;
+pub mod login;
 mod response;
 mod upstream;
 
@@ -239,7 +239,7 @@ impl Exchange<'_> {
     }
 }
 
-fn shorten(name: &str) -> String {
+pub fn shorten(name: &str) -> String {
     name.chars().take(MAX_NAME).collect()
 }
 
