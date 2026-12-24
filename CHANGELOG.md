@@ -1,8 +1,9 @@
 # Changelog
 
-## [0.10.0] - Unreleased
+## [0.10.0] - 2026-12-24
 
 ⚠️ Upgrade notes
+- **From 0.1.4**, the last version with binaries: this one also contains the versions 0.2 to 0.9. Read their upgrade notes in the [changelog](https://github.com/burgonet-eu/gateway/blob/main/CHANGELOG.md) first
 - **piiserver is no longer needed**: the gateway detects the personal data itself. Remove the `url` of `anonymization` and `personal_data` to use this detection, or keep it to go on with piiserver. The program alone needs `./download-pii.sh`, and about 1 GB of memory. See [docs/pii-protection.md](docs/pii-protection.md#installation)
 - `compose.yml` no longer starts piiserver. If you have kept your own `docker/conf.yml`, remove its `url`, then run `docker compose up -d --remove-orphans`
 - **New license**: the GNU AGPL, version 3 or later, replaces the Commons Clause. The gateway can be used in production for free. See [docs/about.md](docs/about.md)
