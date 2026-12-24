@@ -12,6 +12,7 @@ const BOB: &str = "bob-token-0123456789abcdef0123456789";
 const STATELESS: &str = "2026-07-28";
 const SESSIONS: &str = "2025-11-25";
 
+#[derive(Clone, Debug)]
 struct Call {
     path: String,
     http_method: String,
@@ -123,9 +124,9 @@ impl Server {
             headers,
             body: serde_json::from_slice(&body).unwrap_or_default(),
         };
-        self.answer(&mut stream, &call)?;
-        self.calls.lock().unwrap().push(call);
-        Ok(())
+        // Before the answer: the test may look at the calls as soon as it gets it.
+        self.calls.lock().unwrap().push(call.clone());
+        self.answer(&mut stream, &call)
     }
 
     fn answer(&self, stream: &mut TcpStream, call: &Call) -> std::io::Result<()> {
@@ -161,7 +162,8 @@ impl Server {
                 ("initialize", _) => {
                     // Never the id of a forgotten one
                     let forgotten = self.forgotten.lock().unwrap().len();
-                    let count = 1000 * forgotten + self.calls.lock().unwrap().len();
+                    let earlier = self.calls.lock().unwrap().len().saturating_sub(1);
+                    let count = 1000 * forgotten + earlier;
                     session = format!("Mcp-Session-Id: upstream-{count}\r\n");
                 }
                 (_, None) => return send(400, JSON, &error(-32000, "Not initialized")),

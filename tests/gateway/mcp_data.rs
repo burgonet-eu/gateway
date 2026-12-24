@@ -220,7 +220,8 @@ fn rules_apply_to_what_the_server_receives() {
     assert!(gateway.call("echo", json!({"to": "team"}))["result"].is_object());
     server.take();
     assert_eq!(gateway.call("echo", json!({"to": NAME}))["error"]["code"], -32602);
-    assert!(server.take().is_empty());
+    let received = server.take();
+    assert!(received.is_empty(), "{received:?}");
 }
 
 #[test]

@@ -18,6 +18,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use url::Url;
@@ -33,8 +34,16 @@ static KEYS: LazyLock<[Key; 2]> = LazyLock::new(|| {
     std::array::from_fn(|_| PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap())
 });
 
+/// Below the ephemeral ports: the system could give those to another connection
+/// before the gateway listens. Not those of the other tests.
 fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    static NEXT: AtomicU16 = AtomicU16::new(23_000);
+    loop {
+        let port = NEXT.fetch_add(1, Ordering::Relaxed);
+        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
 }
 
 /// What the mock answers, changed by the tests to play an attacker.

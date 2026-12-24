@@ -153,8 +153,10 @@ mod tests {
             if self.is_refused.load(SeqCst) {
                 return Err(TokenError::Permanent(anyhow!("refused")));
             }
-            let less = |failures: usize| failures.checked_sub(1);
-            if self.temporary_failures.fetch_update(SeqCst, SeqCst, less).is_ok() {
+            // One call at a time
+            let failures = self.temporary_failures.load(SeqCst);
+            if failures > 0 {
+                self.temporary_failures.store(failures - 1, SeqCst);
                 return Err(TokenError::Temporary(anyhow!("busy")));
             }
             Ok(Token { value: format!("token-{call}"), lifetime: HOUR })
