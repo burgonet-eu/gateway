@@ -2,7 +2,7 @@
 
 The automatic tests use mock providers, identity providers and MCP servers. Before a tag, try the real ones, with **invented personal data only**.
 
-The versions 0.8 and 0.9 are published together, with the tag `v0.9.0`.
+The versions 0.8 and 0.9 are published together, with the tag `v0.9.0` **on the commit `4caff9f`**: `main` already contains 0.10. Then 0.10 is published with the tag `v0.10.0`, after the section 4.
 
 ## 1. Before the tags
 
@@ -67,7 +67,39 @@ The image `latest-gpu` is only published for x86 (`amd64`).
 
 ## 3. Gateway
 
-- [ ] Tag `v0.9.0` on `main`, and wait for the *Release* workflow
+- [ ] Tag `v0.9.0` on `4caff9f`, and wait for the *Release* workflow
 - [ ] The GitHub release has the text of the changelog and the binaries for Linux x86, Linux ARM and macOS
 - [ ] Make the package `gateway` public in its settings on GitHub: the first publication may be private
 - [ ] On an x86 machine and on an ARM one, such as a Mac with an Apple processor, without any local image, follow [docs/getting-started.md](docs/getting-started.md#docker) from the start, and send a request
+
+## 4. Version 0.10
+
+- [ ] The change of license has been validated, before the first push of 0.10
+- [ ] The CI has passed, including the job *chart*, which installs the gateway in a cluster
+- [ ] The date in `CHANGELOG.md` is right
+
+### Identity provider
+
+- [ ] `api_auth`: an application calls a model with an access token of the provider, and a token made for another application is refused
+- [ ] `groups_claim`: the quotas of a group apply to a user who has just logged in, and no longer do after they leave the group and log in again
+
+### Private models
+
+- [ ] With `private_models`, a message with an invented name is answered by the internal model, and the external provider received nothing
+
+### Audit and network
+
+- [ ] An export `json` to the SIEM, or `otlp_logs` to an OpenTelemetry collector: the records arrive, and those of an outage arrive after it
+- [ ] An export `otlp_traces`: the request appears in the trace of an application that sends a `traceparent` header
+- [ ] Behind a real proxy, with `HTTPS_PROXY` and `NO_PROXY`: a streamed response, and the detection of personal data
+
+### Kubernetes
+
+Follow [docs/kubernetes.md](docs/kubernetes.md) on a real cluster:
+
+- [ ] Both pods are ready, and a request is anonymized
+- [ ] The tokens and the audit are still there after the pod of the gateway is deleted
+- [ ] If the network applies the NetworkPolicies, another pod can't reach piiserver
+- [ ] Through the ingress, a long streamed response arrives progressively
+
+Then tag `v0.10.0` on `main`, and check the same points as in the section 3. The private extensions have their own list, in their `README.md`.
