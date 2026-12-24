@@ -1,0 +1,154 @@
+{{- $name := include "burgonet.name" . }}
+{{- $component := dict "root" . "component" "gateway" }}
+{{- $config := include "burgonet.config" . }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "burgonet.labels" $component | nindent 4 }}
+data:
+  conf.yml: |
+    {{- $config | nindent 4 }}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "burgonet.labels" $component | nindent 4 }}
+  {{- with .Values.serviceAccount.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+# The gateway doesn't use the API of Kubernetes.
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "burgonet.labels" $component | nindent 4 }}
+spec:
+  type: {{ .Values.service.type }}
+  selector:
+    {{- include "burgonet.selector" $component | nindent 4 }}
+  ports:
+    - {name: gateway, port: 6191, targetPort: gateway}
+---
+# Never opened to the outside without an ingress
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}-internal
+  labels:
+    {{- include "burgonet.labels" $component | nindent 4 }}
+spec:
+  selector:
+    {{- include "burgonet.selector" $component | nindent 4 }}
+  ports:
+    - {name: admin, port: 6189, targetPort: admin}
+    - {name: chat, port: 6190, targetPort: chat}
+    - {name: metrics, port: 6192, targetPort: metrics}
+---
+# Never two instances at once, even during an update: they would share the same files.
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "burgonet.labels" $component | nindent 4 }}
+spec:
+  replicas: 1
+  serviceName: {{ $name }}-internal
+  selector:
+    matchLabels:
+      {{- include "burgonet.selector" $component | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "burgonet.labels" $component | nindent 8 }}
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      annotations:
+        # Restarts the gateway when its configuration changes.
+        checksum/config: {{ $config | sha256sum }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      serviceAccountName: {{ $name }}
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 45
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- include "burgonet.podSecurity" . | nindent 8 }}
+      containers:
+        - name: gateway
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default (printf "v%s" .Chart.AppVersion) }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            {{- include "burgonet.containerSecurity" . | nindent 12 }}
+          envFrom:
+            - secretRef:
+                name: {{ required "existingSecret is required: the name of a secret with BURGONET_ADMIN_SECRET" .Values.existingSecret }}
+          {{- with .Values.env }}
+          env:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          ports:
+            - {name: admin, containerPort: 6189}
+            - {name: chat, containerPort: 6190}
+            - {name: gateway, containerPort: 6191}
+            - {name: metrics, containerPort: 6192}
+          startupProbe:
+            tcpSocket: {port: gateway}
+            periodSeconds: 2
+            failureThreshold: 90
+          readinessProbe:
+            tcpSocket: {port: gateway}
+          livenessProbe:
+            tcpSocket: {port: gateway}
+            periodSeconds: 20
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            - {name: config, mountPath: /etc/burgonet, readOnly: true}
+            - {name: data, mountPath: /data}
+            - {name: tmp, mountPath: /tmp}
+      volumes:
+        - name: config
+          configMap:
+            name: {{ $name }}
+        - name: tmp
+          emptyDir: {}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+  # Kept when the release is uninstalled
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: [ReadWriteOnce]
+        {{- with .Values.persistence.storageClass }}
+        storageClassName: {{ . }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.persistence.size }}

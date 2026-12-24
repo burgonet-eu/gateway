@@ -19,6 +19,8 @@ docker compose up -d
 - The ports are only open to this machine. To open them to others, use a reverse proxy with https.
 - Inside a container, `127.0.0.1` is the container itself. To use Ollama on the same machine with Docker Desktop: `http://host.docker.internal:11434/api/chat`.
 
+For a cluster, see [Kubernetes](kubernetes.md).
+
 ## Installation
 
 1. **Download:** Download the appropriate binary for your operating system from the [releases page](https://github.com/burgonet-eu/gateway/releases).

@@ -8,6 +8,7 @@ The versions 0.8 and 0.9 are published together, with the tag `v0.9.0`.
 
 - [ ] The CI has passed on the pull requests of piiserver and of the gateway, and both are merged
 - [ ] The dates in the two `CHANGELOG.md` are right
+- [ ] From 0.10, `appVersion` in `charts/burgonet/Chart.yaml` is the version of the gateway, and the tag of piiserver in its `values.yaml` is published
 
 Start the gateway and piiserver from the sources, with the two repositories side by side:
 

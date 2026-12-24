@@ -1,0 +1,88 @@
+# See https://burgonet-eu.github.io/gateway/kubernetes/
+
+image:
+  repository: ghcr.io/burgonet-eu/gateway
+  # Version of the chart by default
+  tag: ""
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+
+# Configuration of the gateway: all the settings of docs/configuration.md. The addresses,
+# the ports and the location of the data are set by the chart.
+config:
+  admin_auth:
+    secret: "$BURGONET_ADMIN_SECRET"
+  audit:
+    retention_days: 184
+    content: none
+  models: []
+
+# Secret whose keys become environment variables, for the $VARIABLES of the configuration.
+# Required, with BURGONET_ADMIN_SECRET at least.
+existingSecret: ""
+# Other variables, such as HTTPS_PROXY
+env: []
+#  - name: HTTPS_PROXY
+#    value: http://proxy.example.com:3128
+
+# Tokens, usage and audit. The gateway only works with a single instance.
+persistence:
+  size: 10Gi
+  # Default class of the cluster if it is empty. Block storage, not a network file system.
+  storageClass: ""
+
+serviceAccount:
+  # For the identities of the clouds
+  annotations: {}
+podLabels: {}
+podAnnotations: {}
+
+service:
+  type: ClusterIP
+
+ingress:
+  enabled: false
+  className: ""
+  # The answers can be long, and are sent as they come: for example, for ingress-nginx,
+  # nginx.ingress.kubernetes.io/proxy-read-timeout: "600"
+  annotations: {}
+  # Names of the services to open. Empty: not opened.
+  hosts:
+    gateway: ""
+    admin: ""
+    chat: ""
+  # Secret of the certificate of these names
+  tlsSecret: ""
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    memory: 1Gi
+
+nodeSelector: {}
+tolerations: []
+affinity: {}
+
+# Detection of the personal data, at http://<release>-piiserver:8000
+piiserver:
+  enabled: true
+  replicas: 1
+  image:
+    repository: ghcr.io/burgonet-eu/piiserver
+    tag: v0.6.0
+    pullPolicy: IfNotPresent
+  env: []
+  # Only the gateway can call it, and it can't call anything. Needs a network that applies
+  # the NetworkPolicies.
+  networkPolicy: true
+  resources:
+    requests:
+      cpu: "1"
+      memory: 1Gi
+    limits:
+      memory: 4Gi
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}

@@ -1,0 +1,11 @@
+apiVersion: v2
+name: burgonet
+description: AI gateway with access control, quotas, protection of the personal data and audit
+type: application
+version: 0.1.0
+# Tag of the image of the gateway, without its v
+appVersion: "0.10.0"
+kubeVersion: ">=1.25.0-0"
+home: https://github.com/burgonet-eu/gateway
+sources:
+  - https://github.com/burgonet-eu/gateway

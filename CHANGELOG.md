@@ -13,6 +13,7 @@
 - `credentials` of a model: a key read in a file, which can change without a restart. See [docs/configuration.md](docs/configuration.md#credentials-of-the-providers)
 - `audit.exports`: the records are sent continuously to a SIEM or an OpenTelemetry collector, without any loss during an outage. See [docs/audit.md](docs/audit.md#continuous-export)
 - OpenTelemetry: traces of the requests, linked to those of the applications, and logs. See [docs/monitoring.md](docs/monitoring.md#opentelemetry)
+- Helm chart for Kubernetes. See [docs/kubernetes.md](docs/kubernetes.md)
 - The models can be reached through the proxy of the company. See [docs/configuration.md](docs/configuration.md#proxy-of-the-company)
 - The gateway is also a Rust library, to which other programs can add types of `credentials`. See [docs/extensions.md](docs/extensions.md)
 

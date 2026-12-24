@@ -31,3 +31,43 @@ jobs:
           [ -f test.log ] || exit 0
           grep -A6 'panicked at' test.log | cut -c1-600 | head -60 |
             awk '{ printf "%s%%0A", $0 } END { print "" }' | sed 's/^/::error title=Test failures::/'
+
+  chart:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Same version as the gateway
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          grep -x "appVersion: \"$version\"" charts/burgonet/Chart.yaml
+      - run: helm lint --strict charts/burgonet --set existingSecret=burgonet
+      - run: docker build -t burgonet-gw:ci .
+      - name: Cluster
+        run: |
+          kind create cluster --wait 120s
+          kind load docker-image burgonet-gw:ci
+          kubectl create secret generic burgonet \
+            --from-literal=BURGONET_ADMIN_SECRET="$(openssl rand -hex 32)"
+      - name: All the options are valid
+        run: |
+          helm template burgonet charts/burgonet -f charts/burgonet/ci/full-values.yaml |
+            kubectl apply --dry-run=server -f -
+      - name: Install, then change the configuration
+        run: |
+          install() {
+            helm upgrade --install burgonet charts/burgonet --wait --timeout 3m \
+              --set existingSecret=burgonet,piiserver.enabled=false \
+              --set image.repository=burgonet-gw,image.tag=ci "$@"
+          }
+          install
+          install --set config.currency=USD
+          kubectl rollout status statefulset/burgonet --timeout 2m
+          kubectl port-forward service/burgonet 16191:6191 &
+          sleep 3
+          status=$(curl -s -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:16191/v1/chat/completions)
+          test "$status" = 401
+      - name: Explain a failure
+        if: failure()
+        run: |
+          kubectl describe pods
+          kubectl logs statefulset/burgonet --tail 50

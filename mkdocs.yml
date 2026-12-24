@@ -11,6 +11,7 @@ validation:
 nav:
   - Home: index.md
   - Getting Started: getting-started.md
+  - Kubernetes: kubernetes.md
   - User Guide:
     - Use Cases: use-cases.md
     - Configuration: configuration.md
