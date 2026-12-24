@@ -74,6 +74,10 @@ pub struct ModelConfig {
     /// is unreachable, too slow, overloaded or broken.
     #[serde(default)]
     pub fallback_models: String,
+    /// `model_name` of the models to try in turn, instead of refusing a request
+    /// whose content can't be sent to the provider of this one.
+    #[serde(default)]
+    pub private_models: String,
     /// How long the provider can stay silent.
     #[serde(default = "default_timeout_seconds")]
     pub timeout_seconds: u64,
@@ -282,7 +286,9 @@ impl ServerConf {
                     model.location
                 );
             }
-            if model.is_embeddings() && split_list(&model.fallback_models).next().is_some() {
+            let others =
+                || split_list(&model.fallback_models).chain(split_list(&model.private_models));
+            if model.is_embeddings() && others().next().is_some() {
                 bail!(
                     "Location {}: no fallback is possible for embeddings, the vectors of \
                      different models can't be compared",
@@ -293,10 +299,10 @@ impl ServerConf {
             if model.prices.is_none() && quotas.iter().any(|quota| quota.max_cost.is_some()) {
                 bail!("Location {}: max_cost requires prices", model.location);
             }
-            if let Some(unknown) = split_list(&model.fallback_models)
-                .find(|name| !self.models.iter().any(|model| model.model_name == *name))
+            if let Some(unknown) =
+                others().find(|name| !self.models.iter().any(|model| model.model_name == *name))
             {
-                bail!("Location {}: unknown fallback model {unknown}", model.location);
+                bail!("Location {}: unknown fallback or private model {unknown}", model.location);
             }
         }
         Ok(())
@@ -404,6 +410,7 @@ mod tests {
         assert!(check(quotas).unwrap_err().contains("requires prices"));
         assert_eq!(check("fallback_models: 'm'"), Ok(()));
         assert!(check("fallback_models: 'm, other'").unwrap_err().ends_with("model other"));
+        assert!(check("private_models: 'm, other'").unwrap_err().ends_with("model other"));
     }
 
     #[test]
@@ -416,6 +423,7 @@ mod tests {
         for url in ["https://a.eu/v1/embeddings", "https://a.eu/embeddings?api-version=1"] {
             let error = conf(url, "fallback_models: m").check().unwrap_err().to_string();
             assert!(error.contains("no fallback"), "{error}");
+            assert!(conf(url, "private_models: m").check().is_err());
             conf(url, "").check().unwrap();
         }
         assert!(!conf("https://a.eu/chat?next=/embeddings", "").models[0].is_embeddings());

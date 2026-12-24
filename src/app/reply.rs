@@ -103,6 +103,12 @@ impl Refusal {
         self.body["error"]["message"].as_str().unwrap_or_default()
     }
 
+    /// Whether the content may be sent to a model of the company, but not to this one.
+    pub fn is_about_content(&self) -> bool {
+        use audit::Refusal::*;
+        matches!(self.reason, Some(Blacklist | Pii | CheckUnavailable))
+    }
+
     /// The details are only for the log.
     pub fn internal(e: impl fmt::Display) -> Self {
         error!("{e:#}");

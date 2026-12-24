@@ -28,7 +28,7 @@ cloud based LLM providers or self-hosted models via that single entrypoint, it c
 - 🤖 **Provider Management**: Configure multiple LLM providers (OpenAI, Claude, DeepSeek, Ollama, etc.)
 - ⏱️ **Rate Limiting**: Built-in rate limiting with configurable thresholds
 - 🖥️ **Embedded Web UI**: Built-in admin interface for configuration and monitoring
-- 🔒 **PII Protection**: Detect personal data with [piiserver](https://github.com/burgonet-eu/piiserver), then block the request, or replace the data by placeholders and restore it in the response
+- 🔒 **PII Protection**: Detect personal data with [piiserver](https://github.com/burgonet-eu/piiserver), then block the request, send it to a model on your servers instead of the cloud, or replace the data by placeholders and restore it in the response
 - 👤 **Single Sign-On**: Admin, auditor and user roles from your identity provider (OpenID Connect)
 - 📈 **Prometheus Metrics**: Built-in Prometheus endpoint for monitoring and alerting
 - 🔐 **Trusted Header Authentication**: Support for authentication via trusted HTTP headers

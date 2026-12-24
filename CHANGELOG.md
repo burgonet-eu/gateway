@@ -6,6 +6,7 @@
 - **New license**: the GNU AGPL, version 3 or later, replaces the Commons Clause. The gateway can be used in production for free. See [docs/about.md](docs/about.md)
 
 ✨ New Features
+- `private_models`: a request with personal data or forbidden words is answered by a model of your company, instead of being refused. See [docs/pii-protection.md](docs/pii-protection.md#keep-the-sensitive-requests-in-the-company)
 - `api_auth`: the applications call the models with the access tokens of your identity provider, such as Entra ID or Keycloak. See [docs/authentication.md](docs/authentication.md#applications-of-the-users)
 - `groups_claim`: the groups of your identity provider are used by the quotas and the rights. They are the same for all the tokens of a user. See [docs/authentication.md](docs/authentication.md#groups-of-the-identity-provider)
 - `credentials` of a model: a key read in a file, which can change without a restart. See [docs/configuration.md](docs/configuration.md#credentials-of-the-providers)

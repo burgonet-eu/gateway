@@ -10,6 +10,7 @@ The open source gateway relies on open standards, and needs nothing specific to 
 |---|---|
 | Models of Azure OpenAI, with a key | A location with the [v1 API](configuration.md#azure-openai) |
 | Models on your servers: vLLM, Ollama, llama.cpp | A location for each, also as a [fallback](configuration.md#fallback) of the cloud |
+| Both, and data that must not leave | [Private models](pii-protection.md#keep-the-sensitive-requests-in-the-company) for the requests with personal data |
 | Entra ID, Keycloak, Authentik, Google | [Login of the web UI](authentication.md#openid-connect), of the [applications](authentication.md#applications-of-the-users) and of the [MCP clients](mcp.md#login-of-the-clients), with the [groups](authentication.md#groups-of-the-identity-provider) of your company |
 | Secrets that change: Kubernetes, Vault | A key [read in a file](configuration.md#credentials-of-the-providers) |
 | Prometheus | [Metrics](monitoring.md) |

@@ -173,6 +173,9 @@ pub struct GatewayContext {
     /// For the audit: what the provider answered.
     response_body: Vec<u8>,
     pub anonymized: bool,
+    /// The content could not be sent to the requested model: it must not be found
+    /// in the audit either.
+    is_private: bool,
     keep_response: bool,
     pub tally: Tally,
     /// The client expects the format of the Responses API.
@@ -195,6 +198,7 @@ impl GatewayContext {
             request_body: Bytes::new(),
             response_body: Vec::new(),
             anonymized: false,
+            is_private: false,
             keep_response: gateway.audit.wants_content(),
             tally: Tally::default(),
             responses: None,
@@ -418,8 +422,26 @@ impl BurgonetGateway {
             // Not anonymized: must not be found in the audit.
             ctx.request_body = Bytes::new();
         }
-        let outgoing = outgoing?;
-        self.forward(session, ctx, api, &consumer, &json, outgoing).await
+        let refusal = match outgoing {
+            Ok(outgoing) => {
+                let fallbacks = split_list(&model.fallback_models);
+                return self
+                    .forward(session, ctx, api, &consumer, &json, model, outgoing, fallbacks)
+                    .await;
+            }
+            Err(refusal) => refusal,
+        };
+        if !refusal.is_about_content() {
+            return Err(refusal.into());
+        }
+        // The fallback models are not tried: they may be outside of the company.
+        let mut names = split_list(&model.private_models);
+        let next = self.next_fallback(&mut names, api, model, &consumer, &json, ctx.time).await;
+        let Some(next) = next else { return Err(refusal.into()) };
+        info!("{} Sent to {} instead: {refusal}", ctx.request_id, next.model.location);
+        ctx.is_private = true;
+        ctx.detail = Some(format!("Sent to a private model: {}", refusal.message()));
+        self.forward(session, ctx, api, &consumer, &json, model, next, names).await
     }
 
     /// First model with this name, among the locations open to the user.
@@ -519,6 +541,7 @@ impl BurgonetGateway {
 
     /// Sends the request to the provider, or else to the fallback models, and
     /// the response to the client.
+    #[allow(clippy::too_many_arguments)]
     async fn forward<'a>(
         &'a self,
         session: &mut Session,
@@ -526,10 +549,10 @@ impl BurgonetGateway {
         api: Api,
         consumer: &Consumer,
         json: &Value,
+        requested: &ModelConfig,
         mut outgoing: Outgoing<'a>,
+        mut fallbacks: impl Iterator<Item = &'a str>,
     ) -> Result<(), Failure> {
-        let requested = outgoing.model;
-        let mut fallbacks = split_list(&requested.fallback_models);
         loop {
             let model = outgoing.model;
             ctx.model = Some(model.clone());
@@ -754,6 +777,7 @@ impl BurgonetGateway {
             // It must not be found in the logs either.
             Some(audit::Refusal::Pii | audit::Refusal::CheckUnavailable) => None,
             _ if trace.is_some() && self.conf.audit.content.is_none() => None,
+            _ if ctx.is_private => None,
             _ if ctx.anonymized => Some(Content::Anonymized { request, response }),
             _ => Some(Content::Original { request, response }),
         };

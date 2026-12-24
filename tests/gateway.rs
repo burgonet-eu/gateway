@@ -1645,6 +1645,95 @@ fn configuration_is_reloaded() {
 }
 
 #[test]
+fn sensitive_requests_stay_in_the_company() {
+    let mock = Arc::<Provider>::default();
+    let url = format!("http://127.0.0.1:{}", start_mock(mock.clone()));
+    let model = |name: &str, extra: Value| {
+        let mut model = json!({
+            "location": format!("/{name}"), "model_name": name, "parser": "openai",
+            "proxy_pass": format!("{url}/{name}")});
+        model.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        model
+    };
+    let block = |service: &str| json!({"url": service, "default": "block"});
+    let service = format!("{url}/service");
+    let private = "finance-only, broken, local";
+    let gateway = Gateway::start_conf(
+        json!({"admin_auth": {"secret": ADMIN_SECRET}, "audit": {"content": "full"}, "models": [
+            model("cloud", json!({"anonymization": block(&service),
+                "blacklist_words": "mycorp", "private_models": private,
+                "fallback_models": "other-cloud"})),
+            model("cloud-old-check", json!({
+                "pii_protection_url": format!("{url}/pii"), "private_models": "local"})),
+            model("unchecked", json!({
+                "anonymization": block("http://127.0.0.1:1"), "private_models": "local"})),
+            model("all-down", json!({"anonymization": block(&service),
+                "private_models": "broken", "fallback_models": "other-cloud"})),
+            model("claude", json!({
+                "parser": "anthropic", "anonymization": block(&service),
+                "private_models": "local"})),
+            model("only-refused", json!({"anonymization": block(&service),
+                "private_models": "finance-only"})),
+            model("other-cloud", json!({})),
+            model("finance-only", json!({"disabled_groups": "it"})),
+            // Its own fallback is not used for the sensitive requests.
+            model("broken", json!({"fallback_models": "other-cloud"})),
+            model("local", json!({})),
+        ]}),
+        |_| {},
+    );
+    let ask = |model: &str, content: &str| {
+        let messages = json!([{"role": "user", "content": content}]);
+        let response = gateway.unified(model, json!({"messages": messages}));
+        let used = response.headers().get("x-burgonet-model");
+        (response.status().as_u16(), used.map(|name| name.to_str().unwrap().to_owned()))
+    };
+    let by = |name: &str| (200, Some(name.to_owned()));
+
+    assert_eq!(ask("cloud", "Hello"), by("cloud"));
+    assert_eq!(mock.take("/cloud").len(), 1);
+    for (model, content) in [
+        ("cloud", "I am Mrs Peeters"),
+        ("cloud", "The plans of MyCorp"),
+        ("cloud-old-check", "I am Dusse"),
+        ("unchecked", "Hello"),
+    ] {
+        assert_eq!(ask(model, content), by("local"), "{model}: {content}");
+        let received = &mock.take("/local")[0].body;
+        assert_eq!(
+            (&received["model"], &received["messages"][0]["content"]),
+            (&json!("local"), &json!(content))
+        );
+    }
+    // Not lost in the fallbacks of a cloud when the private models are down.
+    assert_eq!(ask("all-down", "I am Mrs Peeters").0, 503);
+    // No private model for this user: refused as before.
+    assert_eq!(ask("only-refused", "I am Mrs Peeters").0, 403);
+
+    // On its location, a model only has those with the same format.
+    assert_eq!(gateway.chat("/cloud", "I am Mrs Peeters").status(), 200);
+    assert_eq!(mock.take("/local").len(), 1);
+    assert_eq!(gateway.chat("/claude", "I am Mrs Peeters").status(), 403);
+
+    for path in ["/cloud", "/unchecked", "/all-down", "/claude", "/only-refused", "/other-cloud"] {
+        assert!(mock.take(path).is_empty(), "{path}");
+    }
+    assert!(!mock.take("/broken").is_empty());
+    let log = gateway.log();
+    assert!(log.contains("Sent to /local instead"), "{log}");
+    assert!(!log.contains("Peeters") && !log.contains("MyCorp"), "{log}");
+    // The audit says what happened, without the content.
+    let records = gateway.audit("model=local", 5);
+    assert_eq!(records.len(), 5);
+    for record in records {
+        assert_eq!(record["status"], 200);
+        assert!(record["detail"].as_str().unwrap().starts_with("Sent to a private model: "));
+        assert!(record.get("request").is_none() && record.get("response").is_none(), "{record}");
+    }
+    assert!(gateway.audit("text=Peeters", 0).is_empty());
+}
+
+#[test]
 fn credentials_are_renewed() {
     let mock = Arc::<Provider>::default();
     let url = format!("http://127.0.0.1:{}", start_mock(mock.clone()));

@@ -1,8 +1,9 @@
 # PII protection
 
-The gateway can check the requests for personal data (*personally identifiable information*, PII) before they leave for a provider. For each model, it can either:
+The gateway can check the requests for personal data (*personally identifiable information*, PII) before they leave for a provider. For each model, it can:
 
-- **block** the requests that contain some, with `pii_protection_url`;
+- **block** the requests that contain some, with `pii_protection_url` or the type `block`;
+- **keep them in the company**, with [`private_models`](#keep-the-sensitive-requests-in-the-company);
 - **anonymize** them, with `anonymization`: personal data is replaced by placeholders, and the real values are restored in the response, streamed or not.
 
 ```
@@ -25,6 +26,34 @@ The detection is done by [piiserver](https://github.com/burgonet-eu/piiserver), 
 ```
 
 A request where piiserver finds PII, of any type, is refused with a 403. **What it misses is sent to the provider**, such as some names and dates of birth. Use its version 0.5 or later: the previous ones miss most names. It also refuses the requests that mention a city or a country, which are a type of PII: to let them through, use `PII_LABELS` in piiserver, or `anonymization` below.
+
+## Keep the sensitive requests in the company
+
+Instead of being refused, a request can be answered by a model that runs on your servers:
+
+```yaml
+  - model_name: "gpt-6-luna"
+    # ...
+    anonymization:
+      url: "http://127.0.0.1:8001"
+      default: block                  # any personal data
+      types:
+        CITY: allow
+    blacklist_words: "project-x"
+    private_models: "gemma2:2b-instruct-q6_K"
+```
+
+The models of `private_models` are tried in turn when the content of a request can't be sent to the provider: personal data to block, an [attachment](#attachments), a word of `blacklist_words`, or an analysis that is not possible because piiserver is down. They are the `model_name` of other locations.
+
+- **Only name models of your company there**: they receive the request as it is, with its personal data. The gateway can't check where they are.
+- If none of them answers, the request fails. The `fallback_models` are not used, neither those of the first model nor those of the private ones: they may be elsewhere.
+- All the checks of the private model apply: groups, quotas, blacklist, PII protection.
+- The types to `anonymize` don't change the model: the request goes to the provider with placeholders. Use `block` for those that must stay.
+- The `X-Burgonet-Model` response header names the model that answered. The audit says why it was used, without the content, even with `content: full`.
+- The whole conversation is analysed each time: once it contains personal data, it stays on the private model.
+- On a location, only the private models with the same format are tried. The unified API has no such limit.
+
+The detection [misses some personal data](#pii-protection): it reduces what leaves, without any guarantee.
 
 ## Anonymize
 
