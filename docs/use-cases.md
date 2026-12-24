@@ -3,8 +3,9 @@
 Explore common scenarios and configurations:
 
 - [Departmental Access Control](#departmental-access-control)
-- [Cost Management with Quotas](#cost-management)
-- [Preventing Data Leakage](#data-leakage-prevention)
+- [Restrict Keywords](#restrict-keywords)
+- [Preventing the Leakage of Personal Data](#prevent-the-leakage-of-personal-data)
+- [Cost Management with Quotas](#cost-management-with-quotas)
 
 ### Departmental Access Control
 Let's consider an organization with three departments:
@@ -43,39 +44,45 @@ On the external models, the IT Department shares a quota and the Finance Departm
 
 ### Restrict keywords
 
-	⚠️ Implemented, to be documented 
+Refuse the requests that contain some words, such as the name of a project or the label of your confidential documents:
 
-![image-20250116135914752](img/screenshots/image-20250116135914752.png)
+```yaml
+    blacklist_words: "confidential, project falcon"
+```
 
-
-### Prevent leakage of personal idenfier & information leak
-
-
-!!! note 
-    ⚠️ Implemented, to be documented
-
+The words are separated by commas. The case is ignored, and a part of a word is enough: `secret` also refuses `secretary`.
 
 ```bash
-curl http://127.0.0.1:8080/ollama/gemma2/2b/ -i  \
--H "Authorization: Bearer your-token-here" \
--d '{
-  "model": "gemma2:2b-instruct-q6_K",                                                                                                                        "messages": [
-    {
-      "role": "user",
-      "content": "Hi my name is Jean-Claude Dusse"
-    }
-  ] ,
-  "stream": false
-}'
-HTTP/1.1 403 Forbidden
-Server: openresty/1.21.4.1
-Date: Thu, 16 Jan 2025 13:01:06 GMT
-Content-Type: text/plain
-Transfer-Encoding: chunked
-Connection: keep-alive
-
-Request contains sensitive personal information
+curl http://127.0.0.1:6191/v1/chat/completions \
+  -H "Authorization: Bearer YOUR_API_KEY" \
+  -d '{"model": "claude-haiku-5-5", "messages": [{"role": "user", "content": "Summarise this Confidential report"}]}'
 ```
+
+```json
+{"error":{"message":"Blacklisted word found in request body","type":"permission_error","param":null,"code":"content_not_allowed"}}
+```
+
+The status is 403, and nothing is sent to the provider. The refusal is in the [audit](audit.md).
+
+
+### Prevent the leakage of personal data
+
+With [piiserver](https://github.com/burgonet-eu/piiserver), replace the personal data before it reaches the provider, and refuse the most sensitive:
+
+```yaml
+    anonymization:
+      url: "http://127.0.0.1:8001"
+      types:
+        CREDITCARDNUMBER: block
+```
+
+The provider receives placeholders such as `[EMAIL_1]`, and the user sees the real values in the response. A payment card number is refused with a 403:
+
+```json
+{"error":{"message":"Personal data found in the request: CREDITCARDNUMBER","type":"permission_error","param":null,"code":"pii_found"}}
+```
+
+The detection misses some personal data: see [PII protection](pii-protection.md) for its limits, and to refuse all the requests that contain some.
 
 ### Cost Management with Quotas
 
@@ -113,6 +120,3 @@ models:
         max_tokens:
           month: 10000000
 ```
-
-
-

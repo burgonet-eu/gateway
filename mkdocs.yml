@@ -1,4 +1,12 @@
 site_name: Burgonet Gateway Documentation
+site_url: https://burgonet-eu.github.io/gateway/
+repo_url: https://github.com/burgonet-eu/gateway
+
+# Broken links fail the build in strict mode
+validation:
+  links:
+    anchors: warn
+    unrecognized_links: warn
 
 nav:
   - Home: index.md

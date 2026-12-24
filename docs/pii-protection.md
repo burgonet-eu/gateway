@@ -14,7 +14,7 @@ User                                                      ← I have written to 
 The detection is done by [piiserver](https://github.com/burgonet-eu/piiserver), that you host: `anonymization` needs its version 0.3 or later. Prefer its version 0.5 or later: its default model finds much more personal data, and its licence allows commercial use, unlike the one of the previous versions.
 
 !!! warning "This is not a guarantee of anonymity"
-    The detection is statistical: **some personal data will reach the provider**. For example, the default model of piiserver 0.5 masks 35 of 40 full names in a small test, and doesn't recognise the date of birth in "Je suis né le 12 mars 1980". A person can also be recognised from the rest of the text.
+    The detection is statistical: **some personal data will reach the provider**. For example, the default model of piiserver 0.6 masks 34 of 40 full names in a small test, or 35 with its image for GPU, and doesn't recognise the date of birth in "Je suis né le 12 mars 1980". A person can also be recognised from the rest of the text.
 
     This reduces the exposure of personal data. Under the GDPR, it is at best a *pseudonymisation*: what is sent is still personal data, and the provider is still a processor that needs a contract and a legal basis.
 
@@ -49,7 +49,7 @@ A request where piiserver finds PII, of any type, is refused with a 403. **What 
 | `instruction`     | `true`      | [Tell the model](#instruction-to-the-model) to keep the placeholders |
 | `timeout_seconds` | `120`       | Time limit for the analysis of a request |
 
-The types are listed by `curl http://127.0.0.1:8001/labels`. The default model of piiserver 0.5 knows `ACCOUNTNUM`, `ADDRESS`, `CITY` (and countries), `CREDITCARDNUMBER`, `DATEOFBIRTH`, `EMAIL`, `IDCARDNUM`, `NAME`, `PASSWORD`, `TELEPHONENUM` and `USERNAME`. More can be enabled with its `PII_LABELS` setting, such as `HEALTHDATA` or `IPADDRESS`. It may give the wrong one. To block a type, consider blocking those that look like it.
+The types are listed by `curl http://127.0.0.1:8001/labels`. The default model of piiserver, since its version 0.5, knows `ACCOUNTNUM`, `ADDRESS`, `CITY` (and countries), `CREDITCARDNUMBER`, `DATEOFBIRTH`, `EMAIL`, `IDCARDNUM`, `NAME`, `PASSWORD`, `TELEPHONENUM` and `USERNAME`. More can be enabled with its `PII_LABELS` setting, such as `HEALTHDATA` or `IPADDRESS`. It may give the wrong one. To block a type, consider blocking those that look like it.
 
 The gateway doesn't start if the configuration is wrong, including an unknown type. **When you update piiserver to 0.5**, replace at the same time the types that no longer exist: `GIVENNAME` and `SURNAME` by `NAME`, `STREET`, `BUILDINGNUM` and `ZIPCODE` by `ADDRESS`, `SOCIALNUM`, `TAXNUM` and `DRIVERLICENSENUM` by `IDCARDNUM`. If piiserver doesn't answer yet at this time, the types are checked by the first request. Restart the gateway after changing the model of piiserver.
 
