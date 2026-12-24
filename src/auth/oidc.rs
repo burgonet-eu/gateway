@@ -5,6 +5,7 @@
 //!
 //! The protocol and the verification of the ID tokens are left to the openidconnect crate.
 use super::config::{OidcConf, RoleMapping};
+use super::directory::Directory;
 use super::policy::{Identity, ProviderGroups, Role};
 use super::provider::{Provider, SIGNING_ALGORITHMS};
 use super::session::{Store, random_id};
@@ -24,6 +25,7 @@ use openidconnect::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Duration;
 use subtle::ConstantTimeEq;
 
@@ -102,10 +104,15 @@ pub struct Oidc {
     redirect_url: RedirectUrl,
     provider: Provider,
     logins: Store<PendingLogin>,
+    directory: Option<Arc<Directory>>,
 }
 
 impl Oidc {
-    pub fn new(conf: &OidcConf, public_url: &url::Url) -> Result<Self> {
+    pub fn new(
+        conf: &OidcConf,
+        public_url: &url::Url,
+        directory: Option<Arc<Directory>>,
+    ) -> Result<Self> {
         let provider = Provider::new(&conf.issuer)?;
         if conf.client_id.is_empty() {
             bail!("The OIDC client_id is empty");
@@ -128,6 +135,7 @@ impl Oidc {
             redirect_url: RedirectUrl::from_url(public_url.join("/auth/callback")?),
             logins: Store::new(LOGIN_LIFETIME, MAX_PENDING_LOGINS),
             conf: conf.clone(),
+            directory,
         })
     }
 
@@ -211,7 +219,10 @@ impl Oidc {
             result => result,
         }
         .context("ID token refused")?;
-        let claims = serde_json::to_value(claims).context("claims")?;
+        let mut claims = serde_json::to_value(claims).context("claims")?;
+        if let Some(directory) = &self.directory {
+            directory.complete(&self.conf, &mut claims).await?;
+        }
         Ok((identify(&self.conf, &claims)?, login.return_to))
     }
 
@@ -268,6 +279,16 @@ pub(super) fn identify(conf: &OidcConf, claims: &Value) -> Result<Identity, Logi
     Ok(Identity { user: user.to_owned(), role, groups: provider_groups(conf, claims)? })
 }
 
+/// Entra ID replaces a list that is too long by a link.
+fn is_too_long(claims: &Value, name: &str) -> bool {
+    claims["_claim_names"].get(name).is_some() || name == "groups" && claims["hasgroups"] == true
+}
+
+/// Whether the token contains the groups of the user, even if there are none.
+pub(super) fn has_groups(claims: &Value, name: &str) -> bool {
+    !is_too_long(claims, name) && find_claim(claims, name).is_some_and(|groups| !groups.is_null())
+}
+
 /// Reads the groups of the user, if they come from the provider.
 ///
 /// Groups can take rights away: without the claim, the account is refused rather
@@ -275,10 +296,7 @@ pub(super) fn identify(conf: &OidcConf, claims: &Value) -> Result<Identity, Logi
 fn provider_groups(conf: &OidcConf, claims: &Value) -> Result<Option<ProviderGroups>, LoginError> {
     let Some(name) = &conf.groups_claim else { return Ok(None) };
     let denied = |reason: String| Err(LoginError::Denied(reason));
-    // Entra ID replaces a list that is too long by a link.
-    let is_too_long = claims["_claim_names"].get(name).is_some()
-        || name == "groups" && claims["hasgroups"] == true;
-    if is_too_long {
+    if is_too_long(claims, name) {
         return denied(format!("too many groups for the claim {name:?}"));
     }
     let values: Vec<&str> = match find_claim(claims, name) {
@@ -388,7 +406,7 @@ mod tests {
         let new = |issuer: &str, roles: &str| {
             let mut conf = conf(&format!("roles: {roles}"));
             conf.issuer = issuer.to_string();
-            Oidc::new(&conf, &url).is_ok()
+            Oidc::new(&conf, &url, None).is_ok()
         };
         assert!(new("https://idp", "{admin: [a]}"));
         assert!(new("http://127.0.0.1:8080/realms/a", "{admin: [a]}"));

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 //! Configuration of the authentication, see docs/authentication.md.
+use crate::credentials::ExtensionConf;
 use anyhow::{Context, Result, bail};
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
@@ -70,6 +71,8 @@ pub struct OidcConf {
     /// values are ignored, unless it is empty: all of them are then used as they are.
     #[serde(default)]
     pub groups: BTreeMap<String, String>,
+    /// How to find the groups when they are not in the token, given by an extension.
+    pub groups_lookup: Option<ExtensionConf>,
 }
 
 /// Values of the claim that give each role. Accounts matching none can't log in.

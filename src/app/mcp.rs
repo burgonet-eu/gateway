@@ -17,7 +17,7 @@ use super::reply::Failure;
 use super::upstream::Response;
 use crate::anonymize::Outcome;
 use crate::audit;
-use crate::auth::AccessTokens;
+use crate::auth::{AccessTokens, Directory};
 use crate::config::ServerConf;
 use crate::groups::Consumer;
 use crate::mcp::accounts::Accounts;
@@ -72,7 +72,11 @@ pub struct Mcp {
 }
 
 impl Mcp {
-    pub fn new(conf: &ServerConf, db: Arc<Database>) -> anyhow::Result<Self> {
+    pub fn new(
+        conf: &ServerConf,
+        db: Arc<Database>,
+        directory: Option<Arc<Directory>>,
+    ) -> anyhow::Result<Self> {
         // The users must be known by the page where they link their accounts.
         let admin_auth = conf.admin_auth.as_ref().filter(|auth| auth.oidc.is_some());
         let public_url = admin_auth.and_then(|auth| auth.public_url.as_deref());
@@ -95,7 +99,7 @@ impl Mcp {
         }
         let access_tokens = conf.mcp_auth.as_ref();
         let access_tokens =
-            access_tokens.map(|auth| AccessTokens::new(auth, conf.admin_auth.as_ref()));
+            access_tokens.map(|auth| AccessTokens::new(auth, conf.admin_auth.as_ref(), directory));
         let names: Vec<_> = conf.mcp_servers.iter().map(|server| server.name.as_str()).collect();
         let ambiguous = crate::mcp::hub::ambiguous(&names);
         if !ambiguous.is_empty() {

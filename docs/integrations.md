@@ -21,8 +21,8 @@ What belongs to a cloud is in [extensions](extensions.md), maintained by the aut
 
 | Extension | |
 |---|---|
-| **Microsoft Azure**: models without any key, with the managed identity of a virtual machine, App Service, Container Apps or AKS | Available for pilot projects |
-| **Amazon Web Services**: models of Bedrock without any key, with the role of a virtual machine (EC2), a container (ECS) or a pod (EKS) | Available for pilot projects |
+| **Microsoft Azure**: models without any key, with the managed identity of a virtual machine, App Service, Container Apps or AKS. Audit in Microsoft Sentinel. Groups of Entra ID without the limit of the tokens. Bicep templates of a deployment in a private network | Available for pilot projects |
+| **Amazon Web Services**: models of Bedrock without any key, with the role of a virtual machine (EC2), a container (ECS) or a pod (EKS). Audit in CloudWatch Logs | Available for pilot projects |
 | **Yours**: an internal service of secrets, a private model, a security tool | On request |
 
 Installation in your environment, connection to your identity provider, choice of the models and rules of protection are also possible as a service.

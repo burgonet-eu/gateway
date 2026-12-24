@@ -154,6 +154,8 @@ admin_auth:
 - **A token without this claim is refused**, because being in no group can give more rights. Put it in the ID tokens and in the access tokens.
 - Entra ID leaves out the list of the members of [many groups](https://learn.microsoft.com/entra/identity-platform/access-token-claims-reference): they are refused too. Use app roles, with `groups_claim: roles`, or only the groups assigned to the application.
 
+- With an [extension](extensions.md#groups-of-the-users), `groups_lookup` asks the directory of the company for the groups that are not in a token, instead of refusing it. They are asked again after 5 minutes. If the directory doesn't answer, the previous ones are used for an hour at most.
+
 Removing `groups_claim` erases these groups at the next start.
 
 ## Applications of the users

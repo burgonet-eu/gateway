@@ -5,7 +5,7 @@ use crate::anonymize::AnonymizationConf;
 use crate::audit::ExportConf;
 use crate::auth::{AdminAuthConf, ApiAuthConf, McpAuthConf, TrustedProxy, is_loopback};
 use crate::cost::{Amount, Prices};
-use crate::credentials::CredentialsConf;
+use crate::credentials::ExtensionConf;
 use crate::mcp::McpServerConf;
 use crate::mcp::accounts::AccountsConf;
 use crate::pii::DetectionConf;
@@ -59,7 +59,7 @@ pub struct ModelConfig {
     pub api_key: String,
     /// Instead of `api_key`, when it changes while the gateway is running.
     #[serde(default)]
-    pub credentials: Option<CredentialsConf>,
+    pub credentials: Option<ExtensionConf>,
     #[serde(default)]
     pub disabled_groups: String,
     #[serde(default)]

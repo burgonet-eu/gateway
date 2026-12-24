@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.11.0] - Unreleased
+
+✨ New Features
+- Extensions can sign the exports of the audit, and ask a directory for the groups that are not in the tokens (`groups_lookup`). See [docs/extensions.md](docs/extensions.md)
+
+🐛 Fixes
+- The exports of the audit are divided when they are larger than 950 kB, that many systems refuse: with the bodies or many records, OpenTelemetry could be blocked by such a request
+- `conf.yml` stops the gateway in 10 seconds instead of 5 minutes, and the example of the README uses an address that exists
+
 ## [0.10.0] - 2026-12-24
 
 ⚠️ Upgrade notes

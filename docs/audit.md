@@ -109,7 +109,7 @@ audit:
 | `url` | Address that receives `POST` requests |
 | `format` | `json`: an array of records, with the [fields](#fields) of the audit. `otlp_logs` and `otlp_traces`: [OpenTelemetry](monitoring.md#opentelemetry), as JSON over HTTP |
 | `headers` | A value that starts with `$` is read in an environment variable |
-| `credentials` | A token that changes, as for the [models](configuration.md#credentials-of-the-providers) |
+| `credentials` | A token that changes, as for the [models](configuration.md#credentials-of-the-providers), or a signature given by an [extension](extensions.md#signature-of-the-exports) |
 | `bodies` | `true` to also send the bodies. Requires `content: full`, not possible for the traces |
 
 An export starts with the records that follow its first activation. The older ones can be [downloaded](#api).

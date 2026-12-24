@@ -24,8 +24,9 @@ mod streaming;
 mod token_limit;
 mod tokens;
 
+pub use crate::auth::GroupLookup;
 pub use crate::credentials::{
-    Credentials, Extensions, Renewed, Settings, Token, TokenError, TokenSource,
+    Credentials, Extensions, Renewed, RequestSigner, Settings, Token, TokenError, TokenSource,
 };
 
 use crate::app::admin::HttpAdminApp;
@@ -87,10 +88,13 @@ pub fn run(extensions: Extensions) -> Result<()> {
     if oidc.is_none_or(|oidc| oidc.groups_claim.is_none()) {
         groups::forget_provider(&db)?;
     }
-    let admin_auth = AdminAuth::new(conf.admin_auth.as_ref(), &conf.admin_host, db.clone())?;
+    let directory = extensions.directory(oidc).context("admin_auth.oidc.groups_lookup")?;
+    let admin_auth =
+        AdminAuth::new(conf.admin_auth.as_ref(), &conf.admin_host, db.clone(), directory.clone())?;
     let api_tokens = match &conf.api_auth {
         Some(auth) => {
-            let tokens = ApiTokens::new(auth, conf.admin_auth.as_ref()).context("api_auth")?;
+            let tokens = ApiTokens::new(auth, conf.admin_auth.as_ref(), directory.clone())
+                .context("api_auth")?;
             Some(Arc::new(tokens))
         }
         None => None,
@@ -98,7 +102,7 @@ pub fn run(extensions: Extensions) -> Result<()> {
 
     let anonymizers = anonymizers(&conf)?;
     let credentials = extensions.credentials(&conf)?;
-    let mcp = Arc::new(Mcp::new(&conf, db.clone())?);
+    let mcp = Arc::new(Mcp::new(&conf, db.clone(), directory)?);
 
     let audit = Arc::new(Audit::open(&conf.audit, &conf.audit_directory())?);
     if conf.audit.content.is_none() {

@@ -4,6 +4,7 @@
 //! Access tokens given by the identity provider to the MCP clients of the users.
 //! The gateway is only a protected resource (RFC 9728): it doesn't issue any.
 use super::config::{AdminAuthConf, OidcConf, is_loopback};
+use super::directory::Directory;
 use super::oidc::{LoginError, identify};
 use super::policy::Identity;
 use super::provider::{Provider, SIGNING_ALGORITHMS};
@@ -13,6 +14,7 @@ use openidconnect::core::{CoreJwsSigningAlgorithm, CoreProviderMetadata};
 use openidconnect::{JsonWebKey, JsonWebKeyId};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::sync::Arc;
 
 /// Difference accepted between the clocks, for tokens that are not valid yet.
 const CLOCK_SKEW: f64 = 60.0;
@@ -54,6 +56,7 @@ pub struct ApiAuthConf {
 struct Verifier {
     oidc: OidcConf,
     provider: Provider,
+    directory: Option<Arc<Directory>>,
 }
 
 /// Tokens accepted by the models
@@ -154,7 +157,11 @@ fn has_valid_signature(token: &Unverified, metadata: &CoreProviderMetadata) -> b
 
 impl Verifier {
     /// The provider and the names of the users are those of the web pages.
-    fn new(audiences: &[String], admin_auth: Option<&AdminAuthConf>) -> Result<Self> {
+    fn new(
+        audiences: &[String],
+        admin_auth: Option<&AdminAuthConf>,
+        directory: Option<Arc<Directory>>,
+    ) -> Result<Self> {
         let oidc = admin_auth.and_then(|auth| auth.oidc.clone());
         let oidc = oidc.context("requires admin_auth.oidc")?;
         ensure!(audiences.iter().all(|audience| !audience.is_empty()), "audiences: empty audience");
@@ -164,13 +171,13 @@ impl Verifier {
             "audiences: {} is the client of the web pages, register another application",
             oidc.client_id
         );
-        Ok(Self { provider: Provider::new(&oidc.issuer)?, oidc })
+        Ok(Self { provider: Provider::new(&oidc.issuer)?, oidc, directory })
     }
 
     /// Returns who a token represents, if it was made for one of the `audiences`.
     async fn identify(&self, token: &str, audiences: &[&str]) -> Result<Identity, TokenError> {
         let invalid = |reason: &str| TokenError::Invalid(reason.to_owned());
-        let token = parse(token).map_err(invalid)?;
+        let mut token = parse(token).map_err(invalid)?;
         let now = chrono::Utc::now().timestamp_millis() as f64 / 1000.0;
         check_claims(&token.claims, &self.oidc.issuer, audiences, now)
             .map_err(TokenError::Invalid)?;
@@ -185,6 +192,10 @@ impl Verifier {
                 return Err(invalid("signature"));
             }
         }
+        if let Some(directory) = &self.directory {
+            let completed = directory.complete(&self.oidc, &mut token.claims).await;
+            completed.map_err(TokenError::Unavailable)?;
+        }
         identify(&self.oidc, &token.claims).map_err(|e| match e {
             LoginError::Denied(reason) => TokenError::Denied(reason),
             LoginError::Failed(e) => TokenError::Denied(format!("{e:#}")),
@@ -194,9 +205,13 @@ impl Verifier {
 }
 
 impl ApiTokens {
-    pub fn new(conf: &ApiAuthConf, admin_auth: Option<&AdminAuthConf>) -> Result<Self> {
+    pub fn new(
+        conf: &ApiAuthConf,
+        admin_auth: Option<&AdminAuthConf>,
+        directory: Option<Arc<Directory>>,
+    ) -> Result<Self> {
         ensure!(!conf.audiences.is_empty(), "audiences: empty list, no token could be accepted");
-        let verifier = Verifier::new(&conf.audiences, admin_auth)?;
+        let verifier = Verifier::new(&conf.audiences, admin_auth, directory)?;
         Ok(Self { audiences: conf.audiences.clone(), verifier })
     }
 
@@ -207,8 +222,12 @@ impl ApiTokens {
 }
 
 impl AccessTokens {
-    pub fn new(conf: &McpAuthConf, admin_auth: Option<&AdminAuthConf>) -> Result<Self> {
-        let verifier = Verifier::new(&conf.audiences, admin_auth)?;
+    pub fn new(
+        conf: &McpAuthConf,
+        admin_auth: Option<&AdminAuthConf>,
+        directory: Option<Arc<Directory>>,
+    ) -> Result<Self> {
+        let verifier = Verifier::new(&conf.audiences, admin_auth, directory)?;
         let public_url = super::parse_public_url(&conf.public_url).context("public_url")?;
         ensure!(
             public_url.scheme() == "https" || public_url.host_str().is_some_and(is_loopback),
@@ -348,7 +367,7 @@ mod tests {
         .unwrap();
         let new = |yaml: &str| {
             let conf: McpAuthConf = serde_yaml::from_str(yaml).unwrap();
-            AccessTokens::new(&conf, Some(&admin_auth))
+            AccessTokens::new(&conf, Some(&admin_auth), None)
         };
         let tokens = new("{public_url: 'https://gw.example.eu/', scopes: [mcp, a]}").ok().unwrap();
         assert_eq!(tokens.resource("/mcp"), "https://gw.example.eu/mcp");
@@ -369,6 +388,6 @@ mod tests {
             assert!(new(refused).is_err(), "{refused}");
         }
         let conf = serde_yaml::from_str("{public_url: 'https://gw'}").unwrap();
-        assert!(AccessTokens::new(&conf, None).is_err());
+        assert!(AccessTokens::new(&conf, None, None).is_err());
     }
 }

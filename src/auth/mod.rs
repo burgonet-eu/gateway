@@ -4,13 +4,15 @@
 //! Authentication and permissions of the admin service.
 mod access_token;
 mod config;
+mod directory;
 mod oidc;
 mod policy;
 mod provider;
 mod session;
 
 pub use access_token::{AccessTokens, ApiAuthConf, ApiTokens, McpAuthConf, TokenError};
-pub use config::{AdminAuthConf, Secret, TrustedProxy, is_loopback, is_trusted_peer};
+pub use config::{AdminAuthConf, OidcConf, Secret, TrustedProxy, is_loopback, is_trusted_peer};
+pub use directory::{Directory, GroupLookup};
 pub use policy::{Access, Identity, ProviderGroups};
 pub use session::{Store, random_id};
 
@@ -82,7 +84,12 @@ struct SecretLogin {
 
 impl AdminAuth {
     /// Fails when the service would be open to the network.
-    pub fn new(conf: Option<&AdminAuthConf>, admin_host: &str, db: Arc<Database>) -> Result<Self> {
+    pub fn new(
+        conf: Option<&AdminAuthConf>,
+        admin_host: &str,
+        db: Arc<Database>,
+        directory: Option<Arc<Directory>>,
+    ) -> Result<Self> {
         let Some(conf) = conf else {
             if !is_loopback(admin_host) {
                 bail!(
@@ -125,7 +132,7 @@ impl AdminAuth {
         let oidc = match &conf.oidc {
             Some(oidc) => {
                 let url = public_url.context("admin_auth.oidc requires admin_auth.public_url")?;
-                Some(Oidc::new(oidc, &url)?)
+                Some(Oidc::new(oidc, &url, directory)?)
             }
             None => None,
         };
@@ -533,7 +540,7 @@ mod tests {
     fn configurations() {
         let new = |yaml: &str, host: &str| {
             let conf: AdminAuthConf = serde_yaml::from_str(yaml).unwrap();
-            AdminAuth::new(Some(&conf), host, db()).is_ok()
+            AdminAuth::new(Some(&conf), host, db(), None).is_ok()
         };
         let secret = "s".repeat(32);
         assert!(new(&format!("secret: {secret}"), "0.0.0.0"));
@@ -547,7 +554,7 @@ mod tests {
         assert!(new(&format!("{{public_url: 'https://a', {oidc}}}"), "0.0.0.0"));
         assert!(serde_yaml::from_str::<AdminAuthConf>("secrets: a").is_err());
 
-        assert!(AdminAuth::new(None, "127.0.0.1", db()).is_ok());
-        assert!(AdminAuth::new(None, "0.0.0.0", db()).is_err());
+        assert!(AdminAuth::new(None, "127.0.0.1", db(), None).is_ok());
+        assert!(AdminAuth::new(None, "0.0.0.0", db(), None).is_err());
     }
 }

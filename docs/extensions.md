@@ -55,6 +55,53 @@ fn main() -> anyhow::Result<()> {
 - The function given to `with_credentials` is called at startup and at each reload. If it returns an error, the gateway doesn't start, or keeps its previous configuration.
 - The models with the same `credentials` share the same object, therefore its token.
 
+## Signature of the exports
+
+Some systems don't accept a token for the [exports of the audit](audit.md#continuous-export), but a signature of each request. `with_signer` adds a `type` of `credentials` for them, that the models can't use:
+
+```rust
+#[async_trait::async_trait]
+impl RequestSigner for Company {
+    async fn sign(
+        &self,
+        url: &url::Url,
+        headers: &[(&str, &str)],
+        body: &[u8],
+    ) -> anyhow::Result<Vec<(String, String)>> {
+        Ok(vec![("x-signature".to_owned(), self.hmac(body))])
+    }
+}
+```
+
+The headers returned are added to the request, which is a `POST`. After an error or 10 seconds, it is sent again later.
+
+## Groups of the users
+
+`with_group_lookup` adds a `type` of `groups_lookup`, to find the [groups](authentication.md#groups-of-the-identity-provider) of a user when they are not in its token:
+
+```rust
+#[async_trait::async_trait]
+impl GroupLookup for Directory {
+    async fn groups(&self, claims: &serde_json::Value) -> anyhow::Result<Option<Vec<String>>> {
+        let Some(user) = claims["sub"].as_str() else { return Ok(None) };
+        self.find(user).await
+    }
+}
+```
+
+```yaml
+admin_auth:
+  oidc:
+    # ...
+    groups_claim: groups
+    groups_lookup:
+      type: company-directory
+```
+
+- `claims` are those of a token that has already been checked. The values returned replace the claim `groups_claim`: `groups` and `roles_claim` then apply as usual.
+- `None` means that the directory doesn't know this account: it is refused. An error means that it is unavailable: the previous groups are used for an hour at most, then the requests with the tokens of the provider get a 503.
+- The answers are kept for 5 minutes for each user.
+
 ## Compatibility
 
 Only what the library exports is meant to be used. They can change with a minor version until 1.0, and the [changelog](https://github.com/burgonet-eu/gateway/blob/main/CHANGELOG.md) says so: depend on an exact commit or tag.

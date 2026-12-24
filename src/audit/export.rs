@@ -6,7 +6,7 @@
 //! They are read from the disk, and the last one received by each system is kept in a
 //! file: nothing is missing after an outage or a restart, but some can be sent twice.
 use super::{Audit, Event, Row, time_of};
-use crate::credentials::{self, Credentials, CredentialsConf, Extensions};
+use crate::credentials::{self, Authorization, ExtensionConf, Extensions};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use async_trait::async_trait;
 use http::{HeaderMap, HeaderName, HeaderValue, header};
@@ -26,8 +26,10 @@ use uuid::Uuid;
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_DELAY: Duration = Duration::from_secs(60);
 const TIMEOUT: Duration = Duration::from_secs(30);
-/// Many systems refuse more than 1 MB at once.
+/// Of the records in the audit: they are longer once written for the other system.
 const BATCH_BYTES: usize = 512 * 1024;
+/// Many systems refuse more than 1 MB at once.
+const BODY_BYTES: usize = 950_000;
 const BATCH_RECORDS: usize = 500;
 
 static SENT: LazyLock<IntCounterVec> = LazyLock::new(|| {
@@ -65,7 +67,7 @@ pub struct ExportConf {
     #[serde(default, skip_serializing)]
     pub headers: BTreeMap<String, String>,
     #[serde(default, skip_serializing)]
-    pub credentials: Option<CredentialsConf>,
+    pub credentials: Option<ExtensionConf>,
     /// Whether the stored bodies are sent too.
     #[serde(default)]
     pub bodies: bool,
@@ -96,8 +98,9 @@ pub struct Exported {
 
 pub struct Exporter {
     conf: ExportConf,
+    url: Url,
     headers: HeaderMap,
-    credentials: Option<Arc<dyn Credentials>>,
+    authorization: Option<Authorization>,
     audit: Arc<Audit>,
     /// Contains the id of the last record received.
     file: PathBuf,
@@ -117,12 +120,15 @@ impl Exporter {
             value.set_sensitive(true);
             headers.insert(HeaderName::try_from(name).context("headers")?, value);
         }
-        let credentials = match &conf.credentials {
-            Some(conf) => Some(extensions.create(conf).context("credentials")?),
+        let json = HeaderValue::from_static("application/json");
+        headers.entry(header::CONTENT_TYPE).or_insert(json);
+        let authorization = match &conf.credentials {
+            Some(conf) => Some(extensions.authorization(conf).context("credentials")?),
             None => None,
         };
+        let url = Url::parse(&conf.url).context("invalid url")?;
         let file = audit.shared.directory.join(format!("export-{}", conf.name));
-        let exporter = Self { conf: conf.clone(), headers, credentials, audit, file };
+        let exporter = Self { conf: conf.clone(), url, headers, authorization, audit, file };
         // Kept now: the records of the first outage must be sent too.
         if !exporter.file.exists() {
             exporter.save(exporter.audit.last_id()?)?;
@@ -155,12 +161,13 @@ impl Exporter {
     ) -> Result<(u64, bool)> {
         let (audit, bodies) = (self.audit.clone(), self.conf.bodies);
         let read = move || audit.after(position, BATCH_RECORDS, BATCH_BYTES, bodies);
-        let (records, next) = tokio::task::spawn_blocking(read).await??;
+        let (mut records, mut next) = tokio::task::spawn_blocking(read).await??;
         *waiting_since = records.first().map(|record| record.row.id);
         if records.is_empty() {
             return Ok((next, false));
         }
-        if let Some(body) = body(self.conf.format, &records)? {
+        let body = fitting_body(self.conf.format, &mut records, &mut next)?;
+        if let Some(body) = body {
             self.post(http, body).await?;
         }
         self.save(next)?;
@@ -169,12 +176,25 @@ impl Exporter {
         Ok((next, true))
     }
 
-    async fn post(&self, http: &reqwest::Client, body: Value) -> Result<()> {
-        let mut request = http.post(&self.conf.url).json(&body).headers(self.headers.clone());
-        if let Some(credentials) = &self.credentials {
-            let token = credentials::token(&**credentials).await.context("credentials")?;
-            request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
+    async fn post(&self, http: &reqwest::Client, body: Vec<u8>) -> Result<()> {
+        let mut request = http.post(self.url.clone()).headers(self.headers.clone());
+        match &self.authorization {
+            Some(Authorization::Token(credentials)) => {
+                let token = credentials::token(&**credentials).await.context("credentials")?;
+                request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
+            }
+            Some(Authorization::Signature(signer)) => {
+                let headers = self.headers.iter();
+                let headers = headers.map(|(name, value)| Ok((name.as_str(), value.to_str()?)));
+                let headers = headers.collect::<Result<Vec<_>>>().context("headers")?;
+                let signature = credentials::sign(&**signer, &self.url, &headers, &body);
+                for (name, value) in signature.await.context("credentials")? {
+                    request = request.header(name, value);
+                }
+            }
+            None => {}
         }
+        let request = request.body(body);
         // The address may contain a secret.
         let response = request.send().await.map_err(|e| anyhow::Error::from(e.without_url()))?;
         let status = response.status();
@@ -386,6 +406,24 @@ fn otlp_span(exported: &Exported) -> Result<Option<Value>> {
     Ok(Some(span))
 }
 
+/// Leaves out the last records, for the next request, until the body is small enough.
+/// `next` is then the last one that it contains.
+fn fitting_body(
+    format: ExportFormat,
+    records: &mut Vec<Exported>,
+    next: &mut u64,
+) -> Result<Option<Vec<u8>>> {
+    loop {
+        let body = body(format, records)?.map(|body| serde_json::to_vec(&body)).transpose()?;
+        let is_small = body.as_ref().is_none_or(|body| body.len() <= BODY_BYTES);
+        if is_small || records.len() <= 1 {
+            return Ok(body);
+        }
+        records.truncate(records.len() / 2);
+        *next = records.last().map_or(*next, |record| record.row.id);
+    }
+}
+
 /// Body of the request, `None` if there is nothing to send.
 fn body(format: ExportFormat, records: &[Exported]) -> Result<Option<Value>> {
     let version = env!("CARGO_PKG_VERSION");
@@ -447,6 +485,30 @@ mod tests {
         ] {
             assert!(!is_trace_parent(wrong), "{wrong}");
         }
+    }
+
+    #[test]
+    fn large_batches_are_divided() {
+        let records = |count: u64, size: usize| {
+            let record = |id| {
+                let mut exported = exported(Record::default());
+                exported.row.id = id;
+                exported.row.request = Some("\"".repeat(size));
+                exported
+            };
+            (1..=count).map(record).collect::<Vec<_>>()
+        };
+        let fit = |format, count, size| {
+            let (mut records, mut next) = (records(count, size), 1000);
+            let body = fitting_body(format, &mut records, &mut next).unwrap().unwrap();
+            (records.len(), next, body.len() <= BODY_BYTES)
+        };
+        assert_eq!(fit(ExportFormat::Json, 8, 1000), (8, 1000, true));
+        assert_eq!(fit(ExportFormat::Json, 8, 100_000), (4, 4, true));
+        // Quotes are written twice in a text: they take 4 bytes.
+        assert_eq!(fit(ExportFormat::OtlpLogs, 8, 100_000), (2, 2, true));
+        // Never blocked: the other system decides.
+        assert_eq!(fit(ExportFormat::Json, 2, 600_000), (1, 1, false));
     }
 
     #[test]

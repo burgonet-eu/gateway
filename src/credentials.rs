@@ -2,11 +2,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 //! Credentials that change while the gateway is running, for the providers of
-//! the models. Other kinds can be added by extensions, see docs/extensions.md.
+//! the models, and what else can be added by extensions, see docs/extensions.md.
 mod renewal;
 
 pub use renewal::{Renewed, Token, TokenError, TokenSource};
 
+use crate::auth::{Directory, GroupLookup, OidcConf};
 use crate::config::ServerConf;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use async_trait::async_trait;
@@ -16,6 +17,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
+use url::Url;
 
 /// Requests wait for the credentials.
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -32,7 +34,23 @@ pub trait Credentials: Send + Sync {
     async fn token(&self) -> Result<String>;
 }
 
-/// The other fields of `credentials` in the configuration, besides `type`.
+/// Signs the requests that export the audit, for the systems that don't accept a token.
+#[async_trait]
+pub trait RequestSigner: Send + Sync {
+    /// Headers to add to a `POST` request. The names of `headers`, already in the request,
+    /// are in lowercase.
+    ///
+    /// Called for each request. After an error or 10 seconds, the request is tried again
+    /// later. The error is logged: it must not contain any secret.
+    async fn sign(
+        &self,
+        url: &Url,
+        headers: &[(&str, &str)],
+        body: &[u8],
+    ) -> Result<Vec<(String, String)>>;
+}
+
+/// The other fields in the configuration of an extension, besides `type`.
 #[derive(Debug, Default, Deserialize, Serialize, Clone, PartialEq)]
 #[serde(transparent)]
 pub struct Settings(serde_yaml::Mapping);
@@ -45,23 +63,37 @@ impl Settings {
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq)]
-pub struct CredentialsConf {
+pub struct ExtensionConf {
     #[serde(rename = "type")]
     pub kind: String,
     #[serde(flatten)]
     pub settings: Settings,
 }
 
-type Factory = Box<dyn Fn(&Settings) -> Result<Arc<dyn Credentials>> + Send + Sync>;
+type Factory<T> = Box<dyn Fn(&Settings) -> Result<Arc<T>> + Send + Sync>;
+type Factories<T> = BTreeMap<String, Factory<T>>;
+
+/// What authorizes the exports of the audit
+pub(crate) enum Authorization {
+    Token(Arc<dyn Credentials>),
+    Signature(Arc<dyn RequestSigner>),
+}
 
 /// What is added to the gateway when it is compiled.
 pub struct Extensions {
-    credentials: BTreeMap<String, Factory>,
+    credentials: Factories<dyn Credentials>,
+    signers: Factories<dyn RequestSigner>,
+    group_lookups: Factories<dyn GroupLookup>,
 }
 
 impl Default for Extensions {
     fn default() -> Self {
-        Self { credentials: BTreeMap::new() }.with_credentials("file", |settings| {
+        let none = Self {
+            credentials: BTreeMap::new(),
+            signers: BTreeMap::new(),
+            group_lookups: BTreeMap::new(),
+        };
+        none.with_credentials("file", |settings| {
             let file: TokenFile = settings.parse()?;
             file.read()?;
             Ok(Arc::new(file))
@@ -83,13 +115,37 @@ impl Extensions {
         self
     }
 
+    /// Adds a `type` of `credentials`, only for `audit.exports`.
+    ///
+    /// `factory` is called at startup.
+    pub fn with_signer(
+        mut self,
+        kind: &str,
+        factory: impl Fn(&Settings) -> Result<Arc<dyn RequestSigner>> + Send + Sync + 'static,
+    ) -> Self {
+        self.signers.insert(kind.to_owned(), Box::new(factory));
+        self
+    }
+
+    /// Adds a `type` of `groups_lookup`.
+    ///
+    /// `factory` is called at startup.
+    pub fn with_group_lookup(
+        mut self,
+        kind: &str,
+        factory: impl Fn(&Settings) -> Result<Arc<dyn GroupLookup>> + Send + Sync + 'static,
+    ) -> Self {
+        self.group_lookups.insert(kind.to_owned(), Box::new(factory));
+        self
+    }
+
     /// Credentials of each location that has some. Those with the same settings
     /// share their token.
     pub(crate) fn credentials(
         &self,
         conf: &ServerConf,
     ) -> Result<HashMap<String, Arc<dyn Credentials>>> {
-        let mut created: Vec<(&CredentialsConf, Arc<dyn Credentials>)> = Vec::new();
+        let mut created: Vec<(&ExtensionConf, Arc<dyn Credentials>)> = Vec::new();
         let mut by_location = HashMap::new();
         for model in &conf.models {
             let Some(conf) = &model.credentials else { continue };
@@ -97,8 +153,7 @@ impl Extensions {
             let credentials = match known {
                 Some((_, credentials)) => credentials.clone(),
                 None => {
-                    let credentials = self
-                        .create(conf)
+                    let credentials = create(&self.credentials, conf)
                         .with_context(|| format!("Location {}: credentials", model.location))?;
                     created.push((conf, credentials.clone()));
                     credentials
@@ -109,18 +164,34 @@ impl Extensions {
         Ok(by_location)
     }
 
-    pub(crate) fn create(&self, conf: &CredentialsConf) -> Result<Arc<dyn Credentials>> {
-        let Some(factory) = self.credentials.get(&conf.kind) else {
-            let known: Vec<_> = self.credentials.keys().map(String::as_str).collect();
-            bail!(
-                "unknown type {:?}. This gateway has: {}. The others need an extension, see \
-                 docs/extensions.md",
-                conf.kind,
-                known.join(", ")
-            );
-        };
-        factory(&conf.settings)
+    /// What authorizes an export of the audit
+    pub(crate) fn authorization(&self, conf: &ExtensionConf) -> Result<Authorization> {
+        Ok(match self.signers.contains_key(&conf.kind) {
+            true => Authorization::Signature(create(&self.signers, conf)?),
+            false => Authorization::Token(create(&self.credentials, conf)?),
+        })
     }
+
+    /// Where to find the groups that are not in the tokens
+    pub(crate) fn directory(&self, conf: Option<&OidcConf>) -> Result<Option<Arc<Directory>>> {
+        let Some(conf) = conf else { return Ok(None) };
+        let Some(lookup) = &conf.groups_lookup else { return Ok(None) };
+        ensure!(conf.groups_claim.is_some(), "requires groups_claim");
+        Ok(Some(Arc::new(Directory::new(create(&self.group_lookups, lookup)?))))
+    }
+}
+
+fn create<T: ?Sized>(factories: &Factories<T>, conf: &ExtensionConf) -> Result<Arc<T>> {
+    let Some(factory) = factories.get(&conf.kind) else {
+        let known: Vec<_> = factories.keys().map(String::as_str).collect();
+        bail!(
+            "unknown type {:?}. This gateway has: {}. The others need an extension, see \
+             docs/extensions.md",
+            conf.kind,
+            if known.is_empty() { "none".to_owned() } else { known.join(", ") }
+        );
+    };
+    factory(&conf.settings)
 }
 
 /// Token of a request, checked before it is put in a header.
@@ -130,6 +201,18 @@ pub(crate) async fn token(credentials: &dyn Credentials) -> Result<String> {
         .map_err(|_| anyhow!("no answer after {} seconds", TIMEOUT.as_secs()))??;
     check(&token)?;
     Ok(token)
+}
+
+/// Signature of a request, with the same limit.
+pub(crate) async fn sign(
+    signer: &dyn RequestSigner,
+    url: &Url,
+    headers: &[(&str, &str)],
+    body: &[u8],
+) -> Result<Vec<(String, String)>> {
+    tokio::time::timeout(TIMEOUT, signer.sign(url, headers, body))
+        .await
+        .map_err(|_| anyhow!("no answer after {} seconds", TIMEOUT.as_secs()))?
 }
 
 fn check(token: &str) -> Result<()> {
@@ -225,6 +308,37 @@ mod tests {
         assert!(unknown.contains("Location /0") && unknown.contains("file, fixed"), "{unknown}");
         assert!(error("credentials: {type: fixed, values: one}").contains("values"));
         assert!(error("credentials: {type: file, path: /nowhere}").contains("/nowhere"));
+    }
+
+    #[test]
+    fn directory() {
+        struct Nobody;
+        #[async_trait]
+        impl GroupLookup for Nobody {
+            async fn groups(&self, _: &serde_json::Value) -> Result<Option<Vec<String>>> {
+                Ok(None)
+            }
+        }
+        let extensions = Extensions::default().with_group_lookup("nobody", |settings| {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct NoSettings {}
+            settings.parse::<NoSettings>()?;
+            Ok(Arc::new(Nobody))
+        });
+        let directory = |yaml: &str| {
+            let yaml = format!("{{issuer: 'https://idp', client_id: a, roles: {{}}, {yaml}}}");
+            extensions.directory(Some(&serde_yaml::from_str(&yaml).unwrap()))
+        };
+        assert!(directory("groups_claim: g").unwrap().is_none());
+        assert!(directory("groups_claim: g, groups_lookup: {type: nobody}").unwrap().is_some());
+        for wrong in [
+            "groups_lookup: {type: nobody}",
+            "groups_claim: g, groups_lookup: {type: other}",
+            "groups_claim: g, groups_lookup: {type: nobody, x: 1}",
+        ] {
+            assert!(directory(wrong).is_err(), "{wrong}");
+        }
     }
 
     #[tokio::test(start_paused = true)]
