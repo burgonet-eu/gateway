@@ -163,3 +163,21 @@ With `parser: "anthropic"`:
 - `anthropic-version: 2023-06-01` is added to the requests that don't have this header, and used by the unified API. The [next version](https://platform.claude.com/docs/en/api/versioning), 2026-10-21, refuses `temperature`, `top_p` and `top_k`, which most OpenAI clients send.
 - Input tokens are the sum of `input_tokens`, `cache_creation_input_tokens` and `cache_read_input_tokens`. `max_tokens` therefore limits the volume, whereas `max_cost` takes into account that tokens read from the cache are cheaper.
 - The tokens of all `usage.iterations` are counted: compaction, advisor and refused attempts are missing from the main counts.
+
+## Proxy of the company
+
+If the servers can only reach the Internet through a proxy, use the same environment variables as for most programs, for example in the `.env` of Docker:
+
+```bash
+HTTPS_PROXY=http://user:password@proxy.example.com:3128
+NO_PROXY=localhost,127.0.0.1,.example.com,10.0.0.0/8
+```
+
+They apply to the models and [MCP servers](mcp.md) in `https`, to the identity provider and to the [exports of the audit](audit.md#continuous-export). The proxy sees the names of the servers, but neither the requests nor the keys: the exchanges stay encrypted, and the certificates are checked. If your proxy decrypts them, give its authority to the gateway with `SSL_CERT_FILE`.
+
+- Models and MCP servers in `http` are always reached directly, since they have to be in your network.
+- `HTTP_PROXY` and `ALL_PROXY` also apply to the services that detect personal data: add their names to `NO_PROXY`, so that the texts don't go through the proxy.
+- The address of the proxy must start with `http://`. The gateway doesn't start with `socks5://` or `https://`.
+- The [personal accounts](mcp.md#personal-accounts) of the MCP servers need a direct access to their login servers: the gateway checks their addresses itself.
+
+The log tells at startup which models use the proxy.

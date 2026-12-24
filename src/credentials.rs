@@ -109,7 +109,7 @@ impl Extensions {
         Ok(by_location)
     }
 
-    fn create(&self, conf: &CredentialsConf) -> Result<Arc<dyn Credentials>> {
+    pub(crate) fn create(&self, conf: &CredentialsConf) -> Result<Arc<dyn Credentials>> {
         let Some(factory) = self.credentials.get(&conf.kind) else {
             let known: Vec<_> = self.credentials.keys().map(String::as_str).collect();
             bail!(

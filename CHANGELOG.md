@@ -4,12 +4,16 @@
 
 ⚠️ Upgrade notes
 - **New license**: the GNU AGPL, version 3 or later, replaces the Commons Clause. The gateway can be used in production for free. See [docs/about.md](docs/about.md)
+- **`HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY` now apply to the models and MCP servers** in https. The gateway doesn't start if the proxy is not in `http://`
 
 ✨ New Features
 - `private_models`: a request with personal data or forbidden words is answered by a model of your company, instead of being refused. See [docs/pii-protection.md](docs/pii-protection.md#keep-the-sensitive-requests-in-the-company)
 - `api_auth`: the applications call the models with the access tokens of your identity provider, such as Entra ID or Keycloak. See [docs/authentication.md](docs/authentication.md#applications-of-the-users)
 - `groups_claim`: the groups of your identity provider are used by the quotas and the rights. They are the same for all the tokens of a user. See [docs/authentication.md](docs/authentication.md#groups-of-the-identity-provider)
 - `credentials` of a model: a key read in a file, which can change without a restart. See [docs/configuration.md](docs/configuration.md#credentials-of-the-providers)
+- `audit.exports`: the records are sent continuously to a SIEM or an OpenTelemetry collector, without any loss during an outage. See [docs/audit.md](docs/audit.md#continuous-export)
+- OpenTelemetry: traces of the requests, linked to those of the applications, and logs. See [docs/monitoring.md](docs/monitoring.md#opentelemetry)
+- The models can be reached through the proxy of the company. See [docs/configuration.md](docs/configuration.md#proxy-of-the-company)
 - The gateway is also a Rust library, to which other programs can add types of `credentials`. See [docs/extensions.md](docs/extensions.md)
 
 🐛 Fixes

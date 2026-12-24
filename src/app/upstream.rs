@@ -4,6 +4,7 @@
 //! Requests to the providers, and connections.
 use super::gateway::Outgoing;
 use super::reply::Api;
+use super::tunnel;
 use crate::config::ServerConf;
 use crate::convert::ANTHROPIC_VERSION;
 use crate::streaming::Provider;
@@ -163,16 +164,25 @@ pub async fn connect(
     let (Some(host), Some(port)) = (url.host_str(), url.port_or_known_default()) else {
         return Error::e_explain(ErrorType::ConnectError, "No host or port in the URL");
     };
+    let tunnel =
+        tunnel::to(url).map_err(|e| Error::explain(ErrorType::ConnectError, e.to_string()))?;
+    let (next_host, next_port) =
+        tunnel.as_ref().map_or((host, port), |tunnel| (tunnel.host.as_str(), tunnel.port));
     // Resolved here because HttpPeer::new panics when the lookup fails.
-    let address =
-        pingora::prelude::timeout(CONNECTION_TIMEOUT, tokio::net::lookup_host((host, port)))
-            .await
-            .ok()
-            .and_then(|addresses| addresses.ok()?.next())
-            .ok_or_else(|| {
-                Error::explain(ErrorType::ConnectError, format!("Unable to resolve {host}"))
-            })?;
+    let address = pingora::prelude::timeout(
+        CONNECTION_TIMEOUT,
+        tokio::net::lookup_host((next_host, next_port)),
+    )
+    .await
+    .ok()
+    .and_then(|addresses| addresses.ok()?.next())
+    .ok_or_else(|| {
+        Error::explain(ErrorType::ConnectError, format!("Unable to resolve {next_host}"))
+    })?;
     let mut peer = HttpPeer::new(address, url.scheme() == "https", host.to_owned());
+    if let Some(tunnel) = tunnel {
+        tunnel.set(&mut peer);
+    }
     peer.options.connection_timeout = Some(CONNECTION_TIMEOUT);
     peer.options.total_connection_timeout = Some(CONNECTION_TIMEOUT);
 

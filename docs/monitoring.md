@@ -25,6 +25,7 @@ The gateway exposes the following metrics:
 - **audit_records_lost** (counter): Records that could not be stored
 - **audit_bodies_lost** (counter): Records stored without their bodies because the queue was full
 - **audit_write_errors** (counter): Failed writes, tried again
+- **audit_export_records**, **audit_export_errors** (counters) and **audit_export_delay_seconds** (gauge): for each [export of the audit](audit.md#continuous-export), records received, failures, and age of the oldest record that waits
 
 ### Example Prometheus Queries
 
@@ -82,6 +83,14 @@ output_tokens / input_tokens
     severity: critical
 ```
 
+4. Export of the audit that doesn't work any more:
+```yaml
+- alert: AuditExportDelayed
+  expr: audit_export_delay_seconds > 600
+  labels:
+    severity: warning
+```
+
 ### Best Practices
 
 - Monitor request rates and token usage trends
@@ -89,3 +98,25 @@ output_tokens / input_tokens
 - Track token ratios to detect anomalies
 - Correlate metrics with system resource usage
 
+## OpenTelemetry
+
+The gateway sends its requests to any OpenTelemetry collector, which can forward them to Grafana, Elastic, Datadog, Azure Monitor and others. It is an [export of the audit](audit.md#continuous-export), with the same guarantees:
+
+```yaml
+audit:
+  exports:
+    - name: traces
+      url: http://otel-collector:4318/v1/traces
+      format: otlp_traces
+    - name: logs
+      url: http://otel-collector:4318/v1/logs
+      format: otlp_logs
+```
+
+- **Traces**: one span for each request to a model or an MCP server. If the application sends a `traceparent` header, the span is a part of its trace, and is not sent if the application doesn't sample it. Otherwise, the trace has the id of the request, without its hyphens.
+- **Logs**: all the records of the audit, whose body is the complete record in JSON. The level is `WARN` for the refusals and the failures.
+- **Metrics**: the collector can read those of Prometheus, above.
+
+The attributes use the names of the conventions of OpenTelemetry when there is one, such as `gen_ai.request.model`, `gen_ai.usage.input_tokens` or `http.response.status_code`, and `burgonet.*` otherwise. `user.name` contains the name of the user: remove it in the collector if it is not wanted there. The prompts are never in the traces.
+
+Only OTLP in JSON over HTTP is supported, which every collector accepts on the port 4318, not gRPC.

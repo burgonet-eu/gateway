@@ -10,4 +10,5 @@ pub mod mcp;
 pub mod proxy;
 mod relay;
 pub mod reply;
+pub mod tunnel;
 mod upstream;

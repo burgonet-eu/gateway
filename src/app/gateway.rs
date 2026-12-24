@@ -781,6 +781,8 @@ impl BurgonetGateway {
             _ if ctx.anonymized => Some(Content::Anonymized { request, response }),
             _ => Some(Content::Original { request, response }),
         };
+        let header =
+            |name: &str| Some(session.req_header().headers.get(name)?.to_str().ok()?.to_owned());
         let consumer = ctx.consumer.take().unwrap_or_default();
         let event = if trace.is_some() { audit::Event::McpRequest } else { audit::Event::Request };
         let trace = trace.unwrap_or_default();
@@ -803,6 +805,7 @@ impl BurgonetGateway {
             cost,
             duration_ms: ctx.start.elapsed().as_millis() as u64,
             client: session.client_addr().and_then(|a| a.as_inet()).map(|a| a.ip()),
+            traceparent: header("traceparent").filter(|value| audit::is_trace_parent(value)),
             content,
             ..Default::default()
         });

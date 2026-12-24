@@ -31,7 +31,7 @@ use crate::app::admin::HttpAdminApp;
 use crate::app::gateway::{BurgonetGateway, anonymizers};
 use crate::app::mcp::Mcp;
 use crate::app::proxy::{Proxy, Reloader};
-use crate::audit::Audit;
+use crate::audit::{Audit, Exporter};
 use crate::auth::{AdminAuth, ApiTokens};
 use anyhow::{Context, Result, anyhow};
 use config::ServerConf;
@@ -68,6 +68,7 @@ pub fn run(extensions: Extensions) -> Result<()> {
     info!("Configuration loaded with {} models 👌", conf.models.len());
 
     conf.warn_impersonation();
+    app::tunnel::check(&conf)?;
 
     let db_path = Path::new(&conf.db_filepath);
     if !db_path.exists() && Path::new("database.redb").exists() {
@@ -103,6 +104,12 @@ pub fn run(extensions: Extensions) -> Result<()> {
         );
     }
 
+    let exporters = conf.audit.exports.iter().map(|export| {
+        Exporter::new(export, audit.clone(), &extensions)
+            .with_context(|| format!("audit.exports {}", export.name))
+    });
+    let exporters = exporters.collect::<Result<Vec<_>>>()?;
+
     if std::env::var("BURGONET_MODE").is_ok_and(|mode| mode == "dev") {
         warn!("🛠️ Development mode: populating database with test data 🛠️");
         db::populate_dev_data(&db)?;
@@ -113,6 +120,10 @@ pub fn run(extensions: Extensions) -> Result<()> {
 
     // Its thread starts with the server, which may fork before.
     server.add_service(GenBackgroundService::new("Audit".to_string(), audit.clone()));
+
+    for exporter in exporters {
+        server.add_service(GenBackgroundService::new("Export".to_string(), Arc::new(exporter)));
+    }
 
     let proxy = Proxy::new(BurgonetGateway {
         req_metric: register_int_counter!("req_counter", "Number of requests")?,

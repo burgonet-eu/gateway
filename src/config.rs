@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 use crate::anonymize::AnonymizationConf;
+use crate::audit::ExportConf;
 use crate::auth::{AdminAuthConf, ApiAuthConf, McpAuthConf, TrustedProxy, is_loopback};
 use crate::cost::{Amount, Prices};
 use crate::credentials::CredentialsConf;
@@ -107,12 +108,20 @@ pub struct AuditConf {
     pub content: Option<ContentMode>,
     /// Larger bodies are shortened, in bytes.
     pub max_body_size: usize,
+    /// Other systems that receive the records.
+    pub exports: Vec<ExportConf>,
 }
 
 impl Default for AuditConf {
     fn default() -> Self {
         // Six months, whatever their length
-        Self { directory: None, retention_days: 184, content: None, max_body_size: 65_536 }
+        Self {
+            directory: None,
+            retention_days: 184,
+            content: None,
+            max_body_size: 65_536,
+            exports: Vec::new(),
+        }
     }
 }
 
@@ -271,6 +280,16 @@ impl ServerConf {
 
     /// Refuses the settings that would silently have no effect.
     pub fn check(&self) -> Result<()> {
+        let mut names = BTreeSet::new();
+        for export in &self.audit.exports {
+            export.check().with_context(|| format!("audit.exports {}", export.name))?;
+            if !names.insert(&export.name) {
+                bail!("audit.exports: the name {} is used twice", export.name);
+            }
+            if export.bodies && self.audit.content != Some(ContentMode::Full) {
+                bail!("audit.exports {}: bodies requires audit.content: full", export.name);
+            }
+        }
         for model in &self.models {
             if let Some(server) =
                 self.mcp_servers.iter().find(|s| model.location == format!("/mcp/{}", s.name))

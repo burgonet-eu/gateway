@@ -11,6 +11,10 @@
 //!
 //! Requests never wait for the disk: [`Audit::record`] puts the record in a bounded queue,
 //! read by a thread that groups the commits.
+mod export;
+
+pub use export::{ExportConf, Exporter, is_trace_parent};
+
 use crate::config::{AuditConf, ContentMode};
 use crate::cost::Amount;
 use anyhow::{Context, Result, anyhow, bail};
@@ -205,6 +209,9 @@ pub struct Record {
     /// Sizes of the bodies, computed from `content` when they are 0.
     pub request_bytes: u64,
     pub response_bytes: u64,
+    /// Header of the client, for the traces of OpenTelemetry.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub traceparent: Option<String>,
     /// Set by the audit from `content`.
     pub anonymized: bool,
     /// Set by the audit if the bodies were dropped because the queue was full.
@@ -804,8 +811,7 @@ impl Writer {
         txn.commit()?;
 
         // The ids stay in the day of their file, even if the clock goes back.
-        let start = date.and_time(NaiveTime::MIN).and_utc().timestamp_micros();
-        self.last_id = self.last_id.max(start.max(0) as u64);
+        self.last_id = self.last_id.max(start_of(date));
         let txn = db.begin_read()?;
         match last_record(&txn)? {
             Some((id, hash)) => {
@@ -832,6 +838,11 @@ impl Writer {
         }
         Ok(())
     }
+}
+
+/// Smaller than the ids of a day
+fn start_of(date: NaiveDate) -> u64 {
+    date.and_time(NaiveTime::MIN).and_utc().timestamp_micros().max(0) as u64
 }
 
 fn last_record(txn: &ReadTransaction) -> Result<Option<(u64, Hash)>> {
@@ -987,6 +998,63 @@ impl Audit {
             }
         }
         Ok(page)
+    }
+
+    /// Id of the last record, or the start of the current file if it is empty.
+    fn last_id(&self) -> Result<u64> {
+        let Some(date) = self.shared.days()?.pop() else { return Ok(0) };
+        let Some(reader) = self.shared.reader(date)? else { return Ok(0) };
+        let last = last_record(&reader.begin_read()?)?;
+        Ok(last.map_or(start_of(date), |(id, _)| id))
+    }
+
+    /// Returns the records that follow another one, oldest first, and the id after which to
+    /// continue. Blocks.
+    fn after(
+        &self,
+        id: u64,
+        max_records: usize,
+        max_bytes: usize,
+        bodies: bool,
+    ) -> Result<(Vec<export::Exported>, u64)> {
+        let mut found = Vec::new();
+        let (mut last, mut bytes) = (id, 0);
+        for date in self.shared.days()? {
+            if date < date_of(id) {
+                continue;
+            }
+            // The files before this one are over: they will not be opened again.
+            last = last.max(start_of(date));
+            let Some(reader) = self.shared.reader(date)? else { continue };
+            let txn = reader.begin_read()?;
+            let contents = txn.open_table(BODIES)?;
+            for entry in txn.open_table(RECORDS)?.range(id.saturating_add(1)..)? {
+                let (id, value) = entry?;
+                let (id, (hash, record)) = (id.value(), value.value());
+                let content = if bodies { contents.get(id)? } else { None };
+                let (request, response) = match &content {
+                    Some(content) => {
+                        let (request, response) = content.value();
+                        (Some(decompress(request)?), Some(decompress(response)?))
+                    }
+                    None => (None, None),
+                };
+                let texts = [&request, &response].into_iter().flatten();
+                let size = record.len() + texts.map(String::len).sum::<usize>();
+                if found.len() >= max_records || (!found.is_empty() && bytes + size > max_bytes) {
+                    return Ok((found, last));
+                }
+                (last, bytes) = (id, bytes + size);
+                let Ok(record) = serde_json::from_slice::<Record>(record) else {
+                    warn!("Record {id} of the audit can't be read");
+                    continue;
+                };
+                let time = time_of(id).to_rfc3339_opts(SecondsFormat::Millis, true);
+                let row = Row { id, time, record, request, response };
+                found.push(export::Exported { row, hash: hex(hash) });
+            }
+        }
+        Ok((found, last))
     }
 
     /// Checks the hash chain of the stored days. Blocks, and reads everything.
@@ -1347,6 +1415,35 @@ mod tests {
         assert!(search(&audit, "user=bob").records[0].request.is_none());
         let result = audit.verify().unwrap();
         assert!(result.valid && result.records == 503, "{result:?}");
+    }
+
+    #[test]
+    fn export_continues_where_it_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        let audit = open(dir.path(), "content: full");
+        let start = audit.last_id().unwrap();
+        for user in ["a", "b", "c"] {
+            audit.record(with_content(user, "question", "answer"));
+        }
+        audit.close();
+        let after = |id, records, bytes, bodies| {
+            let (found, next) = audit.after(id, records, bytes, bodies).unwrap();
+            let users: Vec<_> = found.iter().map(|e| e.row.record.user.clone().unwrap()).collect();
+            (users.concat(), next, found)
+        };
+        let (users, next, found) = after(start, 2, 1_000_000, true);
+        assert_eq!((&*users, next), ("ab", found[1].row.id));
+        assert_eq!(found[0].row.request.as_deref(), Some("question"));
+        let (users, next, found) = after(next, 2, 1_000_000, false);
+        assert_eq!(users, "c");
+        assert!(found[0].row.request.is_none());
+        assert_eq!(Some(&found[0].hash), audit.verify().unwrap().head.as_ref());
+        assert_eq!(after(next, 2, 1_000_000, false).0, "");
+        // One at least, whatever its size
+        assert_eq!(after(start, 9, 1, false).0, "a");
+        // Files that are over are not read again.
+        assert_eq!(after(0, 0, 0, false).1, start_of(date_of(start)));
+        assert_eq!(audit.last_id().unwrap(), next);
     }
 
     #[cfg(unix)]

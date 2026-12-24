@@ -286,6 +286,7 @@ dependencies = [
  "futures-util",
  "hmac 0.13.0",
  "http",
+ "hyper-util",
  "ipnet",
  "log",
  "log4rs",

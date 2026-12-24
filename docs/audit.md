@@ -85,6 +85,41 @@ If an export fails, the connection is closed before the end and curl reports an 
 
 Each search, export and verification is recorded in the audit with its author and its parameters *before* anything is shown. If it can't be written, the answer is a 503.
 
+## Continuous export
+
+The records can also be sent to other systems, such as a SIEM or an OpenTelemetry collector, a second or so after they are written:
+
+```yaml
+audit:
+  content: none
+  exports:
+    - name: siem
+      url: https://siem.example.com/burgonet
+      format: json
+      headers:
+        Authorization: "$SIEM_AUTHORIZATION"
+    - name: traces
+      url: http://otel-collector:4318/v1/traces
+      format: otlp_traces
+```
+
+| Setting | Description |
+|---------|-------------|
+| `name` | Letters, digits, `-` and `_`. The export starts again from the current time if it changes |
+| `url` | Address that receives `POST` requests |
+| `format` | `json`: an array of records, with the [fields](#fields) of the audit. `otlp_logs` and `otlp_traces`: [OpenTelemetry](monitoring.md#opentelemetry), as JSON over HTTP |
+| `headers` | A value that starts with `$` is read in an environment variable |
+| `credentials` | A token that changes, as for the [models](configuration.md#credentials-of-the-providers) |
+| `bodies` | `true` to also send the bodies. Requires `content: full`, not possible for the traces |
+
+An export starts with the records that follow its first activation. The older ones can be [downloaded](#api).
+
+**Nothing is lost during an outage**: the records are read in the files of the audit, and sent again until the other system accepts them, even after a restart. Only those older than `retention_days` are given up. In return, a few records may be received twice: `id` tells them apart. If a batch is always refused, the following ones wait: alert on `audit_export_delay_seconds`, and read the reason in the log.
+
+Each record has a `hash`. Kept in a system that the administrators of the gateway can't change, they reveal if the audit is [rewritten](#integrity) later.
+
+⚠️ The other system then contains the personal data of the audit: it needs its own retention and access rights.
+
 ## Storage
 
 Each day (UTC) has its own [redb](https://www.redb.org) file, `2026-12-22.redb`. The files of the previous days are no longer modified, unless the clock goes back: they can be backed up while the gateway is running. Backups have their own retention: apply yours to them too.
@@ -107,7 +142,7 @@ Every request is recorded, including the unauthenticated ones: limit them in you
 
 Each record contains a SHA-256 hash of its content and of the previous hash, across the files. `GET /audit/verify` finds a record that has been changed, added or deleted. The deletion of the oldest days is normal, so check that `first_day` matches your retention.
 
-This doesn't stop somebody who can write in the files: they can compute all the hashes again, or delete the last records. To detect it, keep the `head` hash returned by the verification elsewhere. The hash at the end of each day is also written in the `audit` text log: send it to another machine.
+This doesn't stop somebody who can write in the files: they can compute all the hashes again, or delete the last records. To detect it, keep the `head` hash returned by the verification elsewhere. The hash at the end of each day is also written in the `audit` text log: send it to another machine, or use a [continuous export](#continuous-export).
 
 ## Personal data
 
