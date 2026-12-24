@@ -33,7 +33,7 @@ For a cluster, see [Kubernetes](kubernetes.md).
 ```
 
 
-To detect personal data, download what is needed too: see [PII protection](pii-protection.md#installation).
+To detect personal data, run `download-pii.sh` too, which is in the same archive: see [PII protection](pii-protection.md#installation).
 
 ## Accessing the Web UI
 

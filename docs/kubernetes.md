@@ -50,7 +50,7 @@ then go to [http://127.0.0.1:6189/](http://127.0.0.1:6189/).
 - **Never write a key in `config`**: it is stored in a ConfigMap, which is not protected as a secret.
 - A change of `config` restarts the gateway: the service is interrupted for a few seconds. After a change of the secret, run `kubectl -n burgonet rollout restart statefulset/burgonet`.
 - `ingress` opens the gateway, the administration and the chat, each one at its own name. Only open the last two to those who need them, with https.
-- `resources`: the [detection of personal data](pii-protection.md#resources) takes 1 GB of memory, and is faster with more CPU.
+- `resources`: the [detection of personal data](pii-protection.md#resources) takes 0.7 GB of memory, and is faster with more CPU.
 
 ## What to know
 

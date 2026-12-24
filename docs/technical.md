@@ -37,7 +37,7 @@ sequenceDiagram
     🛡️ Gateway->>🛡️ Gateway: Check token and cost quotas
     🛡️ Gateway->>🛡️ Gateway: Check requested model
     🛡️ Gateway->>🛡️ Gateway: Check blacklisted words
-    🛡️ Gateway->>🛡️ Gateway: Scan for PII
+    🛡️ Gateway->>🛡️ Gateway: Detect the personal data, refuse or replace it
     🛡️ Gateway->>🛡️ Gateway: Convert (unified API)
     🛡️ Gateway->>💬 Provider: Forward request
     Note over 🛡️ Gateway,💬 Provider: On failure, same checks with the next fallback model
@@ -62,6 +62,8 @@ sequenceDiagram
 `src/lib.rs` starts the services. `src/main.rs` only calls it, as the programs that add [extensions](extensions.md) do.
 
 `src/mcp/` has what the MCP servers need: rights, definitions, sessions, `accounts/` (OAuth client, encryption of the tokens, protected requests), rules on the arguments, checks of the contents.
+
+`pii.rs` and `pii/` detect the personal data: cutting of the texts, model, cache. `anonymize.rs` chooses the texts of a request to analyse, applies the actions, and restores the values in the response.
 
 `streaming.rs` reads the usage and the text of each provider, `convert.rs` converts from and to the format of OpenAI, and `convert/responses.rs` from and to its Responses API.
 

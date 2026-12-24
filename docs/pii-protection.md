@@ -49,7 +49,7 @@ These settings need a restart. The files are only read if a model has `anonymiza
 
 ### Resources
 
-- The model takes about 1 GB of memory, once for all the requests.
+- The model takes 0.7 GB of memory on Linux and 1.2 GB on macOS, once for all the requests.
 - The whole conversation is checked at each request, but the gateway remembers the results of the texts already analysed: only the new messages take time. In memory only, and without the texts: a result is found from a fingerprint, made with a key that changes at each start.
 - Expect several seconds for 20 new pages, and more if there are many requests: one is analysed at a time, 2,000 tokens after 2,000 tokens. Increase `timeout_seconds` for longer documents, and `threads` to go faster.
 

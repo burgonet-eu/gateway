@@ -105,7 +105,9 @@ models:
     parser: "ollama"
     disabled_groups: "mammals, birds"
     blacklist_words: "confidential, mycorp"
-    pii_protection_url: "http://127.0.0.1:8001/check-pii-base64"
+    anonymization:              # of the personal data
+      types:
+        CREDITCARDNUMBER: block
     quotas:
       - max_tokens:
           minute: 500

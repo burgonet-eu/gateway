@@ -16,7 +16,7 @@ docker compose kill -s HUP gateway
 ```
 
 - `models` (with their quotas, prices and protections), `trust_header_authentication` and `trusted_proxies` are applied to the next requests. Those in progress end with the previous configuration.
-- **The other settings need a restart**, including `mcp_servers`, `admin_auth` and `api_auth`. The log gives the names of those that have changed.
+- **The other settings need a restart**, including `pii_detection`, `mcp_servers`, `admin_auth` and `api_auth`. The log gives the names of those that have changed.
 - If the file has an error, the log explains it and the gateway goes on with the previous configuration.
 - Environment variables are those of the start: a new `$VARIABLE` for an `api_key` needs a restart.
 
@@ -134,7 +134,7 @@ A location whose `proxy_pass` ends with `/embeddings` is served by `POST /v1/emb
 
 When the provider can't be reached, doesn't answer within `timeout_seconds` (default: 600), or answers with a 429 or 5xx, the models of `fallback_models` are tried in turn. They are the `model_name` of other locations.
 
-- **All the checks of the fallback model apply**: disabled groups, quotas, blacklist, PII protection. If it refuses the request, the next one is tried. A model without `pii_protection_url` doesn't check the PII, even if the first model does: configure it on the external providers.
+- **All the checks of the fallback model apply**: disabled groups, quotas, blacklist, PII protection. If it refuses the request, the next one is tried. A model without `anonymization` doesn't check the personal data, even if the first model does: configure it on the external providers.
 - When no model can answer, the client receives the error of the last provider tried.
 - The `X-Burgonet-Model` response header names the model that answered. Usage and costs are counted on it.
 - Nothing is tried once the response has started: an interrupted stream stays interrupted.
@@ -176,7 +176,7 @@ NO_PROXY=localhost,127.0.0.1,.example.com,10.0.0.0/8
 They apply to the models and [MCP servers](mcp.md) in `https`, to the identity provider and to the [exports of the audit](audit.md#continuous-export). The proxy sees the names of the servers, but neither the requests nor the keys: the exchanges stay encrypted, and the certificates are checked. If your proxy decrypts them, give its authority to the gateway with `SSL_CERT_FILE`.
 
 - Models and MCP servers in `http` are always reached directly, since they have to be in your network.
-- `HTTP_PROXY` and `ALL_PROXY` also apply to the services that detect personal data: add their names to `NO_PROXY`, so that the texts don't go through the proxy.
+- `HTTP_PROXY` and `ALL_PROXY` also apply to [another service](pii-protection.md#another-service) that detects personal data: add its name to `NO_PROXY`, so that the texts don't go through the proxy.
 - The address of the proxy must start with `http://`. The gateway doesn't start with `socks5://` or `https://`.
 - The [personal accounts](mcp.md#personal-accounts) of the MCP servers need a direct access to their login servers: the gateway checks their addresses itself.
 
