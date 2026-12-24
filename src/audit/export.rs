@@ -232,7 +232,7 @@ impl Exporter {
         let mut retry = POLL_INTERVAL;
         let mut oldest = None;
         loop {
-            let mut pause = POLL_INTERVAL;
+            let (mut pause, mut has_failed) = (POLL_INTERVAL, false);
             match self.send_next(&http, &mut oldest).await {
                 Ok(has_sent) => {
                     if retry > POLL_INTERVAL {
@@ -244,7 +244,7 @@ impl Exporter {
                     }
                 }
                 Err(e) => {
-                    ERRORS.with_label_values(&[name]).inc();
+                    has_failed = true;
                     retry = (retry * 2).min(MAX_DELAY);
                     pause = retry;
                     error!("Export {name} of the audit, tried again in {retry:?}: {e:#}");
@@ -253,6 +253,9 @@ impl Exporter {
             let age = oldest
                 .map_or(0.0, |id| (chrono::Utc::now() - time_of(id)).as_seconds_f64().max(0.0));
             DELAY.with_label_values(&[name]).set(age);
+            if has_failed {
+                ERRORS.with_label_values(&[name]).inc();
+            }
             while pause > HOLD_INTERVAL {
                 tokio::time::sleep(HOLD_INTERVAL).await;
                 pause -= HOLD_INTERVAL;

@@ -52,6 +52,12 @@ fn read_request(stream: &mut BufReader<impl Read>) -> Option<(String, Vec<u8>)> 
     Some((header, body))
 }
 
+/// The gateway, or a program that replaces it: the extensions run the same tests.
+fn program() -> String {
+    std::env::var("BURGONET_TEST_PROGRAM")
+        .unwrap_or_else(|_| env!("CARGO_BIN_EXE_burgonet-gw").to_owned())
+}
+
 struct Gateway {
     process: Child,
     port: u16,
@@ -77,7 +83,7 @@ impl Gateway {
         conf.as_object_mut().unwrap().extend(settings.as_object().unwrap().clone());
         std::fs::write(dir.join("conf.yml"), conf.to_string()).unwrap();
         let log = std::fs::File::options().create(true).append(true).open(dir.join("log"));
-        let mut command = Command::new(env!("CARGO_BIN_EXE_burgonet-gw"));
+        let mut command = Command::new(program());
         for name in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"] {
             command.env_remove(name).env_remove(name.to_lowercase());
         }

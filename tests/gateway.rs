@@ -15,6 +15,12 @@ use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+/// The gateway, or a program that replaces it: the extensions run the same tests.
+fn program() -> String {
+    std::env::var("BURGONET_TEST_PROGRAM")
+        .unwrap_or_else(|_| env!("CARGO_BIN_EXE_burgonet-gw").to_owned())
+}
+
 const TOKEN: &str = "0123456789abcdef0123456789abcdef";
 
 const OPENAI: &str = include_str!("fixtures/streams/openai.sse");
@@ -489,7 +495,7 @@ impl Gateway {
         std::fs::write(dir.path().join("conf.yml"), conf.to_string()).unwrap();
 
         let log = std::fs::File::create(dir.path().join("log")).unwrap();
-        let process = Command::new(env!("CARGO_BIN_EXE_burgonet-gw"))
+        let process = Command::new(program())
             .args(["-c", "conf.yml"])
             .current_dir(dir.path())
             .env("BURGONET_MODE", "dev")

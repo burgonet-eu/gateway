@@ -23,6 +23,12 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use url::Url;
 
+/// The gateway, or a program that replaces it: the extensions run the same tests.
+fn program() -> String {
+    std::env::var("BURGONET_TEST_PROGRAM")
+        .unwrap_or_else(|_| env!("CARGO_BIN_EXE_burgonet-gw").to_owned())
+}
+
 const SECRET: &str = "admin-secret-0123456789-0123456789";
 const CLIENT_SECRET: &str = "oidc-client-secret";
 const TOKEN: &str = "0123456789abcdef0123456789abcdef";
@@ -254,7 +260,7 @@ impl Drop for Gateway {
 fn spawn(dir: &Path, conf: &Value) -> Child {
     std::fs::write(dir.join("conf.yml"), conf.to_string()).unwrap();
     let log = std::fs::File::create(dir.join("log")).unwrap();
-    Command::new(env!("CARGO_BIN_EXE_burgonet-gw"))
+    Command::new(program())
         .args(["-c", "conf.yml"])
         .current_dir(dir)
         .env("BURGONET_MODE", "dev")
