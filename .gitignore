@@ -15,4 +15,4 @@ logs/
 *.redb
 *.redb.*bak*
 *.redb.new
-audit/
+/audit/
