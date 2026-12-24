@@ -1,6 +1,9 @@
 ---
 version: 1
 threads: 3
+# After SIGTERM, time left to the requests in progress. 5 minutes by default.
+grace_period_seconds: 10
+graceful_shutdown_timeout_seconds: 5
 pid_file: /tmp/burgonet.pid
 error_log: /tmp/load_balancer_err.log
 upgrade_sock: /tmp/load_balancer.sock

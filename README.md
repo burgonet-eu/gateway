@@ -105,7 +105,7 @@ See the [configuration](docs/configuration.md) and the [admin API](docs/api-refe
 Here is an example of a curl request to the gateway:
 
 ```bash
-curl -X POST http://localhost:6191/echo/chat/completions \
+curl -X POST http://localhost:6191/echo \
   -H "Authorization: Bearer YOUR_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{
