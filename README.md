@@ -148,8 +148,9 @@ BURGONET_MODE=dev cargo run -- -c conf.yml      # with a test token: your_token_
 
 ## License
 
-This project is provided under the Commons Clause License Condition v1.0 (see [LICENSE](LICENSE) file for details) and follows the [Fair-code](https://faircode.io) principles.
-The license allows free non-production use. For commercial use or production deployments, please contact the author to discuss licensing options.
+Burgonet Gateway is free software, under the [GNU Affero General Public License](LICENSE), version 3 or later. You can use it in production, for free. If you modify it, you must offer the source code of your version to its users, including those who only use it through a network.
+
+A commercial license, without these obligations, and [extensions](docs/extensions.md) for the clouds are available from the author. See [CONTRIBUTING.md](CONTRIBUTING.md) before you send a change.
 
 ## Author  
 

@@ -1,7 +1,5 @@
-// Copyright (c) 2025 Sébastien Campion, FOSS4. All rights reserved.
-//
-// This software is provided under the Commons Clause License Condition v1.0.
-// See the LICENSE file for full license details.
+// Copyright (c) 2025 Sébastien Campion, FOSS4
+// SPDX-License-Identifier: AGPL-3.0-or-later
 
 //! Bearer tokens of the users. Only their SHA-256 is stored: they are random
 //! values, long enough not to need a slow hash.

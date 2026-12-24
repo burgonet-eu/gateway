@@ -2,6 +2,9 @@
 
 ## [0.10.0] - Unreleased
 
+⚠️ Upgrade notes
+- **New license**: the GNU AGPL, version 3 or later, replaces the Commons Clause. The gateway can be used in production for free. See [docs/about.md](docs/about.md)
+
 ✨ New Features
 - `credentials` of a model: a key read in a file, which can change without a restart. See [docs/configuration.md](docs/configuration.md#credentials-of-the-providers)
 - The gateway is also a Rust library, to which other programs can add types of `credentials`. See [docs/extensions.md](docs/extensions.md)

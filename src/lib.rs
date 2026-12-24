@@ -1,7 +1,5 @@
-// Copyright (c) 2025 Sébastien Campion, FOSS4. All rights reserved.
-//
-// This software is provided under the Commons Clause License Condition v1.0.
-// See the LICENSE file for full license details.
+// Copyright (c) 2025 Sébastien Campion, FOSS4
+// SPDX-License-Identifier: AGPL-3.0-or-later
 
 //! The gateway as a library, for the programs that add extensions to it: see
 //! docs/extensions.md. Only what is exported here is meant to be used.

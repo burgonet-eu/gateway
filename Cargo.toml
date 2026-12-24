@@ -5,7 +5,7 @@ edition = "2024"
 rust-version = "1.88"
 description = "AI enterprise gateway: access control, quotas, PII protection and audit for LLM providers"
 repository = "https://github.com/burgonet-eu/gateway"
-license-file = "LICENSE"
+license = "AGPL-3.0-or-later"
 readme = "README.md"
 
 [dependencies]

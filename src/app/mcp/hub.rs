@@ -1,7 +1,5 @@
-// Copyright (c) 2025 Sébastien Campion, FOSS4. All rights reserved.
-//
-// This software is provided under the Commons Clause License Condition v1.0.
-// See the LICENSE file for full license details.
+// Copyright (c) 2025 Sébastien Campion, FOSS4
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The endpoint that gathers the tools of all the servers.
 //!
 //! The gateway is the client of each server here, without any capability, in the

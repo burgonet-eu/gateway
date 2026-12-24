@@ -2,29 +2,22 @@
 
 ## License
 
-Burgonet is provided under the [Commons Clause License Condition v1.0](https://github.com/burgonet-eu/gateway/blob/main/LICENSE) which allows free non-production use.
+Burgonet Gateway is free software, under the [GNU Affero General Public License](https://github.com/burgonet-eu/gateway/blob/main/LICENSE), version 3 or later:
 
-The license includes these key terms:
+- You can use it for free, including in production and in a company
+- You can modify it and distribute it, under the same license
+- If you modify it, you must offer the source code of your version to its users, including those who only use it through a network
 
-- Free use for non-production purposes
-- Commercial use requires a separate license
-- No right to sell the software or services derived from it
-- Attribution requirements
+The license is the only reference, this summary doesn't replace it. The versions before 0.10 were published under the Commons Clause License Condition v1.0.
 
-## Enterprise Support
+## Commercial offer
 
-For production deployments or commercial use, enterprise licenses and support packages are available. These include:
-
-- Production deployment rights
-- Priority support
-- Custom feature development
-- Security audits
-- Compliance consulting
+- A commercial license, for those who can't accept the obligations of the AGPL
+- [Extensions](extensions.md) for the clouds, maintained and tested
+- Priority support, custom features and compliance consulting
 
 Contact [sebastien.campion@foss4.eu](mailto:sebastien.campion@foss4.eu) to discuss licensing options and enterprise support.
 
 ## Copyright
 
-Copyright (c) 2025 Sébastien Campion, FOSS4. All rights reserved.
-
-The software follows [Fair-code](https://faircode.io) principles, balancing open access with sustainable development.
+Copyright (c) 2025 Sébastien Campion, FOSS4

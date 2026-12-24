@@ -1,7 +1,5 @@
-// Copyright (c) 2025 Sébastien Campion, FOSS4. All rights reserved.
-//
-// This software is provided under the Commons Clause License Condition v1.0.
-// See the LICENSE file for full license details.
+// Copyright (c) 2025 Sébastien Campion, FOSS4
+// SPDX-License-Identifier: AGPL-3.0-or-later
 
 //! Sessions of the revisions before 2026-07-28, kept in memory: after a restart
 //! the clients open new ones, as the specification asks.
