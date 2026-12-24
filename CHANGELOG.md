@@ -19,6 +19,7 @@
 
 🐛 Fixes
 - The example for Azure OpenAI in `conf.yml` uses the v1 API instead of an old address, which was not the one of the chat completions
+- `compose.yml` asks for the 10 seconds needed to stop: Docker Desktop could stop the gateway after one second, and interrupt the requests in progress
 
 ## [0.9.0] - 2026-12-23
 
