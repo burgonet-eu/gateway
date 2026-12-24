@@ -1,0 +1,5 @@
+# Several instances, to check the templates: the public image has no `type` of storage.
+existingSecret: burgonet
+replicas: 3
+config:
+  storage: {type: example}

@@ -61,8 +61,10 @@ jobs:
             --from-literal=BURGONET_ADMIN_SECRET="$(openssl rand -hex 32)"
       - name: All the options are valid
         run: |
-          helm template burgonet charts/burgonet -f charts/burgonet/ci/full-values.yaml |
-            kubectl apply --dry-run=server -f -
+          for values in full shared; do
+            helm template burgonet charts/burgonet -f charts/burgonet/ci/$values-values.yaml |
+              kubectl apply --dry-run=server -f -
+          done
       - name: Install, then change the configuration
         run: |
           install() {

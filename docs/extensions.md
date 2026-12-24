@@ -102,6 +102,42 @@ admin_auth:
 - `None` means that the directory doesn't know this account: it is refused. An error means that it is unavailable: the previous groups are used for an hour at most, then the requests with the tokens of the provider get a 503.
 - The answers are kept for 5 minutes for each user.
 
+## Storage
+
+`with_storage` adds a `type` of `storage`, that replaces the files and the memory of the gateway. Several instances can then share the same data:
+
+```rust
+let extensions = Extensions::default().with_storage("company-database", |settings| {
+    let database = Arc::new(Database::connect(settings.parse()?)?);
+    Ok(Backend { storage: database.clone(), state: database.clone(), audit: database })
+});
+```
+
+```yaml
+storage:
+  type: company-database
+  # ...
+```
+
+| Trait | What it keeps |
+|---|---|
+| `Storage` | Tokens, groups, usage, MCP definitions and accounts |
+| `SharedState` | Web and MCP sessions, request counters, locks: they can be lost |
+| `AuditStore` | Records of the audit, and position of the exports |
+
+- What each method must guarantee is written in the [source code](https://github.com/burgonet-eu/gateway/blob/main/src/storage.rs). `FileStorage`, `MemoryState` and `FileAudit` are the ones used by default.
+- The function is called once, at startup and outside any async runtime. `storage` replaces `db_filepath` and `audit.directory`, can't be reloaded, and doesn't allow `--daemon`.
+
+A paid extension stores everything in PostgreSQL: see [High availability](high-availability.md).
+
+## Several extensions
+
+A program can add several ones: write each of them as a library with a function that receives the `Extensions` and returns them.
+
+```rust
+burgonet_gw::run(company_vault::extend(company_storage::extend(Extensions::default())))
+```
+
 ## Compatibility
 
 Only what the library exports is meant to be used. They can change with a minor version until 1.0, and the [changelog](https://github.com/burgonet-eu/gateway/blob/main/CHANGELOG.md) says so: depend on an exact commit or tag.

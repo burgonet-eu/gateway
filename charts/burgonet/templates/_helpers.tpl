@@ -21,8 +21,10 @@ helm.sh/chart: {{ .root.Chart.Name }}-{{ .root.Chart.Version }}
   "host" "0.0.0.0" "port" 6191
   "admin_host" "0.0.0.0" "admin_port" 6189
   "chat_host" "0.0.0.0" "chat_port" 6190
-  "prometheus_host" "0.0.0.0" "prometheus_port" 6192
-  "db_filepath" "/data/burgonet.redb" }}
+  "prometheus_host" "0.0.0.0" "prometheus_port" 6192 }}
+{{- if not .Values.config.storage }}
+{{- $_ := set $fixed "db_filepath" "/data/burgonet.redb" }}
+{{- end }}
 {{- $defaults := dict "version" 1 "threads" 3
   "grace_period_seconds" 5 "graceful_shutdown_timeout_seconds" 20 }}
 {{- toYaml (mergeOverwrite $defaults (deepCopy .Values.config) $fixed) }}

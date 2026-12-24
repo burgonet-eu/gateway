@@ -389,7 +389,7 @@ With sessions:
 
 Without sessions, a server that needs more information gives a state to the client. The gateway signs it, so that another user can't use it. This key is also lost after a restart.
 
-With several gateways behind a load balancer, send each user to the same one.
+With several gateways behind a load balancer, send each user to the same one, unless they [share their data](high-availability.md).
 
 ## Security
 

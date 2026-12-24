@@ -25,7 +25,10 @@ env: []
 #  - name: HTTPS_PROXY
 #    value: http://proxy.example.com:3128
 
-# Tokens, usage and audit. The gateway only works with a single instance.
+# More than one needs `config.storage`, which an extension of the gateway provides.
+replicas: 1
+
+# Tokens, usage and audit, without `config.storage`
 persistence:
   size: 10Gi
   # Default class of the cluster if it is empty. Block storage, not a network file system.

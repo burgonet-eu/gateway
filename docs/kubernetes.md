@@ -54,7 +54,7 @@ then go to [http://127.0.0.1:6189/](http://127.0.0.1:6189/).
 
 ## What to know
 
-- **A single instance**: the tokens, usage and audit are in files on a volume. Kubernetes starts the gateway again after a failure, but requests are refused in the meantime. Use block storage: network file systems such as NFS have not been tested.
+- **A single instance** by default: the tokens, usage and audit are in files on a volume. See [High availability](high-availability.md) for several ones. Kubernetes starts the gateway again after a failure, but requests are refused in the meantime. Use block storage: network file systems such as NFS have not been tested.
 - The volume is kept when the release is uninstalled. Back it up: see the [storage of the audit](audit.md#storage).
 - The containers have no privilege, a read-only file system, and no access to the API of Kubernetes.
 - The metrics are on the port 6192 of the service `burgonet-internal`.

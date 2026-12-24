@@ -3,6 +3,7 @@
 ## [0.11.0] - Unreleased
 
 ✨ New Features
+- Extensions can replace the storage of the gateway: `storage` in the configuration. Several instances can then share the same data, and the Helm chart has `replicas`. A paid extension does it with PostgreSQL. See [docs/high-availability.md](docs/high-availability.md)
 - Extensions can sign the exports of the audit, and ask a directory for the groups that are not in the tokens (`groups_lookup`). See [docs/extensions.md](docs/extensions.md)
 
 🐛 Fixes

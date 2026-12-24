@@ -124,7 +124,7 @@ Each record has a `hash`. Kept in a system that the administrators of the gatewa
 
 Each day (UTC) has its own [redb](https://www.redb.org) file, `2026-12-22.redb`. The files of the previous days are no longer modified, unless the clock goes back: they can be backed up while the gateway is running. Backups have their own retention: apply yours to them too.
 
-The files are only readable by the account of the gateway, but they are not encrypted: use an encrypted disk if needed. The directory must be kept between restarts, for example in a volume, and used by a single gateway.
+The files are only readable by the account of the gateway, but they are not encrypted: use an encrypted disk if needed. The directory must be kept between restarts, for example in a volume, and used by a single gateway. For several ones, see [High availability](high-availability.md).
 
 Expired files are deleted at startup and then every hour. The gateway relies on the clock of the machine: a clock set in the future would delete records too early.
 
