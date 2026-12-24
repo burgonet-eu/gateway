@@ -25,6 +25,13 @@ audit:
   #directory: audit          # next to db_filepath by default
   #max_body_size: 65536      # only the start and the end of larger bodies are kept
 
+# Detection of the personal data, used by `anonymization` and `personal_data`. Its files are
+# downloaded by ./download-pii.sh <directory>, see docs/pii-protection.md
+#pii_detection:
+#  directory: /usr/share/burgonet/pii
+#  threads: 4                # half of the cores by default
+#  cache_seconds: 3600       # how long the results are remembered, without the texts
+
 # Remote MCP servers, all at /mcp and each one at /mcp/<name>. See docs/mcp.md
 #mcp_servers:
 #  - name: tickets
@@ -47,8 +54,7 @@ audit:
 #      - tools: "create_ticket"
 #        argument: project
 #        values: [web, mobile]        # or prefix, min, max
-#    #personal_data:                  # block, anonymize or allow each type found by piiserver
-#    #  url: "http://127.0.0.1:8000"
+#    #personal_data:                  # block, anonymize or allow each type of personal data
 #    #  arguments: {default: block}
 #    #  results: {default: anonymize}
 #    suspicious_content: flag         # in the log and audit, or block
@@ -110,7 +116,6 @@ models:
     proxy_pass: "http://127.0.0.1:6193/echo"
     parser: "echo"
     api_key: "$DEEPSEEK_API_KEY"
-    pii_protection_url: "http://127.0.0.1:8001/check-pii-base64"
 
   - location: "/ollama/gemma2/2b/"
     model_name: "gemma2:2b-instruct-q6_K"
@@ -119,7 +124,6 @@ models:
     api_key: "NA"
     disabled_groups: "mammals, birds"
     blacklist_words: "confidential, mycorp"
-    pii_protection_url: "http://127.0.0.1:8001/check-pii-base64"
 
   - location: "/quotas/test"
     model_name: "gemma2:2b-instruct-q6_K"
@@ -128,7 +132,6 @@ models:
     api_key: "NA"
     disabled_groups: "mammals, birds"
     blacklist_words: "confidential, mycorp"
-    pii_protection_url: "http://127.0.0.1:8001/check-pii-base64"
     quotas:
       - max_tokens:
           minute: 50000
@@ -158,9 +161,8 @@ models:
     proxy_pass: "https://api.openai.com/v1/chat/completions"
     api_key: "$OPENAI_API_KEY"
     # Replaces the personal data by placeholders, and restores it in the responses.
-    # Requires piiserver 0.3, 0.5 is better, see docs/pii-protection.md
+    # See pii_detection above, and docs/pii-protection.md
     #anonymization:
-    #  url: "http://127.0.0.1:8001"
     #  default: anonymize      # block, anonymize or allow
     #  types:
     #    CREDITCARDNUMBER: block

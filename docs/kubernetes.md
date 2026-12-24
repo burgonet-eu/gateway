@@ -1,6 +1,6 @@
 # Kubernetes
 
-The [Helm](https://helm.sh) chart installs the gateway, and [piiserver](https://github.com/burgonet-eu/piiserver) for the detection of personal data. It works with any cluster, in a cloud or in your company.
+The [Helm](https://helm.sh) chart installs the gateway, whose image contains the detection of personal data. It works with any cluster, in a cloud or in your company.
 
 ## Installation
 
@@ -26,7 +26,6 @@ config:
       api_key: "$OPENAI_API_KEY"
       parser: openai
       anonymization:
-        url: http://burgonet-piiserver:8000
         types:
           CREDITCARDNUMBER: block
 ```
@@ -51,14 +50,13 @@ then go to [http://127.0.0.1:6189/](http://127.0.0.1:6189/).
 - **Never write a key in `config`**: it is stored in a ConfigMap, which is not protected as a secret.
 - A change of `config` restarts the gateway: the service is interrupted for a few seconds. After a change of the secret, run `kubectl -n burgonet rollout restart statefulset/burgonet`.
 - `ingress` opens the gateway, the administration and the chat, each one at its own name. Only open the last two to those who need them, with https.
-- With a [proxy](configuration.md#proxy-of-the-company), add `burgonet-piiserver` to `NO_PROXY`.
+- `resources`: the [detection of personal data](pii-protection.md#resources) takes 1 GB of memory, and is faster with more CPU.
 
 ## What to know
 
 - **A single instance**: the tokens, usage and audit are in files on a volume. Kubernetes starts the gateway again after a failure, but requests are refused in the meantime. Use block storage: network file systems such as NFS have not been tested.
 - The volume is kept when the release is uninstalled. Back it up: see the [storage of the audit](audit.md#storage).
 - The containers have no privilege, a read-only file system, and no access to the API of Kubernetes.
-- piiserver only accepts the connections of the gateway and can't open any, if the network of the cluster applies the NetworkPolicies. Not all of them do.
 - The metrics are on the port 6192 of the service `burgonet-internal`.
 
 To use the models of Azure or AWS with the identity of the pod instead of keys, see [Cloud Integrations](integrations.md).

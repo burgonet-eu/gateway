@@ -2,9 +2,9 @@
 
 The gateway can check the requests for personal data (*personally identifiable information*, PII) before they leave for a provider. For each model, it can:
 
-- **block** the requests that contain some, with `pii_protection_url` or the type `block`;
+- **block** the requests that contain some;
 - **keep them in the company**, with [`private_models`](#keep-the-sensitive-requests-in-the-company);
-- **anonymize** them, with `anonymization`: personal data is replaced by placeholders, and the real values are restored in the response, streamed or not.
+- **anonymize** them: personal data is replaced by placeholders, and the real values are restored in the response, streamed or not.
 
 ```
 User      Write to marie.martin@example.org
@@ -12,20 +12,57 @@ Provider  Write to [EMAIL_1]                              → I have written to 
 User                                                      ← I have written to marie.martin@example.org.
 ```
 
-The detection is done by [piiserver](https://github.com/burgonet-eu/piiserver), that you host: `anonymization` needs its version 0.3 or later. Prefer its version 0.5 or later: its default model finds much more personal data, and its licence allows commercial use, unlike the one of the previous versions.
+The gateway does the detection itself, with [a model](https://huggingface.co/bardsai/eu-pii-anonimization-multilang-v3) that runs on its processor: the requests are not sent anywhere to be analysed.
 
 !!! warning "This is not a guarantee of anonymity"
-    The detection is statistical: **some personal data will reach the provider**. For example, the default model of piiserver 0.6 masks 34 of 40 full names in a small test, or 35 with its image for GPU, and doesn't recognise the date of birth in "Je suis né le 12 mars 1980". A person can also be recognised from the rest of the text.
+    The detection is statistical: **some personal data will reach the provider**. For example, the model masks 34 of 40 full names in a small test, and doesn't recognise the date of birth in "Je suis né le 12 mars 1980". A person can also be recognised from the rest of the text.
 
     This reduces the exposure of personal data. Under the GDPR, it is at best a *pseudonymisation*: what is sent is still personal data, and the provider is still a processor that needs a contract and a legal basis.
+
+## Installation
+
+The Docker image contains everything, there is nothing to do.
+
+With the program alone, download [ONNX Runtime](https://onnxruntime.ai), the library of Microsoft that runs the model, and the model, about 370 MB. The script is next to the program, for Linux (x86 and ARM) and macOS (Apple processors):
+
+```bash
+./download-pii.sh /usr/share/burgonet/pii
+```
+
+It checks that the files are the expected ones. Nothing is downloaded afterwards, and ONNX Runtime is told not to send its usage statistics.
+
+```yaml
+# At the root of conf.yml
+pii_detection:
+  directory: /usr/share/burgonet/pii
+  threads: 4
+  cache_seconds: 3600
+```
+
+| Setting         | Default                    | Description |
+|-----------------|----------------------------|-------------|
+| `directory`     | `/usr/share/burgonet/pii`  | What the script has downloaded |
+| `threads`       | half of the cores          | Cores used by an analysis. The other ones are left to the requests |
+| `cache_seconds` | `3600`                     | How long the result of a text is kept after its last use, `0` to keep nothing |
+
+These settings need a restart. The files are only read if a model has `anonymization`, or an MCP server `personal_data`: the gateway then doesn't start without them.
+
+### Resources
+
+- The model takes about 1 GB of memory, once for all the requests.
+- The whole conversation is checked at each request, but the gateway remembers the results of the texts already analysed: only the new messages take time. In memory only, and without the texts: a result is found from a fingerprint, made with a key that changes at each start.
+- Expect several seconds for 20 new pages, and more if there are many requests: one is analysed at a time, 2,000 tokens after 2,000 tokens. Increase `timeout_seconds` for longer documents, and `threads` to go faster.
 
 ## Block
 
 ```yaml
-    pii_protection_url: "http://127.0.0.1:8001/check-pii-base64"
+    anonymization:
+      default: block                  # any personal data
+      types:
+        CITY: allow
 ```
 
-A request where piiserver finds PII, of any type, is refused with a 403. **What it misses is sent to the provider**, such as some names and dates of birth. Use its version 0.5 or later: the previous ones miss most names. It also refuses the requests that mention a city or a country, which are a type of PII: to let them through, use `PII_LABELS` in piiserver, or `anonymization` below.
+A request with personal data is refused with a 403. **What the detection misses is sent to the provider**, such as some names and dates of birth.
 
 ## Keep the sensitive requests in the company
 
@@ -35,7 +72,6 @@ Instead of being refused, a request can be answered by a model that runs on your
   - model_name: "gpt-6-luna"
     # ...
     anonymization:
-      url: "http://127.0.0.1:8001"
       default: block                  # any personal data
       types:
         CITY: allow
@@ -43,7 +79,7 @@ Instead of being refused, a request can be answered by a model that runs on your
     private_models: "gemma2:2b-instruct-q6_K"
 ```
 
-The models of `private_models` are tried in turn when the content of a request can't be sent to the provider: personal data to block, an [attachment](#attachments), a word of `blacklist_words`, or an analysis that is not possible because piiserver is down. They are the `model_name` of other locations.
+The models of `private_models` are tried in turn when the content of a request can't be sent to the provider: personal data to block, an [attachment](#attachments), a word of `blacklist_words`, or an analysis that is not possible, for example because it takes too long. They are the `model_name` of other locations.
 
 - **Only name models of your company there**: they receive the request as it is, with its personal data. The gateway can't check where they are.
 - If none of them answers, the request fails. The `fallback_models` are not used, neither those of the first model nor those of the private ones: they may be elsewhere.
@@ -59,7 +95,6 @@ The detection [misses some personal data](#pii-protection): it reduces what leav
 
 ```yaml
     anonymization:
-      url: "http://127.0.0.1:8001"
       default: anonymize
       types:
         CREDITCARDNUMBER: block
@@ -71,16 +106,18 @@ The detection [misses some personal data](#pii-protection): it reduces what leav
 
 | Setting           | Default     | Description |
 |-------------------|-------------|-------------|
-| `url`             | required    | Base URL of piiserver, without `/analyze` |
 | `types`           | none        | What to do with each type: `block` refuses the request, `anonymize` replaces the value, `allow` sends it |
 | `default`         | `anonymize` | Same, for the types that are not listed |
 | `attachments`     | `block`     | `block` or `allow` the [contents that can't be analysed](#attachments) |
 | `instruction`     | `true`      | [Tell the model](#instruction-to-the-model) to keep the placeholders |
 | `timeout_seconds` | `120`       | Time limit for the analysis of a request |
+| `url`             | none        | Address of [another service](#another-service) for the detection |
 
-The types are listed by `curl http://127.0.0.1:8001/labels`. The default model of piiserver, since its version 0.5, knows `ACCOUNTNUM`, `ADDRESS`, `CITY` (and countries), `CREDITCARDNUMBER`, `DATEOFBIRTH`, `EMAIL`, `IDCARDNUM`, `NAME`, `PASSWORD`, `TELEPHONENUM` and `USERNAME`. More can be enabled with its `PII_LABELS` setting, such as `HEALTHDATA` or `IPADDRESS`. It may give the wrong one. To block a type, consider blocking those that look like it.
+These types are searched: `ACCOUNTNUM`, `ADDRESS`, `CITY` (and countries), `CREDITCARDNUMBER`, `DATEOFBIRTH`, `EMAIL`, `IDCARDNUM`, `NAME`, `PASSWORD`, `TELEPHONENUM` and `USERNAME`. The model may give the wrong one. To block a type, consider blocking those that look like it.
 
-The gateway doesn't start if the configuration is wrong, including an unknown type. **When you update piiserver to 0.5**, replace at the same time the types that no longer exist: `GIVENNAME` and `SURNAME` by `NAME`, `STREET`, `BUILDINGNUM` and `ZIPCODE` by `ADDRESS`, `SOCIALNUM`, `TAXNUM` and `DRIVERLICENSENUM` by `IDCARDNUM`. If piiserver doesn't answer yet at this time, the types are checked by the first request. Restart the gateway after changing the model of piiserver.
+These ones are only searched if they are in `types`, because ordinary texts are full of them, or because they don't identify a person by themselves: `BIOMETRICDATA`, `CRIMINALOFFENCEDATA`, `DATETIME`, `DEVICEIDENTIFIER`, `DOCUMENTREFERENCE`, `ETHNICORIGIN`, `FINANCIALAMOUNT`, `GEOLOCATION`, `HEALTHDATA`, `IDENTIFYINGLINK`, `IPADDRESS`, `ORGANIZATIONIDENTIFIER`, `ORGANIZATIONNAME`, `PERSONATTRIBUTE`, `PERSONROLEORTITLE`, `POLITICALOPINION`, `PROPERNAME`, `RELIGIONORBELIEF`, `SEXUALORIENTATION`, `TRADEUNIONMEMBERSHIP`, `URL` and `VEHICLEIDENTIFIER`. They have been tested less.
+
+The gateway doesn't start if the configuration is wrong, including an unknown type.
 
 ### Refused requests
 
@@ -89,10 +126,10 @@ Nothing is sent to the provider without a complete analysis.
 | Status | Reason |
 |--------|--------|
 | 403    | A type to `block` was found (the answer gives the type, not the value), or an attachment |
-| 413    | A single text is too long for piiserver (`MAX_BODY_SIZE`) |
-| 503    | piiserver is down, too slow, or its answer is invalid. See the logs of the gateway |
+| 413    | A single text has more than 10 MB |
+| 503    | The analysis is too slow, or failed. See the logs of the gateway |
 
-The whole conversation is checked at each request. From its version 0.6, piiserver remembers the results of the texts already analysed, without keeping the texts: only the new messages take time. Without a GPU, expect several seconds for 20 new pages, and more if piiserver is busy: it analyses one request at a time. Increase `timeout_seconds` for longer documents.
+The time it takes depends on the [resources](#resources).
 
 ### Placeholders
 
@@ -143,3 +180,20 @@ When something was replaced, this is added to the system prompt, because a model
 - A placeholder that the model translates, cuts or rewrites (`EMAIL 1`) is not restored.
 - Tools run by the provider (web search, code execution, remote MCP servers) receive placeholders.
 - Values in a text are not found if they are encoded: base64, URL encoding (`jean%40example.org`), JSON escapes in a text which is not entirely JSON.
+
+## Another service
+
+The detection can be done by another service, for example to use a GPU or another model. [piiserver](https://github.com/burgonet-eu/piiserver), which did it before version 0.10 of the gateway, can still be used:
+
+```yaml
+    anonymization:
+      url: "http://127.0.0.1:8001"
+      types:
+        CREDITCARDNUMBER: block
+```
+
+- `url` is the base URL of the service, without `/analyze`. Its answer is needed: if the service is down, the requests are refused.
+- Its types are listed by `curl http://127.0.0.1:8001/labels`. If it doesn't answer when the gateway starts, they are checked by the first request. Restart the gateway after changing its model.
+- The service receives the texts as they are: host it yourself, and use https if it is on another machine.
+
+`pii_protection_url: "http://127.0.0.1:8001/check-pii-base64"` refuses the requests where piiserver finds personal data of any type, as `default: block` does.

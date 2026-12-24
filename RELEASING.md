@@ -2,18 +2,15 @@
 
 The automatic tests use mock providers, identity providers and MCP servers. Before a tag, try the real ones, with **invented personal data only**.
 
-The versions 0.8 and 0.9 are published together, with the tag `v0.9.0` **on the commit `4caff9f`**: `main` already contains 0.10. Then 0.10 is published with the tag `v0.10.0`, after the section 4.
+## 1. Before the tag
 
-## 1. Before the tags
+- [ ] The CI has passed on `main`, including the job *chart*, which installs the gateway in a cluster
+- [ ] The date in `CHANGELOG.md` is right
+- [ ] `appVersion` in `charts/burgonet/Chart.yaml` is the version of the gateway
 
-- [ ] The CI has passed on the pull requests of piiserver and of the gateway, and both are merged
-- [ ] The dates in the two `CHANGELOG.md` are right
-- [ ] From 0.10, `appVersion` in `charts/burgonet/Chart.yaml` is the version of the gateway, and the tag of piiserver in its `values.yaml` is published
-
-Start the gateway and piiserver from the sources, with the two repositories side by side:
+Start the gateway from the sources:
 
 ```bash
-docker build -t ghcr.io/burgonet-eu/piiserver ../piiserver
 cp .env.example .env          # only if there is none yet, then fill it in
 docker compose up -d --build
 ```
@@ -53,31 +50,6 @@ With `mcp_servers`, and `mcp_auth` for the last three: see [docs/mcp.md](docs/mc
 - [ ] A token of the provider made for another application is refused
 - [ ] If a server uses personal accounts (`oauth`): linking, a call, then unlinking
 
-Then set `content: none` again, and delete the audit of these tests if nobody needs it.
-
-## 2. piiserver first
-
-`compose.yml` uses its published image.
-
-- [ ] Tag `v0.6.0` on `main`, and wait for the CI, which publishes the images
-- [ ] The package is public, for both processors: `docker logout ghcr.io`, then `docker buildx imagetools inspect ghcr.io/burgonet-eu/piiserver:latest` shows `linux/amd64` and `linux/arm64`
-- [ ] On a machine with an NVIDIA GPU: `latest-gpu` starts and uses the GPU
-
-The image `latest-gpu` is only published for x86 (`amd64`).
-
-## 3. Gateway
-
-- [ ] Tag `v0.9.0` on `4caff9f`, and wait for the *Release* workflow
-- [ ] The GitHub release has the text of the changelog and the binaries for Linux x86, Linux ARM and macOS
-- [ ] Make the package `gateway` public in its settings on GitHub: the first publication may be private
-- [ ] On an x86 machine and on an ARM one, such as a Mac with an Apple processor, without any local image, follow [docs/getting-started.md](docs/getting-started.md#docker) from the start, and send a request
-
-## 4. Version 0.10
-
-- [ ] The change of license has been validated, before the first push of 0.10
-- [ ] The CI has passed, including the job *chart*, which installs the gateway in a cluster
-- [ ] The date in `CHANGELOG.md` is right
-
 ### Identity provider
 
 - [ ] `api_auth`: an application calls a model with an access token of the provider, and a token made for another application is refused
@@ -97,9 +69,18 @@ The image `latest-gpu` is only published for x86 (`amd64`).
 
 Follow [docs/kubernetes.md](docs/kubernetes.md) on a real cluster:
 
-- [ ] Both pods are ready, and a request is anonymized
+- [ ] The pod is ready, and a request is anonymized
 - [ ] The tokens and the audit are still there after the pod of the gateway is deleted
-- [ ] If the network applies the NetworkPolicies, another pod can't reach piiserver
 - [ ] Through the ingress, a long streamed response arrives progressively
 
-Then tag `v0.10.0` on `main`, and check the same points as in the section 3. The private extensions have their own list, in their `README.md`.
+Then set `content: none` again, and delete the audit of these tests if nobody needs it.
+
+## 2. Tag
+
+- [ ] The package `gateway` accepts this repository: *Package settings*, *Manage Actions access*, role *Write*
+- [ ] Tag `v0.10.0` on `main`, and wait for the *Release* workflow
+- [ ] The GitHub release has the text of the changelog and the binaries for Linux x86, Linux ARM and macOS
+- [ ] The package is public, for both processors: `docker logout ghcr.io`, then `docker buildx imagetools inspect ghcr.io/burgonet-eu/gateway:latest` shows `linux/amd64` and `linux/arm64`
+- [ ] On an x86 machine and on an ARM one, such as a Mac with an Apple processor, without any local image, follow [docs/getting-started.md](docs/getting-started.md#docker) from the start, and send a request with personal data
+
+The private extensions have their own list, in their `README.md`.

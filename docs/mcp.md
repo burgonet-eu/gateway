@@ -314,11 +314,10 @@ The rules only see the argument that they name. They don't know what the tool do
 
 ## Personal data
 
-Calls and results can be analysed by [piiserver](pii-protection.md), with the same types as for the models:
+Calls and results can be analysed by the [detection of personal data](pii-protection.md), with the same types as for the models:
 
 ```yaml
     personal_data:
-      url: "http://127.0.0.1:8000"
       arguments:
         default: block
         types: {CITY: allow}
@@ -336,9 +335,10 @@ Calls and results can be analysed by [piiserver](pii-protection.md), with the sa
 | Setting | Default | Description |
 |---------|---------|-------------|
 | `attachments` | `block` | `allow` lets images, audio and files through without analysis |
-| `timeout_seconds` | `60` | Time left to piiserver |
+| `timeout_seconds` | `60` | Time limit for the analysis |
+| `url` | none | Address of [another service](pii-protection.md#another-service) for the detection |
 
-If piiserver doesn't answer, everything is refused. When a result is refused, **the tool has already done its work**: the error says so by naming the answer, not the request.
+Nothing goes through without a complete analysis. When a result is refused, **the tool has already done its work**: the error says so by naming the answer, not the request.
 
 Errors, notifications, questions of the server and answers of the user to them are analysed too. A question or a notification that is refused is dropped, with a warning in the log. An answer of the user with personal data is refused unless its type is allowed. These are not analysed:
 

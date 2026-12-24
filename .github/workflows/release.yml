@@ -83,4 +83,5 @@ jobs:
         with:
           bin: burgonet-gw
           target: ${{ matrix.target }}
+          include: LICENSE,conf.yml,download-pii.sh
           token: ${{ secrets.GITHUB_TOKEN }}

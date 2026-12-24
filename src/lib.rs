@@ -16,6 +16,7 @@ mod db;
 mod groups;
 mod mcp;
 mod model_access;
+mod pii;
 mod pii_protection;
 mod rate_limit;
 mod service;
@@ -175,6 +176,9 @@ pub fn run(extensions: Extensions) -> Result<()> {
     server.add_service(admin);
     info!("Admin: http://{}:{}", conf.admin_host, conf.admin_port);
 
+    if server.configuration.daemon {
+        pii::unload();
+    }
     server.run(RunArgs::default());
     audit.close();
     std::process::exit(0)

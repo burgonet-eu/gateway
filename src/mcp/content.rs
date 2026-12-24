@@ -4,6 +4,7 @@
 //! What the servers send to the models: personal data, and texts that look like
 //! an attack.
 use crate::anonymize::{Action, AnonymizationConf, Attachments, Outcome, Policy, Refusal};
+use crate::pii::DetectionConf;
 use anyhow::{Context, Result, ensure};
 use log::info;
 use serde::{Deserialize, Serialize};
@@ -14,8 +15,8 @@ use std::collections::BTreeMap;
 #[derive(Debug, Deserialize, Serialize, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct PersonalDataConf {
-    /// Base URL of piiserver
-    pub url: String,
+    /// Base URL of piiserver. The gateway does the detection itself if it is not set.
+    pub url: Option<String>,
     /// What the users send. Not checked if it is not set.
     pub arguments: Option<Actions>,
     /// What the server sends. Not checked if it is not set.
@@ -45,7 +46,7 @@ pub struct PersonalData {
 }
 
 impl PersonalData {
-    pub fn new(conf: &PersonalDataConf) -> Result<Self> {
+    pub fn new(conf: &PersonalDataConf, detection: &DetectionConf) -> Result<Self> {
         ensure!(conf.arguments.is_some() || conf.results.is_some(), "arguments or results missing");
         let policy = |actions: &Option<Actions>, name: &str| {
             let Some(actions) = actions else { return Ok(None) };
@@ -57,7 +58,7 @@ impl PersonalData {
                 instruction: false,
                 timeout_seconds: conf.timeout_seconds,
             };
-            let policy = Policy::new(conf).and_then(|p| p.check_service().map(|()| p));
+            let policy = Policy::new(conf, detection).and_then(|p| p.check_service().map(|()| p));
             policy.map(Some).with_context(|| name.to_owned())
         };
         Ok(Self {
@@ -229,7 +230,8 @@ mod tests {
     fn personal_data_needs_a_choice() {
         let new = |yaml: &str| {
             let conf = serde_yaml::from_str(&format!("{{url: 'http://127.0.0.1:1', {yaml}}}"))?;
-            PersonalData::new(&conf).map(|p| (p.arguments.is_some(), p.results.is_some()))
+            PersonalData::new(&conf, &Default::default())
+                .map(|p| (p.arguments.is_some(), p.results.is_some()))
         };
         assert_eq!(new("arguments: {default: block}").unwrap(), (true, false));
         assert!(new("results: {default: allow, types: {EMAIL: anonymize}}").unwrap().1);

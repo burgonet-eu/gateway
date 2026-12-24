@@ -25,6 +25,16 @@ jobs:
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked 2>&1 | tee test.log
         shell: bash
+      - uses: actions/cache@v5
+        with:
+          path: ~/pii
+          key: pii-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('download-pii.sh') }}
+      - run: test -f ~/pii/model.onnx || ./download-pii.sh ~/pii
+      - name: Detection of personal data
+        run: |
+          export BURGONET_PII_DIRECTORY=~/pii
+          cargo test --locked --lib -- --ignored pii:: real_detector 2>&1 | tee -a test.log
+        shell: bash
       - name: Annotate failures
         if: failure()
         run: |
@@ -56,7 +66,7 @@ jobs:
         run: |
           install() {
             helm upgrade --install burgonet charts/burgonet --wait --timeout 3m \
-              --set existingSecret=burgonet,piiserver.enabled=false \
+              --set existingSecret=burgonet \
               --set image.repository=burgonet-gw,image.tag=ci "$@"
           }
           install

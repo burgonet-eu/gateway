@@ -32,7 +32,7 @@ Errors have the format of OpenAI, `{"error": {"message", "type", "param", "code"
 | 429 | `rate_limit_exceeded` | See the `X-Rate-Limit-*` headers |
 | 429 | `insufficient_quota` | Tokens (`X-Token-Limit-*`) or cost (`X-Cost-Limit-*`) |
 | 413 | `request_too_large` | More than 128 MB |
-| 403, 413, 500, 503 | `pii_service_error` | piiserver is down, too slow, refuses a text that is too long, or its answer is invalid |
+| 403, 413, 500, 503 | `pii_service_error` | The detection of personal data is too slow or unavailable, or a text is too long for it |
 | 500, 502, 504 | `provider_unavailable`, `bad_response` | The provider can't be reached, is too slow, or its response can't be read |
 
 Errors of the providers keep their status and message. An error during a stream is sent as a last event, `data: {"error": ...}`, without `data: [DONE]`.

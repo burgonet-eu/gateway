@@ -6,12 +6,6 @@ To open the web UI and create a token:
   kubectl -n {{ .Release.Namespace }} port-forward service/{{ $name }}-internal 6189:6189
 
 then http://127.0.0.1:6189/ with the BURGONET_ADMIN_SECRET of the secret {{ .Values.existingSecret }}.
-{{- if .Values.piiserver.enabled }}
-
-Address of the detection of personal data, for the `anonymization` of the models:
-
-  http://{{ $name }}-piiserver:8000
-{{- end }}
 {{- if not .Values.config.models }}
 
 ⚠️ There is no model yet: add some in `config.models`.

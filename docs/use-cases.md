@@ -67,11 +67,10 @@ The status is 403, and nothing is sent to the provider. The refusal is in the [a
 
 ### Prevent the leakage of personal data
 
-With [piiserver](https://github.com/burgonet-eu/piiserver), replace the personal data before it reaches the provider, and refuse the most sensitive:
+Replace the personal data before it reaches the provider, and refuse the most sensitive:
 
 ```yaml
     anonymization:
-      url: "http://127.0.0.1:8001"
       types:
         CREDITCARDNUMBER: block
 ```

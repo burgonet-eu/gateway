@@ -8,6 +8,7 @@ use crate::cost::{Amount, Prices};
 use crate::credentials::CredentialsConf;
 use crate::mcp::McpServerConf;
 use crate::mcp::accounts::AccountsConf;
+use crate::pii::DetectionConf;
 use anyhow::{Context, Result, bail};
 use log::warn;
 use serde::{Deserialize, Serialize};
@@ -164,6 +165,9 @@ pub struct ServerConf {
     pub currency: String,
     #[serde(default)]
     pub audit: AuditConf,
+    /// Used by `anonymization` and `personal_data` without `url`.
+    #[serde(default)]
+    pub pii_detection: DetectionConf,
     /// See docs/mcp.md
     #[serde(default)]
     pub mcp_servers: Vec<McpServerConf>,

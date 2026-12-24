@@ -3,10 +3,13 @@
 ## [0.10.0] - Unreleased
 
 ⚠️ Upgrade notes
+- **piiserver is no longer needed**: the gateway detects the personal data itself. Remove the `url` of `anonymization` and `personal_data` to use this detection, or keep it to go on with piiserver. The program alone needs `./download-pii.sh`, and about 1 GB of memory. See [docs/pii-protection.md](docs/pii-protection.md#installation)
+- `compose.yml` no longer starts piiserver. If you have kept your own `docker/conf.yml`, remove its `url`, then run `docker compose up -d --remove-orphans`
 - **New license**: the GNU AGPL, version 3 or later, replaces the Commons Clause. The gateway can be used in production for free. See [docs/about.md](docs/about.md)
 - **`HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY` now apply to the models and MCP servers** in https. The gateway doesn't start if the proxy is not in `http://`
 
 ✨ New Features
+- Detection of personal data by the gateway, included in the Docker image, with the same model and results as piiserver. The texts already analysed in a conversation don't take time again
 - `private_models`: a request with personal data or forbidden words is answered by a model of your company, instead of being refused. See [docs/pii-protection.md](docs/pii-protection.md#keep-the-sensitive-requests-in-the-company)
 - `api_auth`: the applications call the models with the access tokens of your identity provider, such as Entra ID or Keycloak. See [docs/authentication.md](docs/authentication.md#applications-of-the-users)
 - `groups_claim`: the groups of your identity provider are used by the quotas and the rights. They are the same for all the tokens of a user. See [docs/authentication.md](docs/authentication.md#groups-of-the-identity-provider)

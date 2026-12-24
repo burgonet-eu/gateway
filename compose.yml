@@ -13,23 +13,9 @@ services:
       # The directory: some editors replace the file, which would stay the old one here.
       - ./docker:/etc/burgonet:ro
       - data:/data
-    networks: [default, pii]
-    depends_on:
-      piiserver:
-        condition: service_healthy
     # To finish the requests in progress: Docker Desktop only gives one second by default.
     stop_grace_period: 10s
     restart: unless-stopped
-
-  piiserver:
-    image: ghcr.io/burgonet-eu/piiserver
-    networks: [pii]
-    restart: unless-stopped
-
-networks:
-  # The personal data can't leave through piiserver.
-  pii:
-    internal: true
 
 volumes:
   data:

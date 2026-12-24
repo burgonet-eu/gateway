@@ -7,6 +7,12 @@ WORKDIR /src
 COPY . .
 RUN --mount=type=cache,target=/usr/local/cargo/registry cargo build --release --locked
 
+# Before the rest in the image, which is updated more often
+FROM rust:1-trixie AS pii
+
+COPY download-pii.sh /
+RUN /download-pii.sh /pii
+
 FROM debian:trixie-slim
 
 RUN apt-get update \
@@ -15,6 +21,7 @@ RUN apt-get update \
     && useradd --system --no-create-home burgonet \
     && install -d -o burgonet /data
 
+COPY --from=pii /pii /usr/share/burgonet/pii
 COPY --from=build /src/target/release/burgonet-gw /usr/local/bin/
 COPY docker/conf.yml /etc/burgonet/
 

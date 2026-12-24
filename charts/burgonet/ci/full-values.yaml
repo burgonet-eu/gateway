@@ -1,7 +1,7 @@
 # Every option, to check the templates. Not an example.
 existingSecret: burgonet
 imagePullSecrets: [{name: registry}]
-env: [{name: NO_PROXY, value: burgonet-piiserver}]
+env: [{name: NO_PROXY, value: .example.com}]
 serviceAccount: {annotations: {example.com/role: gateway}}
 podLabels: {example.com/identity: "true"}
 podAnnotations: {example.com/scrape: "true"}
@@ -14,12 +14,7 @@ ingress:
   tlsSecret: burgonet-tls
 nodeSelector: {kubernetes.io/os: linux}
 tolerations: [{key: ai, operator: Exists}]
-affinity: &affinity
+affinity:
   nodeAffinity:
     requiredDuringSchedulingIgnoredDuringExecution:
       nodeSelectorTerms: [{matchExpressions: [{key: gpu, operator: DoesNotExist}]}]
-piiserver:
-  env: [{name: PII_LABELS, value: "NAME,EMAIL"}]
-  nodeSelector: {kubernetes.io/os: linux}
-  tolerations: [{key: ai, operator: Exists}]
-  affinity: *affinity

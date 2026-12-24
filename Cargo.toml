@@ -2,7 +2,7 @@
 name = "burgonet-gw"
 version = "0.10.0"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.92"
 description = "AI enterprise gateway: access control, quotas, PII protection and audit for LLM providers"
 repository = "https://github.com/burgonet-eu/gateway"
 license = "AGPL-3.0-or-later"
@@ -28,6 +28,9 @@ mime_guess = "2"
 openidconnect = { version = "4.1", default-features = false, features = ["accept-string-booleans"] }
 # AES-GCM. Already linked by pingora.
 openssl = "0.10"
+# ONNX Runtime is only loaded if the detection of personal data is used. Its features `api-22` and
+# above let it choose an accelerator, that gives other results.
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["load-dynamic", "std"] }
 pingora = { version = "0.9", features = ["openssl", "proxy"] }
 pingora-limits = "0.9"
 pingora-prometheus = "0.9"
@@ -42,7 +45,9 @@ serde_json = { version = "1", features = ["float_roundtrip", "preserve_order"] }
 serde_yaml = "0.9"
 sha2 = "0.11"
 subtle = "2"
+tokenizers = { version = "=0.23.2", default-features = false, features = ["fancy-regex"] }
 tokio = { version = "1", features = ["io-util", "net", "rt", "signal", "sync", "time"] }
+unicode-properties = "0.1"
 url = "2"
 uuid = { version = "1", features = ["v4"] }
 

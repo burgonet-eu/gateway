@@ -31,7 +31,6 @@ models:
     api_key: "$OPENAI_API_KEY"
     parser: "openai"
     anonymization: &protected
-      url: "http://piiserver:8000"
       types:
         CREDITCARDNUMBER: block
 

@@ -5,7 +5,7 @@ This guide will walk you through the process of setting up and using the Burgone
 
 ## Docker
 
-With [compose.yml](https://github.com/burgonet-eu/gateway/blob/main/compose.yml), the gateway starts with [piiserver](https://github.com/burgonet-eu/piiserver), which detects the personal data. The payment card numbers are refused, and the other data is replaced before it reaches the provider.
+With [compose.yml](https://github.com/burgonet-eu/gateway/blob/main/compose.yml), the gateway starts with the detection of personal data, which is in its image. The payment card numbers are refused, and the other data is replaced before it reaches the provider.
 
 ```bash
 git clone https://github.com/burgonet-eu/gateway && cd gateway
@@ -32,6 +32,8 @@ For a cluster, see [Kubernetes](kubernetes.md).
 ./burgonet-gw -c <path/to/conf.yml>
 ```
 
+
+To detect personal data, download what is needed too: see [PII protection](pii-protection.md#installation).
 
 ## Accessing the Web UI
 

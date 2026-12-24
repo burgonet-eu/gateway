@@ -9,8 +9,9 @@
 //! They must not be logged: nothing holding them implements `Debug`.
 
 use crate::config::split_list;
+use crate::pii::{self, DetectionConf, Detector};
 use crate::streaming::{Channel, Provider, TextFilter, TextKind};
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use log::{error, warn};
 use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
@@ -25,6 +26,8 @@ use std::time::{Duration, Instant};
 /// Texts sent in one call to the service, which refuses the bodies of more than
 /// 10 MB. Leaves room for the JSON escaping.
 const BATCH_BYTES: usize = 5_000_000;
+/// Same limit as the service, for a text analysed by the gateway.
+const MAX_TEXT_BYTES: usize = 10_000_000;
 /// The only type also searched by the gateway.
 const EMAIL: &str = "EMAIL";
 /// Shorter numbers are neither analysed when they are not in a string, nor
@@ -68,12 +71,13 @@ pub enum Attachments {
 #[derive(Debug, Deserialize, Serialize, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct AnonymizationConf {
-    /// Base URL of piiserver (0.3 or later), without the name of an endpoint.
-    pub url: String,
+    /// Base URL of piiserver (0.3 or later), without the name of an endpoint. The gateway does the
+    /// detection itself if it is not set.
+    pub url: Option<String>,
     /// Applied to the types missing from `types`.
     #[serde(default)]
     pub default: Action,
-    /// By type of PII, as listed by `GET /labels` of the service.
+    /// By type of PII.
     #[serde(default)]
     pub types: BTreeMap<String, Action>,
     #[serde(default)]
@@ -138,11 +142,28 @@ impl fmt::Display for Refusal {
 /// Anonymizes the requests of a model.
 pub struct Policy {
     conf: AnonymizationConf,
+    detection: Detection,
+}
+
+enum Detection {
+    Local {
+        conf: DetectionConf,
+        /// Types to search
+        labels: Arc<Vec<String>>,
+    },
+    Service(Service),
+}
+
+/// piiserver, or another service with the same API
+struct Service {
     url: String,
     client: reqwest::Client,
     /// Types to search, once the service has given those it knows.
     labels: Mutex<Option<Arc<Vec<String>>>>,
 }
+
+/// Types found in a text, with their positions in bytes
+type Found = Vec<(Range<usize>, String)>;
 
 #[derive(Deserialize)]
 struct Labels {
@@ -181,87 +202,45 @@ fn build_client() -> reqwest::Result<reqwest::Client> {
 }
 
 impl Policy {
-    /// Checks what can be without the service: see [`Policy::check_service`].
-    pub fn new(conf: AnonymizationConf) -> Result<Self> {
-        let url = conf.url.trim_end_matches('/').to_owned();
-        let parsed = url::Url::parse(&url).context("anonymization: invalid url")?;
-        if !matches!(parsed.scheme(), "http" | "https") || !parsed.has_host() {
-            bail!("anonymization: url must start with http:// or https://");
-        }
-        let endpoint = parsed.path().rsplit('/').next().unwrap_or_default();
-        if parsed.query().is_some()
-            || matches!(endpoint, "analyze" | "labels" | "mask-pii" | "health")
-            || endpoint.starts_with("check-pii")
-        {
-            bail!("anonymization: url must be the base URL of the service, without {endpoint:?}");
-        }
+    /// Loads the detector if the configuration has no service. A service is checked by
+    /// [`Policy::check_service`].
+    pub fn new(conf: AnonymizationConf, detection: &DetectionConf) -> Result<Self> {
         if conf.timeout_seconds == 0 {
             bail!("anonymization: timeout_seconds can't be 0");
         }
         if conf.default == Action::Allow && conf.types.values().all(|a| *a == Action::Allow) {
             bail!("anonymization: all the types are allowed, nothing would be protected");
         }
-        let client = build_client().context("anonymization: no HTTP client")?;
-        Ok(Self { conf, url, client, labels: Mutex::new(None) })
+        let detection = match &conf.url {
+            Some(url) => Detection::Service(Service::new(url)?),
+            None => {
+                let detector = pii::detector(detection)?;
+                let labels = conf
+                    .searched(detector.types(), Detector::is_optional)
+                    .map_err(|e| anyhow!("anonymization: {e}"))?;
+                Detection::Local { conf: detection.clone(), labels: Arc::new(labels) }
+            }
+        };
+        Ok(Self { conf, detection })
     }
 
     /// Checks the types of the configuration, at startup. Fails if one of them is
     /// unknown. A service that doesn't answer yet is only a warning: the types
     /// are then checked by the first request, refused if they are wrong.
     pub fn check_service(&self) -> Result<()> {
+        let Detection::Service(service) = &self.detection else { return Ok(()) };
         // The connections of a client can't outlive the runtime that opened them.
         let client = build_client()?;
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
-        match runtime.block_on(self.labels(&client, Duration::from_secs(10))) {
+        match runtime.block_on(service.labels(&self.conf, &client, Duration::from_secs(10))) {
             Ok(_) => Ok(()),
             Err(LabelsError::Configuration(e)) => bail!("anonymization: {e}"),
             Err(LabelsError::Service(e)) => {
-                warn!("Requests will be refused until the PII service {} answers: {e}", self.url);
+                let url = &service.url;
+                warn!("Requests will be refused until the PII service {url} answers: {e}");
                 Ok(())
             }
         }
-    }
-
-    fn action(&self, label: &str) -> Action {
-        self.conf.types.get(label).copied().unwrap_or(self.conf.default)
-    }
-
-    /// Types to search. The allowed ones are left out of the requests, so that
-    /// they can't hide another type found at the same place.
-    async fn labels(
-        &self,
-        client: &reqwest::Client,
-        timeout: Duration,
-    ) -> Result<Arc<Vec<String>>, LabelsError> {
-        if let Some(labels) = &*self.labels.lock().unwrap_or_else(PoisonError::into_inner) {
-            return Ok(labels.clone());
-        }
-        let service = |e: reqwest::Error| LabelsError::Service(e.without_url().to_string());
-        let url = format!("{}/labels", self.url);
-        let response = client.get(url).timeout(timeout).send().await.map_err(service)?;
-        if response.status() != 200 {
-            let status = response.status();
-            return Err(LabelsError::Service(format!("status {status} for /labels")));
-        }
-        let Labels { labels: known } = response.json().await.map_err(service)?;
-
-        let unknown: Vec<_> =
-            self.conf.types.keys().filter(|label| !known.contains(label)).cloned().collect();
-        if !unknown.is_empty() {
-            return Err(LabelsError::Configuration(format!(
-                "unknown types {}, the service knows {}",
-                unknown.join(", "),
-                known.join(", ")
-            )));
-        }
-        let searched: Vec<_> =
-            known.into_iter().filter(|label| self.action(label) != Action::Allow).collect();
-        if searched.is_empty() {
-            return Err(LabelsError::Configuration("all the types are allowed".to_owned()));
-        }
-        let searched = Arc::new(searched);
-        *self.labels.lock().unwrap_or_else(PoisonError::into_inner) = Some(searched.clone());
-        Ok(searched)
     }
 
     /// Replaces the personal data of a request. `provider` is the format of the
@@ -314,17 +293,29 @@ impl Policy {
             return Ok(BTreeMap::new());
         }
 
-        let labels = self.labels(&self.client, remaining(deadline)).await.map_err(|e| match e {
-            LabelsError::Service(e) => unavailable(&e),
-            LabelsError::Configuration(e) => unavailable(&format!("wrong configuration: {e}")),
-        })?;
+        let (labels, detected) = match &self.detection {
+            Detection::Local { conf, labels } => {
+                (labels.clone(), detect(conf.clone(), labels.clone(), texts, deadline).await?)
+            }
+            Detection::Service(service) => {
+                let labels = service.labels(&self.conf, &service.client, remaining(deadline));
+                let labels = labels.await.map_err(|e| match e {
+                    LabelsError::Service(e) => unavailable(&e),
+                    LabelsError::Configuration(e) => {
+                        unavailable(&format!("wrong configuration: {e}"))
+                    }
+                })?;
+                let detected = service.detect(&labels, texts, deadline).await?;
+                (labels, detected)
+            }
+        };
         let types: HashSet<_> = labels.iter().map(|label| type_name(label)).collect();
         let mut found = HashMap::new();
         let mut blocked = BTreeSet::new();
         let mut known = KnownValues::default();
-        for (input, spans) in self.detect(&labels, texts, deadline).await? {
+        for (input, spans) in detected {
             let text = input.text();
-            let mut spans = to_bytes(&input, spans)?;
+            let mut spans = without_name(&input, spans);
             if labels.iter().any(|label| label == EMAIL) {
                 complete_emails(text, &mut spans);
             }
@@ -333,7 +324,7 @@ impl Policy {
             reserved.extend(keys);
             let mut pieces = Vec::new();
             for (range, label) in spans {
-                match self.action(&label) {
+                match self.conf.action(&label) {
                     Action::Allow => continue,
                     Action::Block if !clean(text, range.clone(), &label, &written).is_empty() => {
                         blocked.insert(label);
@@ -366,13 +357,130 @@ impl Policy {
         }
         Ok(replacer.table.values)
     }
+}
+
+impl AnonymizationConf {
+    fn action(&self, label: &str) -> Action {
+        self.types.get(label).copied().unwrap_or(self.default)
+    }
+
+    /// Types to search, among the known ones. The allowed ones are left out, so that they can't
+    /// hide another type found at the same place.
+    fn searched(
+        &self,
+        known: &[String],
+        is_optional: impl Fn(&str) -> bool,
+    ) -> Result<Vec<String>, String> {
+        let unknown: Vec<_> =
+            self.types.keys().filter(|label| !known.contains(label)).cloned().collect();
+        if !unknown.is_empty() {
+            return Err(format!(
+                "unknown types {}, the detection knows {}",
+                unknown.join(", "),
+                known.join(", ")
+            ));
+        }
+        let searched: Vec<_> = known
+            .iter()
+            .filter(|label| self.action(label) != Action::Allow)
+            .filter(|label| !is_optional(label) || self.types.contains_key(*label))
+            .cloned()
+            .collect();
+        if searched.is_empty() {
+            return Err("all the types are allowed".to_owned());
+        }
+        Ok(searched)
+    }
+}
+
+/// Detection by the gateway itself.
+async fn detect(
+    conf: DetectionConf,
+    labels: Arc<Vec<String>>,
+    texts: Vec<Input>,
+    deadline: Instant,
+) -> Result<Vec<(Input, Found)>, Refusal> {
+    if texts.iter().any(|input| input.0.len() > MAX_TEXT_BYTES) {
+        return Err(Refusal::TooLarge);
+    }
+    // Dropped with the request, if the client doesn't wait any more.
+    let request = Arc::new(());
+    let waiting = Arc::downgrade(&request);
+    let analysis = tokio::task::spawn_blocking(move || {
+        let detector = pii::detector(&conf)?;
+        let labels = labels.iter().filter_map(|label| detector.label(label)).collect();
+        let is_cancelled = || waiting.strong_count() == 0 || Instant::now() >= deadline;
+        let spans = {
+            let texts: Vec<_> = texts.iter().map(|input| input.0.as_str()).collect();
+            detector.find(&texts, &labels, &is_cancelled)?
+        };
+        let found = spans.into_iter().map(|spans| {
+            let name =
+                |span: pii::Span| (span.start..span.end, detector.name(span.label).to_owned());
+            spans.into_iter().map(name).collect()
+        });
+        anyhow::Ok(texts.into_iter().zip(found.collect::<Vec<Found>>()).collect())
+    });
+    let result = tokio::time::timeout(remaining(deadline), analysis).await;
+    drop(request);
+    match result {
+        Ok(Ok(Ok(found))) => Ok(found),
+        // They don't contain the texts.
+        Ok(Ok(Err(e))) => Err(unavailable(&format!("{e:#}"))),
+        Ok(Err(e)) => Err(unavailable(if e.is_panic() { "panic" } else { "stopped" })),
+        Err(_) => Err(unavailable("too slow, see timeout_seconds")),
+    }
+}
+
+impl Service {
+    fn new(url: &str) -> Result<Self> {
+        let url = url.trim_end_matches('/').to_owned();
+        let parsed = url::Url::parse(&url).context("anonymization: invalid url")?;
+        if !matches!(parsed.scheme(), "http" | "https") || !parsed.has_host() {
+            bail!("anonymization: url must start with http:// or https://");
+        }
+        let endpoint = parsed.path().rsplit('/').next().unwrap_or_default();
+        if parsed.query().is_some()
+            || matches!(endpoint, "analyze" | "labels" | "mask-pii" | "health")
+            || endpoint.starts_with("check-pii")
+        {
+            bail!("anonymization: url must be the base URL of the service, without {endpoint:?}");
+        }
+        let client = build_client().context("anonymization: no HTTP client")?;
+        Ok(Self { url, client, labels: Mutex::new(None) })
+    }
+
+    /// Types to search
+    async fn labels(
+        &self,
+        conf: &AnonymizationConf,
+        client: &reqwest::Client,
+        timeout: Duration,
+    ) -> Result<Arc<Vec<String>>, LabelsError> {
+        if let Some(labels) = &*self.labels.lock().unwrap_or_else(PoisonError::into_inner) {
+            return Ok(labels.clone());
+        }
+        let service = |e: reqwest::Error| LabelsError::Service(e.without_url().to_string());
+        let url = format!("{}/labels", self.url);
+        let response = client.get(url).timeout(timeout).send().await.map_err(service)?;
+        if response.status() != 200 {
+            let status = response.status();
+            return Err(LabelsError::Service(format!("status {status} for /labels")));
+        }
+        let Labels { labels: known } = response.json().await.map_err(service)?;
+        // The service only gives the optional types that it has to search.
+        let searched = conf.searched(&known, |_| false).map_err(LabelsError::Configuration)?;
+        let searched = Arc::new(searched);
+        *self.labels.lock().unwrap_or_else(PoisonError::into_inner) = Some(searched.clone());
+        Ok(searched)
+    }
 
     async fn detect(
         &self,
         labels: &[String],
         texts: Vec<Input>,
         deadline: Instant,
-    ) -> Result<Vec<(Input, Vec<Span>)>, Refusal> {
+    ) -> Result<Vec<(Input, Found)>, Refusal> {
         let mut found = Vec::with_capacity(texts.len());
         let mut texts = texts.into_iter().peekable();
         while texts.peek().is_some() {
@@ -385,7 +493,10 @@ impl Policy {
                 batch.push(input);
             }
             let spans = self.call_service(labels, &batch, remaining(deadline)).await?;
-            found.extend(batch.into_iter().zip(spans));
+            for (input, spans) in batch.into_iter().zip(spans) {
+                let spans = to_bytes(&input, spans)?;
+                found.push((input, spans));
+            }
         }
         Ok(found)
     }
@@ -433,8 +544,8 @@ fn remaining(deadline: Instant) -> Duration {
     deadline.saturating_duration_since(Instant::now())
 }
 
-/// Converts the positions of the service to those of the text without its key.
-fn to_bytes(input: &Input, spans: Vec<Span>) -> Result<Vec<(Range<usize>, String)>, Refusal> {
+/// Converts the positions of the service.
+fn to_bytes(input: &Input, spans: Vec<Span>) -> Result<Found, Refusal> {
     let mut offsets = input.0.char_indices().map(|(offset, _)| offset).chain([input.0.len()]);
     // Characters consumed from `offsets`.
     let mut consumed = 0;
@@ -443,7 +554,7 @@ fn to_bytes(input: &Input, spans: Vec<Span>) -> Result<Vec<(Range<usize>, String
         consumed = position + 1;
         Some(offset)
     };
-    let mut ranges: Vec<(Range<usize>, String)> = Vec::with_capacity(spans.len());
+    let mut ranges: Found = Vec::with_capacity(spans.len());
     let mut last = (0, 0);
     for Span { start, end, label } in spans {
         // The end of a span may be the start of the next one.
@@ -456,12 +567,17 @@ fn to_bytes(input: &Input, spans: Vec<Span>) -> Result<Vec<(Range<usize>, String
         last = (end, to);
         ranges.push((from..to, label));
     }
+    Ok(ranges)
+}
+
+/// Converts the positions to those of the text without its key.
+fn without_name(input: &Input, mut ranges: Found) -> Found {
     let skipped = input.0.len() - input.text().len();
     ranges.retain_mut(|(range, _)| {
         *range = range.start.saturating_sub(skipped)..range.end.saturating_sub(skipped);
         range.start < range.end
     });
-    Ok(ranges)
+    ranges
 }
 
 /// Finds the email addresses of a text.
@@ -1792,6 +1908,21 @@ mod tests {
         serde_yaml::from_str(&format!("{{url: '{url}', {yaml}}}")).unwrap()
     }
 
+    fn missing() -> DetectionConf {
+        DetectionConf { directory: "/nonexistent".into(), ..Default::default() }
+    }
+
+    fn new(conf: AnonymizationConf) -> Result<Policy> {
+        Policy::new(conf, &missing())
+    }
+
+    fn service(policy: &Policy) -> &Service {
+        match &policy.detection {
+            Detection::Service(service) => service,
+            Detection::Local { .. } => panic!("no service"),
+        }
+    }
+
     fn block_on<T>(future: impl Future<Output = T>) -> T {
         tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(future)
     }
@@ -1802,7 +1933,7 @@ mod tests {
         request: &mut Value,
     ) -> Result<Outcome, Refusal> {
         let (url, _) = serve(detect);
-        block_on(Policy::new(conf(&url, yaml)).unwrap().analyze(provider, request))
+        block_on(new(conf(&url, yaml)).unwrap().analyze(provider, request))
     }
 
     fn analyze(request: &mut Value) -> Outcome {
@@ -1835,14 +1966,14 @@ mod tests {
         let parse = |yaml: &str| {
             serde_yaml::from_str::<AnonymizationConf>(yaml)
                 .map_err(anyhow::Error::from)
-                .and_then(Policy::new)
+                .and_then(|conf| Policy::new(conf, &missing()))
         };
         let policy = parse("{url: 'http://pii:8001/base/', types: {CITY: allow}}").unwrap();
-        assert_eq!(policy.url, "http://pii:8001/base");
+        assert_eq!(service(&policy).url, "http://pii:8001/base");
         assert_eq!(policy.conf.attachments, Attachments::Block);
         assert!(policy.conf.instruction);
-        assert_eq!(policy.action("CITY"), Action::Allow);
-        assert_eq!(policy.action("EMAIL"), Action::Anonymize);
+        assert_eq!(policy.conf.action("CITY"), Action::Allow);
+        assert_eq!(policy.conf.action("EMAIL"), Action::Anonymize);
         for wrong in [
             "{}",
             "{url: ''}",
@@ -1862,7 +1993,7 @@ mod tests {
     #[test]
     fn unknown_types_are_refused() {
         let (url, calls) = serve(detect);
-        let policy = |yaml: &str| Policy::new(conf(&url, yaml)).unwrap();
+        let policy = |yaml: &str| new(conf(&url, yaml)).unwrap();
         policy("types: {CITY: allow}").check_service().unwrap();
         let wrong = policy("types: {CREDITCARD: block}");
         let error = wrong.check_service().unwrap_err().to_string();
@@ -1874,7 +2005,7 @@ mod tests {
         assert!(calls.lock().unwrap().is_empty());
         let all = policy("default: allow, types: {CITY: allow, EMAIL: anonymize}");
         all.check_service().unwrap();
-        assert_eq!(*all.labels.lock().unwrap().clone().unwrap(), ["EMAIL"]);
+        assert_eq!(*service(&all).labels.lock().unwrap().clone().unwrap(), ["EMAIL"]);
     }
 
     #[test]
@@ -1903,7 +2034,7 @@ mod tests {
     #[test]
     fn fails_closed() {
         let closed = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
-        let down = Policy::new(conf(&format!("http://{closed}"), "")).unwrap();
+        let down = new(conf(&format!("http://{closed}"), "")).unwrap();
         down.check_service().unwrap();
         let request = json!({"messages": [{"role": "user", "content": "Marie"}]});
         let run = |policy: &Policy| {
@@ -1925,7 +2056,7 @@ mod tests {
             (200, span(2, 2), Refusal::Unavailable),
         ] {
             let (url, _) = serve(move |_| (status, answer.clone()));
-            assert_eq!(run(&Policy::new(conf(&url, "")).unwrap()), expected, "{status}");
+            assert_eq!(run(&new(conf(&url, "")).unwrap()), expected, "{status}");
         }
 
         let (url, _) = serve(|request| {
@@ -1933,7 +2064,7 @@ mod tests {
             detect(request)
         });
         let start = Instant::now();
-        let slow = Policy::new(conf(&url, "timeout_seconds: 1")).unwrap();
+        let slow = new(conf(&url, "timeout_seconds: 1")).unwrap();
         assert_eq!(run(&slow), Refusal::Unavailable);
         assert!(start.elapsed() < Duration::from_secs(4));
     }
@@ -1941,7 +2072,7 @@ mod tests {
     #[test]
     fn large_requests_are_split() {
         let (url, calls) = serve(detect);
-        let policy = Policy::new(conf(&url, "instruction: false")).unwrap();
+        let policy = new(conf(&url, "instruction: false")).unwrap();
         let long = "é ".repeat(BATCH_BYTES / 5);
         let messages: Vec<_> = (0..3)
             .map(|i| json!({"role": "user", "content": format!("{i} {long} Marie")}))
@@ -2303,7 +2434,7 @@ mod tests {
         ];
         for request in requests {
             // Refused without asking the service.
-            let policy = Policy::new(conf("http://127.0.0.1:1", "")).unwrap();
+            let policy = new(conf("http://127.0.0.1:1", "")).unwrap();
             let refusal = block_on(policy.analyze(Provider::OpenAi, &mut request.clone()));
             assert!(matches!(refusal, Err(Refusal::Attachment(_))), "{request}");
 
@@ -2598,15 +2729,52 @@ mod tests {
         }
     }
 
-    /// With the real service: `PIISERVER_URL=... cargo test real_ -- --ignored --nocapture`
+    #[test]
+    #[ignore = "needs the model"]
+    fn real_detector() {
+        check_real("");
+        // Some types must be asked for.
+        let finds_addresses = |yaml: &str| {
+            let policy = real(yaml).unwrap();
+            let mut request = json!({"prompt": "The address of the server is 192.168.12.34."});
+            block_on(policy.analyze(Provider::LlamaCpp, &mut request)).unwrap();
+            request.to_string().contains("[IPADDRESS_1]")
+        };
+        assert!(!finds_addresses(""));
+        assert!(finds_addresses("types: {IPADDRESS: anonymize}"));
+
+        let policy = real("timeout_seconds: 1").unwrap();
+        let long = "Le comité se réunit chaque semaine pour suivre le projet. ".repeat(20_000);
+        let start = Instant::now();
+        let mut request = json!({"prompt": long});
+        let refusal = block_on(policy.analyze(Provider::LlamaCpp, &mut request)).err();
+        assert_eq!(refusal, Some(Refusal::Unavailable));
+        assert!(start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
+        let mut request = json!({"prompt": "é ".repeat(MAX_TEXT_BYTES / 3 + 1)});
+        let refusal = block_on(policy.analyze(Provider::LlamaCpp, &mut request)).err();
+        assert_eq!(refusal, Some(Refusal::TooLarge));
+    }
+
+    /// `PIISERVER_URL=... cargo test real_service -- --ignored`
     #[test]
     #[ignore = "needs piiserver"]
     fn real_service() {
-        let url = std::env::var("PIISERVER_URL").unwrap();
-        let policy =
-            Policy::new(conf(&url, "types: {CREDITCARDNUMBER: block, CITY: allow}")).unwrap();
-        policy.check_service().unwrap();
-        assert!(Policy::new(conf(&url, "types: {CARD: block}")).unwrap().check_service().is_err());
+        check_real(&format!("url: '{}'", std::env::var("PIISERVER_URL").unwrap()));
+    }
+
+    /// The detector is in the directory of the variable `BURGONET_PII_DIRECTORY`.
+    fn real(yaml: &str) -> Result<Policy> {
+        let directory = std::env::var_os("BURGONET_PII_DIRECTORY").unwrap_or_default().into();
+        let conf = DetectionConf { directory, ..Default::default() };
+        let policy = Policy::new(serde_yaml::from_str(&format!("{{{yaml}}}"))?, &conf)?;
+        policy.check_service().map(|()| policy)
+    }
+
+    fn check_real(url: &str) {
+        let real = |types: &str| real(&format!("types: {types}, {url}"));
+        let policy = real("{CREDITCARDNUMBER: block, CITY: allow}").unwrap();
+        let error = real("{CARD: block}").err().unwrap().to_string();
+        assert!(error.contains("CARD,") && error.contains("CREDITCARDNUMBER"), "{error}");
 
         let email = "jean-rené.dupré@example.org";
         let original = json!({"messages": [

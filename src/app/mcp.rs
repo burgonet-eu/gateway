@@ -85,7 +85,7 @@ impl Mcp {
                 servers.iter().all(|other| other.conf.name != *name),
                 "MCP server {name}: two servers have this name"
             );
-            let server = McpServer::new(server, accounts.clone());
+            let server = McpServer::new(server, accounts.clone(), &conf.pii_detection);
             servers.push(server.with_context(|| format!("MCP server {name}"))?);
         }
         for origin in &conf.mcp_allowed_origins {

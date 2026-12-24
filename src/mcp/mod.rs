@@ -15,6 +15,7 @@ use crate::audit;
 use crate::auth::Secret;
 use crate::config::{Quota, QuotaPeriod, split_list};
 use crate::groups::Consumer;
+use crate::pii::DetectionConf;
 use crate::rate_limit::{LimitExceeded, check_rate_limits};
 use accounts::{Accounts, OAuthConf};
 use anyhow::{Context, Result, bail, ensure};
@@ -224,7 +225,11 @@ pub fn is_server_name(name: &str) -> bool {
 
 impl McpServer {
     /// `accounts`: those of the users, required by `oauth`.
-    pub fn new(conf: &McpServerConf, accounts: Option<Arc<Accounts>>) -> Result<Self> {
+    pub fn new(
+        conf: &McpServerConf,
+        accounts: Option<Arc<Accounts>>,
+        detection: &DetectionConf,
+    ) -> Result<Self> {
         ensure!(is_server_name(&conf.name), "name must only have letters, digits, -, _ and .");
         let url = Url::parse(&conf.url).context("url")?;
         ensure!(matches!(url.scheme(), "http" | "https"), "url must start with https://");
@@ -286,7 +291,11 @@ impl McpServer {
         if url.scheme() == "http" && !is_local {
             warn!("⚠️ MCP server {}: its key and data are sent without encryption ⚠️", conf.name);
         }
-        let personal_data = conf.personal_data.as_ref().map(PersonalData::new).transpose();
+        let personal_data = conf
+            .personal_data
+            .as_ref()
+            .map(|personal_data| PersonalData::new(personal_data, detection))
+            .transpose();
         Ok(Self {
             conf: conf.clone(),
             url,
@@ -459,7 +468,7 @@ mod tests {
 
     fn server(settings: &str) -> Result<McpServer> {
         let yaml = format!("{{name: s, url: 'https://example.eu/mcp', {settings}}}");
-        McpServer::new(&serde_yaml::from_str(&yaml)?, None)
+        McpServer::new(&serde_yaml::from_str(&yaml)?, None, &Default::default())
     }
 
     fn member(groups: &[&str]) -> Consumer {
@@ -537,7 +546,7 @@ mod tests {
         let conf: serde_yaml::Value = serde_yaml::from_str(&yaml).unwrap();
         serde_yaml::from_value::<McpAuthConf>(conf["mcp_auth"].clone()).unwrap();
         let conf: Vec<McpServerConf> = serde_yaml::from_value(conf["mcp_servers"].clone()).unwrap();
-        let server = McpServer::new(&conf[0], None).unwrap();
+        let server = McpServer::new(&conf[0], None, &Default::default()).unwrap();
         assert!(server.is_allowed(&member(&["it"]), Kind::Tool, "create_ticket"));
         assert!(!server.is_allowed(&member(&[]), Kind::Tool, "create_ticket"));
     }
@@ -571,7 +580,10 @@ mod tests {
             ("a", "example.eu"),
         ] {
             let conf = serde_yaml::from_str(&format!("{{name: {name}, url: '{url}', tools: []}}"));
-            assert!(McpServer::new(&conf.unwrap(), None).is_err(), "{name} {url}");
+            assert!(
+                McpServer::new(&conf.unwrap(), None, &Default::default()).is_err(),
+                "{name} {url}"
+            );
         }
         let key = server("tools: [], api_key: \"secret\\n\"").err().unwrap();
         assert!(!format!("{key:?}").contains("secret"));

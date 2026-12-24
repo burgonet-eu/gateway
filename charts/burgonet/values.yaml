@@ -54,35 +54,15 @@ ingress:
   # Secret of the certificate of these names
   tlsSecret: ""
 
+# The detection of personal data takes 1 GB of memory, and all the CPU it can get. Without it,
+# 128Mi are enough.
 resources:
   requests:
-    cpu: 100m
-    memory: 128Mi
-  limits:
+    cpu: "1"
     memory: 1Gi
+  limits:
+    memory: 3Gi
 
 nodeSelector: {}
 tolerations: []
 affinity: {}
-
-# Detection of the personal data, at http://<release>-piiserver:8000
-piiserver:
-  enabled: true
-  replicas: 1
-  image:
-    repository: ghcr.io/burgonet-eu/piiserver
-    tag: v0.6.0
-    pullPolicy: IfNotPresent
-  env: []
-  # Only the gateway can call it, and it can't call anything. Needs a network that applies
-  # the NetworkPolicies.
-  networkPolicy: true
-  resources:
-    requests:
-      cpu: "1"
-      memory: 1Gi
-    limits:
-      memory: 4Gi
-  nodeSelector: {}
-  tolerations: []
-  affinity: {}

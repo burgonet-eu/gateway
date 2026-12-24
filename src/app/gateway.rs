@@ -114,12 +114,12 @@ pub async fn read_body(session: &mut Session, max: usize) -> Result<Bytes, Failu
     Ok(body.into())
 }
 
-/// Checks the anonymization of each location, by asking the PII services.
+/// Checks the anonymization of each location, loading the detector or asking the PII services.
 pub fn anonymizers(conf: &ServerConf) -> anyhow::Result<HashMap<String, Policy>> {
     let mut anonymizers = HashMap::new();
     for model in &conf.models {
         let Some(anonymization) = &model.anonymization else { continue };
-        let policy = Policy::new(anonymization.clone())
+        let policy = Policy::new(anonymization.clone(), &conf.pii_detection)
             .and_then(|policy| policy.check_service().map(|()| policy))
             .with_context(|| format!("Location {}", model.location))?;
         anonymizers.insert(model.location.clone(), policy);
