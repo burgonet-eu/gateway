@@ -63,6 +63,8 @@ env_key = "BURGONET_TOKEN"       # variable that contains your token
 wire_api = "responses"
 ```
 
+Some models of OpenAI, such as `gpt-6-luna`, refuse the functions in chat completions while they reason, and Codex always sends functions. For them, add `model_reasoning_effort = "none"` before `[model_providers.burgonet]`. In the other applications, send `"reasoning": {"effort": "none"}`, or `"reasoning_effort": "none"` to `/v1/chat/completions`.
+
 ## Admin API
 
 Served on `admin_host:admin_port` (default: `127.0.0.1:6189`). Bodies are in JSON. Errors are returned as `{"error": "message"}`.
