@@ -531,21 +531,30 @@ mod tests {
         let batches: Value = serde_json::from_str(include_str!("../tests/pii.json")).unwrap();
         // The second time from the cache
         for _ in 0..2 {
-            let (mut count, mut different) = (0, Vec::new());
+            // The compressed model is not calculated in the same way by all the processors: the
+            // limits of some data move. Counts the bytes.
+            let (mut expected_bytes, mut found_bytes, mut common) = (0, 0, 0);
             for batch in batches.as_array().unwrap() {
                 let texts = strings(&batch["texts"]);
                 let found = find(&detector, &texts, &strings(&batch["labels"]));
-                count += texts.len();
-                let expected = batch["spans"].as_array().unwrap();
-                for ((text, found), expected) in texts.iter().zip(found).zip(expected) {
-                    if found != *expected {
-                        different.push(format!("{text}: {found} instead of {expected}"));
-                    }
+                for (found, expected) in found.iter().zip(batch["spans"].as_array().unwrap()) {
+                    let (found, expected) = (bytes(found), bytes(expected));
+                    expected_bytes += expected.len();
+                    found_bytes += found.len();
+                    common += found.intersection(&expected).count();
                 }
             }
-            // The compressed model is not exactly the same on all the processors.
-            assert!(different.len() * 50 <= count, "{count} {different:#?}");
+            let result = format!("{common} of {expected_bytes}, {found_bytes} found");
+            assert!(expected_bytes > 10_000, "{result}");
+            assert!(common * 100 >= expected_bytes * 97, "{result}");
+            assert!(common * 100 >= found_bytes * 97, "{result}");
         }
+    }
+
+    /// Positions of what is protected
+    fn bytes(spans: &Value) -> BTreeSet<u64> {
+        let limits = |span: &Value| span[0].as_u64().unwrap()..span[1].as_u64().unwrap();
+        spans.as_array().unwrap().iter().flat_map(limits).collect()
     }
 
     #[test]
