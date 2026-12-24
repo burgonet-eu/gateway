@@ -92,7 +92,7 @@ Nothing is sent to the provider without a complete analysis.
 | 413    | A single text is too long for piiserver (`MAX_BODY_SIZE`) |
 | 503    | piiserver is down, too slow, or its answer is invalid. See the logs of the gateway |
 
-The whole conversation is analysed at each request. Without a GPU, expect several seconds for 20 pages, and more if piiserver is busy: it analyses one request at a time. Increase `timeout_seconds` for longer documents.
+The whole conversation is checked at each request. From its version 0.6, piiserver remembers the results of the texts already analysed, without keeping the texts: only the new messages take time. Without a GPU, expect several seconds for 20 new pages, and more if piiserver is busy: it analyses one request at a time. Increase `timeout_seconds` for longer documents.
 
 ### Placeholders
 
