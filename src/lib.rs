@@ -23,7 +23,9 @@ mod streaming;
 mod token_limit;
 mod tokens;
 
-pub use crate::credentials::{Credentials, Extensions, Settings};
+pub use crate::credentials::{
+    Credentials, Extensions, Renewed, Settings, Token, TokenError, TokenSource,
+};
 
 use crate::app::admin::HttpAdminApp;
 use crate::app::gateway::{BurgonetGateway, anonymizers};

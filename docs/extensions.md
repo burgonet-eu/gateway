@@ -49,11 +49,11 @@ fn main() -> anyhow::Result<()> {
       url: "https://tokens.example.com/llm"
 ```
 
-- `token` is called for each request, possibly several times at once: a real extension keeps the token until it is about to expire.
+- `token` is called for each request, possibly several times at once. If the tokens expire, implement `TokenSource` instead, which only asks for a new one, and give it to `Renewed::new`: it keeps the token, renews it halfway through its life, and goes on with it if the renewal fails.
 - After an error or 10 seconds without an answer, nothing is sent to the provider and the [fallback models](configuration.md#fallback) are tried. The error is written in the log: don't put any secret in it.
 - The function given to `with_credentials` is called at startup and at each reload. If it returns an error, the gateway doesn't start, or keeps its previous configuration.
 - The models with the same `credentials` share the same object, therefore its token.
 
 ## Compatibility
 
-Only `run`, `Extensions`, `Credentials` and `Settings` are meant to be used. They can change with a minor version until 1.0, and the [changelog](https://github.com/burgonet-eu/gateway/blob/main/CHANGELOG.md) says so: depend on an exact commit or tag.
+Only what the library exports is meant to be used. They can change with a minor version until 1.0, and the [changelog](https://github.com/burgonet-eu/gateway/blob/main/CHANGELOG.md) says so: depend on an exact commit or tag.

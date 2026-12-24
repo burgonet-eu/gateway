@@ -3,6 +3,10 @@
 
 //! Credentials that change while the gateway is running, for the providers of
 //! the models. Other kinds can be added by extensions, see docs/extensions.md.
+mod renewal;
+
+pub use renewal::{Renewed, Token, TokenError, TokenSource};
+
 use crate::config::ServerConf;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use async_trait::async_trait;

@@ -143,7 +143,7 @@ Streaming is supported on this API and on the locations of the models.
 
 The gateway works with models in Azure, on your own servers or both, and with the accounts and groups of Entra ID, Keycloak or any OpenID Connect provider.
 
-Extensions for the clouds are available with a commercial license and support, first for **Microsoft Azure** (models without any key, with managed identities), for pilot projects. AWS is planned. See [docs/integrations.md](docs/integrations.md).
+Extensions for **Microsoft Azure** and **Amazon Web Services** are available for pilot projects, with a commercial license and support: the models of Azure OpenAI and Amazon Bedrock without any key to store, with the identity of the machine. See [docs/integrations.md](docs/integrations.md).
 
 **Do you have a project?** Write to Sébastien Campion, [sebastien.campion@foss4.eu](mailto:sebastien.campion@foss4.eu).
 
