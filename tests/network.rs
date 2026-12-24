@@ -81,6 +81,8 @@ impl Gateway {
         for name in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"] {
             command.env_remove(name).env_remove(name.to_lowercase());
         }
+        // Set by Cargo for the unit tests
+        command.env_remove("ORT_DISABLE_TELEMETRY");
         let process = command
             .args(["-c", "conf.yml"])
             .current_dir(dir)
@@ -307,4 +309,44 @@ fn audit_is_exported_after_an_outage() {
     wait_for("delay", || gateway.metric("audit_export_delay_seconds{export=\"siem\"}") == 0.0);
     let log = std::fs::read_to_string(dir.path().join("log")).unwrap();
     assert!(log.contains("working again") && !log.contains("collector-secret"), "{log}");
+}
+
+fn has_file(directory: &Path, name: &str) -> bool {
+    std::fs::read_dir(directory).unwrap().any(|entry| {
+        let path = entry.unwrap().path();
+        path.ends_with(name) || path.is_dir() && has_file(&path, name)
+    })
+}
+
+/// ONNX Runtime sends usage statistics to Microsoft by default. They only go through this proxy on
+/// Linux, but the identifier that it gives to the machine is written on all the systems.
+#[test]
+#[ignore = "needs the model"]
+fn detection_of_personal_data_calls_nobody() {
+    let directory = std::env::var("BURGONET_PII_DIRECTORY").expect("BURGONET_PII_DIRECTORY");
+    let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}", proxy.local_addr().unwrap());
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let received = calls.clone();
+    std::thread::spawn(move || {
+        for stream in proxy.incoming() {
+            let mut line = String::new();
+            let _ = BufReader::new(stream.unwrap()).read_line(&mut line);
+            received.lock().unwrap().push(line);
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let settings = json!({
+        "pii_detection": {"directory": directory},
+        "models": [{"location": "/m", "model_name": "m", "parser": "openai",
+            "proxy_pass": "http://127.0.0.1:1/", "anonymization": {}}],
+    });
+    let home = dir.path().display().to_string();
+    let env = [("HTTPS_PROXY", address), ("HOME", home.clone()), ("XDG_CACHE_HOME", home)];
+    let gateway = Gateway::start(dir.path(), settings, &env);
+    assert_eq!(gateway.ask("/m", &[]).0, 502);
+    // They leave after a few seconds.
+    std::thread::sleep(Duration::from_secs(20));
+    assert_eq!(*calls.lock().unwrap(), [""; 0]);
+    assert!(!has_file(dir.path(), "deviceid"));
 }

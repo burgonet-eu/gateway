@@ -59,8 +59,11 @@ fn init_logging(conf: &ServerConf) -> Result<()> {
     Ok(())
 }
 
-/// Runs the gateway until it is stopped, with the arguments of the command line.
+/// Runs the gateway until it is stopped, with the arguments of the command line. The program must
+/// not have started any thread before.
 pub fn run(extensions: Extensions) -> Result<()> {
+    // SAFETY: no other thread can read the environment at the same time.
+    unsafe { std::env::set_var(pii::NO_TELEMETRY, "1") };
     let opt = Opt::parse_args();
     let conf_path =
         opt.conf.clone().ok_or_else(|| anyhow!("No configuration file provided (-c)"))?;

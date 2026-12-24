@@ -29,7 +29,7 @@ With the program alone, download [ONNX Runtime](https://onnxruntime.ai), the lib
 ./download-pii.sh /usr/share/burgonet/pii
 ```
 
-It checks that the files are the expected ones. Nothing is downloaded afterwards, and ONNX Runtime is told not to send its usage statistics.
+It checks that the files are the expected ones. Nothing is downloaded afterwards, and the usage statistics that ONNX Runtime sends to Microsoft by default are turned off by the gateway.
 
 ```yaml
 # At the root of conf.yml

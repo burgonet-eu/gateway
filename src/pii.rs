@@ -87,6 +87,10 @@ const LIBRARY: &str = "libonnxruntime.dylib";
 #[cfg(not(target_os = "macos"))]
 const LIBRARY: &str = "libonnxruntime.so";
 
+/// Environment variable that stops ONNX Runtime from sending usage statistics to Microsoft. The
+/// setting of its API is not enough: it still sends some, and an identifier of the machine.
+pub const NO_TELEMETRY: &str = "ORT_DISABLE_TELEMETRY";
+
 /// Detection by the gateway itself, see docs/pii-protection.md
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
 #[serde(deny_unknown_fields, default)]
@@ -139,9 +143,9 @@ fn environment(library: &Path) -> Result<Environment> {
     if let Some(environment) = &*environment {
         return Ok(environment.clone());
     }
+    ensure!(std::env::var(NO_TELEMETRY).is_ok_and(|v| v == "1"), "{NO_TELEMETRY} must be 1");
     let new = ort::init_from(library)
         .map_err(|e| anyhow!("{LIBRARY}: {e}"))?
-        // ONNX Runtime can send usage data to Microsoft.
         .with_telemetry(false)
         .build()?;
     Ok(environment.insert(new).clone())

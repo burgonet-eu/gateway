@@ -34,6 +34,7 @@ jobs:
         run: |
           export BURGONET_PII_DIRECTORY=~/pii
           cargo test --locked --lib -- --ignored pii:: real_detector 2>&1 | tee -a test.log
+          cargo test --locked --test network -- --ignored 2>&1 | tee -a test.log
         shell: bash
       - name: Annotate failures
         if: failure()
