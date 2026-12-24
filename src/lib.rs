@@ -12,6 +12,7 @@ mod config;
 mod convert;
 mod cost;
 mod credentials;
+mod crypto;
 mod db;
 mod groups;
 mod mcp;
@@ -20,6 +21,7 @@ mod pii;
 mod pii_protection;
 mod rate_limit;
 mod service;
+pub mod storage;
 mod streaming;
 mod token_limit;
 mod tokens;
@@ -35,7 +37,8 @@ use crate::app::mcp::Mcp;
 use crate::app::proxy::{Proxy, Reloader};
 use crate::audit::{Audit, Exporter};
 use crate::auth::{AdminAuth, ApiTokens};
-use anyhow::{Context, Result, anyhow};
+use crate::storage::{Backend, FileAudit, FileStorage, MemoryState};
+use anyhow::{Context, Result, anyhow, bail};
 use config::ServerConf;
 use log::{info, warn};
 use pingora::connectors::{ConnectorOptions, http::Connector};
@@ -58,6 +61,12 @@ fn init_logging(conf: &ServerConf) -> Result<()> {
         warn!("{} not found: logging to stderr only", conf.log_config_file);
     }
     Ok(())
+}
+
+/// Before the server has its own threads.
+fn block_on<T>(task: impl Future<Output = T>) -> Result<T> {
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    Ok(runtime.block_on(task))
 }
 
 /// Runs the gateway until it is stopped, with the arguments of the command line. The program must
@@ -83,14 +92,23 @@ pub fn run(extensions: Extensions) -> Result<()> {
             conf.db_filepath
         );
     }
-    let db = Arc::new(db::open(db_path)?);
+    let backend = match extensions.backend(&conf).context("storage")? {
+        Some(_) if opt.daemon => bail!("storage doesn't allow --daemon"),
+        Some(backend) => backend,
+        None => Backend {
+            storage: Arc::new(FileStorage::open(db_path)?),
+            state: Arc::new(MemoryState::default()),
+            audit: Arc::new(FileAudit::open(&conf.audit_directory())?),
+        },
+    };
+    let Backend { storage, state, .. } = &backend;
     let oidc = conf.admin_auth.as_ref().and_then(|auth| auth.oidc.as_ref());
     if oidc.is_none_or(|oidc| oidc.groups_claim.is_none()) {
-        groups::forget_provider(&db)?;
+        block_on(storage.forget_provider_groups())??;
     }
     let directory = extensions.directory(oidc).context("admin_auth.oidc.groups_lookup")?;
     let admin_auth =
-        AdminAuth::new(conf.admin_auth.as_ref(), &conf.admin_host, db.clone(), directory.clone())?;
+        AdminAuth::new(conf.admin_auth.as_ref(), &conf.admin_host, &backend, directory.clone())?;
     let api_tokens = match &conf.api_auth {
         Some(auth) => {
             let tokens = ApiTokens::new(auth, conf.admin_auth.as_ref(), directory.clone())
@@ -102,9 +120,13 @@ pub fn run(extensions: Extensions) -> Result<()> {
 
     let anonymizers = anonymizers(&conf)?;
     let credentials = extensions.credentials(&conf)?;
-    let mcp = Arc::new(Mcp::new(&conf, db.clone(), directory)?);
+    let secret = block_on(state.secret("mcp states"))??;
+    let mcp = Arc::new(Mcp::new(&conf, &backend, &secret, directory)?);
+    if let Some(accounts) = mcp.accounts() {
+        block_on(accounts.change_key())??;
+    }
 
-    let audit = Arc::new(Audit::open(&conf.audit, &conf.audit_directory())?);
+    let audit = Arc::new(Audit::open(&conf.audit, backend.audit.clone())?);
     if conf.audit.content.is_none() {
         warn!(
             "audit.content is not set: complete prompts and responses are written in the audit \
@@ -120,7 +142,7 @@ pub fn run(extensions: Extensions) -> Result<()> {
 
     if std::env::var("BURGONET_MODE").is_ok_and(|mode| mode == "dev") {
         warn!("🛠️ Development mode: populating database with test data 🛠️");
-        db::populate_dev_data(&db)?;
+        block_on(db::populate_dev_data(&**storage))??;
     }
 
     let mut server = Server::new(opt)?;
@@ -138,7 +160,7 @@ pub fn run(extensions: Extensions) -> Result<()> {
         input_tokens: register_int_counter!("input_tokens", "Number of input tokens")?,
         output_tokens: register_int_counter!("output_tokens", "Number of output tokens")?,
         conf: conf.clone(),
-        db: db.clone(),
+        backend: backend.clone(),
         audit: audit.clone(),
         anonymizers,
         extensions: Arc::new(extensions),
@@ -173,7 +195,7 @@ pub fn run(extensions: Extensions) -> Result<()> {
     info!("Chat: http://{}:{}", conf.chat_host, conf.chat_port);
 
     let mut admin = service::admin::admin_service_http(HttpAdminApp {
-        db,
+        storage: backend.storage.clone(),
         auth: admin_auth,
         currency: conf.currency.clone(),
         audit: audit.clone(),

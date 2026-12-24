@@ -3,9 +3,9 @@
 
 //! Permissions of the admin service: everything that is not listed here is denied.
 use crate::mcp::accounts::CALLBACK_PATH;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Role {
     Admin,
@@ -13,7 +13,7 @@ pub enum Role {
     User,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Identity {
     pub user: String,
     pub role: Role,
@@ -22,7 +22,7 @@ pub struct Identity {
 }
 
 /// Groups given by the identity provider.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderGroups {
     /// When the token was issued: the most recent one is right.
     pub issued_at: u64,
@@ -85,6 +85,16 @@ pub fn authorize(method: &str, path: &str, identity: &Identity) -> Access {
 }
 
 impl Access {
+    /// The only user whose data can be used, if there is one.
+    pub fn owner(&self) -> Option<&str> {
+        match self {
+            Access::All | Access::ReadAll => None,
+            Access::Own(user) => Some(user),
+            // Belongs to nobody
+            Access::Deny => Some(""),
+        }
+    }
+
     /// Whether the data of a user can be used.
     pub fn allows_user(&self, name: &str) -> bool {
         match self {

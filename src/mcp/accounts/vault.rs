@@ -2,14 +2,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 //! Encryption of the accounts in the database.
-use anyhow::{Context, Result, ensure};
+use crate::crypto::{self, KEY_BYTES};
+use anyhow::{Context, Result};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use openssl::rand::rand_bytes;
-use openssl::symm::{Cipher, decrypt_aead, encrypt_aead};
-
-const KEY_BYTES: usize = 32;
-const NONCE_BYTES: usize = 12;
-const TAG_BYTES: usize = 16;
 
 /// AES-256-GCM, with a random nonce for each write.
 pub struct Vault([u8; KEY_BYTES]);
@@ -34,24 +29,12 @@ impl Vault {
     }
 
     pub fn seal(&self, server: &str, user: &str, content: &[u8]) -> Result<Vec<u8>> {
-        let mut nonce = [0; NONCE_BYTES];
-        rand_bytes(&mut nonce)?;
-        let mut tag = [0; TAG_BYTES];
-        let context = context(server, user);
-        let cipher = Cipher::aes_256_gcm();
-        let sealed = encrypt_aead(cipher, &self.0, Some(&nonce), &context, content, &mut tag)?;
-        Ok([&nonce[..], &tag, &sealed].concat())
+        crypto::seal(&self.0, &context(server, user), content)
     }
 
     /// Fails if the key is not the right one, or if the row has been changed or moved.
     pub fn open(&self, server: &str, user: &str, row: &[u8]) -> Result<Vec<u8>> {
-        ensure!(row.len() >= NONCE_BYTES + TAG_BYTES, "too short");
-        let (nonce, rest) = row.split_at(NONCE_BYTES);
-        let (tag, sealed) = rest.split_at(TAG_BYTES);
-        let context = context(server, user);
-        decrypt_aead(Cipher::aes_256_gcm(), &self.0, Some(nonce), &context, sealed, tag)
-            .ok()
-            .context("wrong key, or changed row")
+        crypto::open(&self.0, &context(server, user), row)
     }
 }
 

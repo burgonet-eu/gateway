@@ -229,7 +229,10 @@ impl BurgonetGateway {
             let mut exchange = hub_exchange(server, consumer, "tools/list");
             let listed = tokio::time::timeout(SERVER_TIMEOUT, self.hub_tools(&mut exchange)).await;
             let tools = listed.unwrap_or_else(|_| Err(too_slow()));
-            let tools = tools.and_then(|tools| self.present_tools(server, consumer, &tools));
+            let tools = match tools {
+                Ok(tools) => self.present_tools(server, consumer, &tools).await,
+                Err(e) => Err(e),
+            };
             if let Err(e) = &tools {
                 warn!("MCP server {} not listed for {}: {e}", server.conf.name, consumer.user);
             }
@@ -242,18 +245,22 @@ impl BurgonetGateway {
     }
 
     /// Keeps what the user can use at this moment.
-    fn present_tools(
+    async fn present_tools(
         &self,
         server: &McpServer,
         consumer: &Consumer,
         tools: &[ReviewedTool],
     ) -> Result<(Vec<Value>, usize), Rejection> {
         let (mut visible, mut others) = (Vec::new(), 0);
-        for ReviewedTool { name, tool, definition, .. } in tools {
-            let Some(tool) = tool else { continue };
-            if !server.is_allowed(consumer, Kind::Tool, name)
-                || !self.is_approved(server, name, tool)?
-            {
+        let usable = tools.iter().filter_map(|reviewed| Some((reviewed, reviewed.tool.as_ref()?)));
+        let usable: Vec<_> =
+            usable.filter(|(r, _)| server.is_allowed(consumer, Kind::Tool, &r.name)).collect();
+        let names: Vec<_> = usable.iter().map(|(r, tool)| (r.name.as_str(), *tool)).collect();
+        let approved = self.are_approved(server, &names).await?;
+        for ((ReviewedTool { name, definition, .. }, tool), is_approved) in
+            usable.into_iter().zip(approved)
+        {
+            if !is_approved {
                 continue;
             }
             let prefix = &server.conf.name;

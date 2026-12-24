@@ -1,18 +1,23 @@
 // Copyright (c) 2025 Sébastien Campion, FOSS4
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-use crate::tokens::{self, TokenRecord};
+use crate::storage::{Storage, TokenRecord};
+use crate::tokens;
 use anyhow::{Context, Result};
 use log::{info, warn};
 use redb::{
     Database, DatabaseError, Key, ReadTransaction, ReadableDatabase, ReadableTable,
-    ReadableTableMetadata, TableDefinition, TableError, Value, WriteTransaction,
+    ReadableTableMetadata, Table, TableDefinition, TableError, Value, WriteTransaction,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
 
+/// Id, prefix, user, creation and expiry (seconds since the epoch) of a token.
+pub type StoredToken<'a> = (&'a str, &'a str, &'a str, Option<i64>, Option<i64>);
+
 /// SHA-256 of a token -> what is known about it.
-pub const TOKENS: TableDefinition<&[u8; 32], TokenRecord> = TableDefinition::new("token_hashes");
+pub const TOKENS: TableDefinition<&[u8; 32], StoredToken<'static>> =
+    TableDefinition::new("token_hashes");
 pub const GROUPS: TableDefinition<&str, &str> = TableDefinition::new("groups");
 /// User -> time of the token that gave them, groups of the identity provider.
 pub const PROVIDER_GROUPS: TableDefinition<&str, (u64, &str)> =
@@ -59,7 +64,9 @@ pub fn open(path: &Path) -> Result<Database> {
     }
     drop(db);
     hash_tokens(path).context("Unable to hash the tokens of the database")?;
-    Ok(Database::create(path)?)
+    let db = Database::create(path)?;
+    create_tables(&db)?;
+    Ok(db)
 }
 
 fn create_tables(db: &Database) -> Result<()> {
@@ -143,7 +150,8 @@ fn hash_tokens(path: &Path) -> Result<()> {
             let mut hashed = to.open_table(TOKENS)?;
             for entry in plaintext.iter()? {
                 let (token, user) = entry?;
-                tokens::insert(&mut hashed, token.value(), user.value(), None, None)?;
+                let (hash, token) = tokens::new(token.value(), user.value(), None, None);
+                insert_token(&mut hashed, &hash, &token)?;
             }
         }
         to.commit()?;
@@ -157,6 +165,17 @@ fn hash_tokens(path: &Path) -> Result<()> {
          delete {} (and any .v2.bak) once you have checked that they work",
         backup.display()
     );
+    Ok(())
+}
+
+/// Replaces the previous token if there is one.
+pub fn insert_token(
+    table: &mut Table<&'static [u8; 32], StoredToken<'static>>,
+    hash: &[u8; 32],
+    token: &TokenRecord,
+) -> Result<()> {
+    let TokenRecord { id, prefix, user, created, expires } = token;
+    table.insert(hash, (id.as_str(), prefix.as_str(), user.as_str(), *created, *expires))?;
     Ok(())
 }
 
@@ -177,19 +196,18 @@ fn copy_table<K: Key + 'static, V: Value + 'static>(
 const DEV_TOKEN: &str = "your_token_here";
 
 /// Inserts the token and group used by the documentation and the tests.
-pub fn populate_dev_data(db: &Database) -> Result<()> {
-    let txn = db.begin_write()?;
-    if txn.open_table(TOKENS)?.get(&tokens::hash(DEV_TOKEN))?.is_none() {
-        tokens::insert(&mut txn.open_table(TOKENS)?, DEV_TOKEN, "alice", None, None)?;
+pub async fn populate_dev_data(storage: &dyn Storage) -> Result<()> {
+    let (hash, token) = tokens::new(DEV_TOKEN, "alice", None, None);
+    if storage.token(&hash).await?.is_none() {
+        storage.insert_tokens(vec![(hash, token)], None).await?;
     }
-    txn.open_table(GROUPS)?.insert("alice", "admin, it, hr")?;
-    txn.commit()?;
-    Ok(())
+    storage.set_groups([("alice".to_owned(), "admin, it, hr".to_owned())].into()).await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage::FileStorage;
     use chrono::Utc;
 
     const SECRET: &str = "plaintext-token-0123456789abcdef";
@@ -208,32 +226,26 @@ mod tests {
         fs::read(path).unwrap().windows(SECRET.len()).any(|w| w == SECRET.as_bytes())
     }
 
-    #[test]
-    fn plaintext_tokens_are_hashed_once() {
+    #[tokio::test]
+    async fn plaintext_tokens_are_hashed_once() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("data.redb");
         create_old_database(&path);
         // Left by an interrupted migration
         fs::write(dir.path().join("data.redb.new"), "partial").unwrap();
 
-        let ids: Vec<String> = (0..2)
-            .map(|_| {
-                let db = open(&path).unwrap();
-                assert_eq!(
-                    tokens::find_user(&db, SECRET, Utc::now()).unwrap().as_deref(),
-                    Some("alice")
-                );
-                let txn = db.begin_read().unwrap();
-                let usage = txn.open_table(USAGE).unwrap();
-                assert_eq!(usage.get("m:202612:alice:in").unwrap().unwrap().value(), 42);
-                let groups = txn.open_table(GROUPS).unwrap();
-                assert_eq!(groups.get("alice").unwrap().unwrap().value(), "it");
-                let tokens = tokens::list(&db).unwrap();
-                assert_eq!(tokens.len(), 1);
-                assert_eq!(tokens[0].created_at, None);
-                tokens[0].id.clone()
-            })
-            .collect();
+        let mut ids = Vec::new();
+        for _ in 0..2 {
+            let storage = FileStorage::open(&path).unwrap();
+            let user = tokens::find_user(&storage, SECRET, Utc::now()).await.unwrap();
+            assert_eq!(user.as_deref(), Some("alice"));
+            assert_eq!(storage.list_usage("m:").await.unwrap().totals["m:202612:alice:in"], 42);
+            assert_eq!(storage.groups("alice").await.unwrap().own, "it");
+            let tokens = tokens::list(&storage).await.unwrap();
+            assert_eq!(tokens.len(), 1);
+            assert_eq!(tokens[0].created_at, None);
+            ids.push(tokens[0].id.clone());
+        }
         assert_eq!(ids[0], ids[1], "the second start must not migrate again");
         assert!(!contains_secret(&path));
         assert!(contains_secret(&dir.path().join("data.redb.plaintext-tokens.bak")));

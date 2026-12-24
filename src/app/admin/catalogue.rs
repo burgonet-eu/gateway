@@ -13,24 +13,24 @@ use serde_json::{Value, json};
 
 impl HttpAdminApp {
     /// Always for the user of the request, even for an admin.
-    pub(super) fn show_catalogue(&self, caller: &Caller) -> Response<Vec<u8>> {
+    pub(super) async fn show_catalogue(&self, caller: &Caller) -> Response<Vec<u8>> {
         let Some(user) = &caller.user else {
             return json_error(
                 StatusCode::FORBIDDEN,
                 "The catalogue can only be read when admin_auth is configured",
             );
         };
-        let catalogue = self.catalogue(user);
+        let catalogue = self.catalogue(user).await;
         catalogue.map_or_else(failed, |catalogue| json_response(StatusCode::OK, &catalogue))
     }
 
-    fn catalogue(&self, user: &str) -> Result<Value> {
-        let consumer = Consumer::load(&self.db, user.to_owned())?;
+    async fn catalogue(&self, user: &str) -> Result<Value> {
+        let consumer = Consumer::load(&*self.storage, user.to_owned()).await?;
         let mut servers = Vec::new();
         for server in self.mcp.usable(&consumer) {
             let name = &server.conf.name;
             let account = match server.accounts() {
-                Some(accounts) => Some(accounts.describe(name, user)?.status),
+                Some(accounts) => Some(accounts.describe(name, user).await?.status),
                 None => None,
             };
             servers.push(json!({
@@ -38,7 +38,7 @@ impl HttpAdminApp {
                 "path": format!("{PREFIX}{name}"),
                 "is_in_hub": server.has_tools_for(&consumer) && !self.mcp.is_ambiguous(server),
                 "account": account,
-                "tools": self.known_tools(server, &consumer)?,
+                "tools": self.known_tools(server, &consumer).await?,
             }));
         }
         let mut catalogue = json!({"path": HUB_PATH, "servers": servers});
@@ -51,11 +51,15 @@ impl HttpAdminApp {
 
     /// Approved tools that a user can call. `None` if they depend on the account of
     /// the user: the only definitions known may be those of somebody else.
-    fn known_tools(&self, server: &McpServer, consumer: &Consumer) -> Result<Option<Vec<Value>>> {
+    async fn known_tools(
+        &self,
+        server: &McpServer,
+        consumer: &Consumer,
+    ) -> Result<Option<Vec<Value>>> {
         if server.accounts().is_some() && server.conf.approval == Approval::Automatic {
             return Ok(None);
         }
-        let mut tools = definitions::approved_tools(&self.db, &server.conf.name)?;
+        let mut tools = definitions::approved_tools(&*self.storage, &server.conf.name).await?;
         tools.retain(|(name, _)| server.is_allowed(consumer, Kind::Tool, name));
         let describe = |(name, definition): (String, Value)| {
             let title = [&definition["title"], &definition["annotations"]["title"]];

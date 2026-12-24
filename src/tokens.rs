@@ -3,20 +3,14 @@
 
 //! Bearer tokens of the users. Only their SHA-256 is stored: they are random
 //! values, long enough not to need a slow hash.
-use crate::db::TOKENS;
+use crate::storage::{Hash, Storage, TokenRecord};
 use anyhow::Result;
 use chrono::{DateTime, SecondsFormat, Utc};
-use redb::{Database, ReadableDatabase, ReadableTable, Table};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 const PREFIX_LENGTH: usize = 6;
-
-/// Id, prefix, user, creation and expiry (seconds since the epoch).
-///
-/// The creation date of tokens created before version 0.3 is unknown.
-pub type TokenRecord = (&'static str, &'static str, &'static str, Option<i64>, Option<i64>);
 
 /// What can be shown of a token.
 #[derive(Serialize, PartialEq, Debug)]
@@ -33,57 +27,51 @@ fn format_time(timestamp: Option<i64>) -> Option<String> {
     Some(time.to_rfc3339_opts(SecondsFormat::Secs, true))
 }
 
-impl TokenInfo {
-    fn new(
-        (id, prefix, user, created, expires): (&str, &str, &str, Option<i64>, Option<i64>),
-    ) -> Self {
+impl From<TokenRecord> for TokenInfo {
+    fn from(token: TokenRecord) -> Self {
         TokenInfo {
-            id: id.to_owned(),
-            prefix: prefix.to_owned(),
-            user: user.to_owned(),
-            created_at: format_time(created),
-            expires_at: format_time(expires),
+            id: token.id,
+            prefix: token.prefix,
+            user: token.user,
+            created_at: format_time(token.created),
+            expires_at: format_time(token.expires),
         }
     }
 }
 
-pub fn hash(token: &str) -> [u8; 32] {
+pub fn hash(token: &str) -> Hash {
     Sha256::digest(token.as_bytes()).into()
 }
 
-/// Stores the hash of a token, replacing its previous user if it already exists.
-pub fn insert(
-    table: &mut Table<&'static [u8; 32], TokenRecord>,
+/// What to store for a new token.
+pub fn new(
     token: &str,
     user: &str,
     created: Option<i64>,
     expires: Option<i64>,
-) -> Result<TokenInfo> {
+) -> (Hash, TokenRecord) {
     let id = Uuid::new_v4().to_string();
-    let prefix: String = token.chars().take(PREFIX_LENGTH).collect();
-    let record = (id.as_str(), prefix.as_str(), user, created, expires);
-    table.insert(&hash(token), record)?;
-    Ok(TokenInfo::new(record))
+    let prefix = token.chars().take(PREFIX_LENGTH).collect();
+    (hash(token), TokenRecord { id, prefix, user: user.to_owned(), created, expires })
 }
 
 /// Returns the user of a valid token.
-pub fn find_user(db: &Database, token: &str, now: DateTime<Utc>) -> Result<Option<String>> {
-    let table = db.begin_read()?.open_table(TOKENS)?;
-    let Some(record) = table.get(&hash(token))? else {
+pub async fn find_user(
+    storage: &dyn Storage,
+    token: &str,
+    now: DateTime<Utc>,
+) -> Result<Option<String>> {
+    let Some(token) = storage.token(&hash(token)).await? else {
         return Ok(None);
     };
-    let (_, _, user, _, expires) = record.value();
-    let expired = expires.is_some_and(|expires| now.timestamp() >= expires);
-    Ok((!expired && !user.is_empty()).then(|| user.to_owned()))
+    let expired = token.expires.is_some_and(|expires| now.timestamp() >= expires);
+    Ok((!expired && !token.user.is_empty()).then_some(token.user))
 }
 
 /// Lists the tokens by user, oldest first.
-pub fn list(db: &Database) -> Result<Vec<TokenInfo>> {
-    let table = db.begin_read()?.open_table(TOKENS)?;
-    let mut tokens = Vec::new();
-    for entry in table.iter()? {
-        tokens.push(TokenInfo::new(entry?.1.value()));
-    }
+pub async fn list(storage: &dyn Storage) -> Result<Vec<TokenInfo>> {
+    let tokens = storage.tokens().await?.into_iter();
+    let mut tokens: Vec<TokenInfo> = tokens.map(|(_, token)| token.into()).collect();
     tokens.sort_by(|a, b| (&a.user, &a.created_at, &a.id).cmp(&(&b.user, &b.created_at, &b.id)));
     Ok(tokens)
 }
@@ -91,26 +79,25 @@ pub fn list(db: &Database) -> Result<Vec<TokenInfo>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage::FileStorage;
 
-    #[test]
-    fn expired_tokens_are_refused() {
+    #[tokio::test]
+    async fn expired_tokens_are_refused() {
         let dir = tempfile::tempdir().unwrap();
-        let db = crate::db::open(&dir.path().join("test.redb")).unwrap();
-        let txn = db.begin_write().unwrap();
-        {
-            let mut table = txn.open_table(TOKENS).unwrap();
-            let info = insert(&mut table, "sécret-token", "alice", Some(0), Some(100)).unwrap();
-            assert_eq!(info.prefix, "sécret");
-            assert_eq!(info.expires_at.unwrap(), "1970-01-01T00:01:40Z");
-            insert(&mut table, "eternal-token", "bob", None, None).unwrap();
-        }
-        txn.commit().unwrap();
+        let storage = FileStorage::open(&dir.path().join("test.redb")).unwrap();
+        let secret = new("sécret-token", "alice", Some(0), Some(100));
+        let info = TokenInfo::from(secret.1.clone());
+        assert_eq!(info.prefix, "sécret");
+        assert_eq!(info.expires_at.unwrap(), "1970-01-01T00:01:40Z");
+        let tokens = vec![secret, new("eternal-token", "bob", None, None)];
+        assert!(storage.insert_tokens(tokens, None).await.unwrap());
 
-        let user =
-            |token, now| find_user(&db, token, DateTime::from_timestamp(now, 0).unwrap()).unwrap();
-        assert_eq!(user("sécret-token", 99).as_deref(), Some("alice"));
-        assert_eq!(user("sécret-token", 100), None);
-        assert_eq!(user("eternal-token", 1 << 40).as_deref(), Some("bob"));
-        assert_eq!(user("sécret", 0), None);
+        let user = async |token, now| {
+            find_user(&storage, token, DateTime::from_timestamp(now, 0).unwrap()).await.unwrap()
+        };
+        assert_eq!(user("sécret-token", 99).await.as_deref(), Some("alice"));
+        assert_eq!(user("sécret-token", 100).await, None);
+        assert_eq!(user("eternal-token", 1 << 40).await.as_deref(), Some("bob"));
+        assert_eq!(user("sécret", 0).await, None);
     }
 }

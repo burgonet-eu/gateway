@@ -9,7 +9,8 @@ pub use renewal::{Renewed, Token, TokenError, TokenSource};
 
 use crate::auth::{Directory, GroupLookup, OidcConf};
 use crate::config::ServerConf;
-use anyhow::{Context, Result, anyhow, bail, ensure};
+use crate::storage::Backend;
+use anyhow::{Context, Result, anyhow, ensure};
 use async_trait::async_trait;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -71,6 +72,7 @@ pub struct ExtensionConf {
 }
 
 type Factory<T> = Box<dyn Fn(&Settings) -> Result<Arc<T>> + Send + Sync>;
+type StorageFactory = Box<dyn Fn(&Settings) -> Result<Backend> + Send + Sync>;
 type Factories<T> = BTreeMap<String, Factory<T>>;
 
 /// What authorizes the exports of the audit
@@ -84,6 +86,7 @@ pub struct Extensions {
     credentials: Factories<dyn Credentials>,
     signers: Factories<dyn RequestSigner>,
     group_lookups: Factories<dyn GroupLookup>,
+    storages: BTreeMap<String, StorageFactory>,
 }
 
 impl Default for Extensions {
@@ -92,6 +95,7 @@ impl Default for Extensions {
             credentials: BTreeMap::new(),
             signers: BTreeMap::new(),
             group_lookups: BTreeMap::new(),
+            storages: BTreeMap::new(),
         };
         none.with_credentials("file", |settings| {
             let file: TokenFile = settings.parse()?;
@@ -139,6 +143,24 @@ impl Extensions {
         self
     }
 
+    /// Adds a `type` of `storage`, that replaces the files.
+    ///
+    /// `factory` is called at startup, outside of any async runtime.
+    pub fn with_storage(
+        mut self,
+        kind: &str,
+        factory: impl Fn(&Settings) -> Result<Backend> + Send + Sync + 'static,
+    ) -> Self {
+        self.storages.insert(kind.to_owned(), Box::new(factory));
+        self
+    }
+
+    /// `None` if the data are in files.
+    pub(crate) fn backend(&self, conf: &ServerConf) -> Result<Option<Backend>> {
+        let Some(conf) = &conf.storage else { return Ok(None) };
+        Ok(Some(factory(&self.storages, &conf.kind)?(&conf.settings)?))
+    }
+
     /// Credentials of each location that has some. Those with the same settings
     /// share their token.
     pub(crate) fn credentials(
@@ -181,17 +203,19 @@ impl Extensions {
     }
 }
 
-fn create<T: ?Sized>(factories: &Factories<T>, conf: &ExtensionConf) -> Result<Arc<T>> {
-    let Some(factory) = factories.get(&conf.kind) else {
+fn factory<'a, F>(factories: &'a BTreeMap<String, F>, kind: &str) -> Result<&'a F> {
+    factories.get(kind).ok_or_else(|| {
         let known: Vec<_> = factories.keys().map(String::as_str).collect();
-        bail!(
-            "unknown type {:?}. This gateway has: {}. The others need an extension, see \
+        anyhow!(
+            "unknown type {kind:?}. This gateway has: {}. The others need an extension, see \
              docs/extensions.md",
-            conf.kind,
             if known.is_empty() { "none".to_owned() } else { known.join(", ") }
-        );
-    };
-    factory(&conf.settings)
+        )
+    })
+}
+
+fn create<T: ?Sized>(factories: &Factories<T>, conf: &ExtensionConf) -> Result<Arc<T>> {
+    factory(factories, &conf.kind)?(&conf.settings)
 }
 
 /// Token of a request, checked before it is put in a header.

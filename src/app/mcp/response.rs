@@ -57,7 +57,8 @@ impl BurgonetGateway {
                 upstream_id,
                 &version.unwrap_or_default(),
             );
-            header.insert_header(SESSION_HEADER, self.mcp.sessions.open(own))?;
+            let id = self.mcp.sessions.open(own).await.map_err(Rejection::from)?;
+            header.insert_header(SESSION_HEADER, id)?;
         }
         Ok(self.mcp_send(session, header, &body).await?)
     }
@@ -69,9 +70,9 @@ impl BurgonetGateway {
         consumer: &Consumer,
     ) -> Result<(), Stop> {
         let headers = &session.req_header().headers;
-        let own = self.mcp_session(headers, server, consumer)?;
+        let own = self.mcp_session(headers, server, consumer).await?;
         if let Some(id) = headers.get(SESSION_HEADER).and_then(|id| id.to_str().ok()) {
-            self.mcp.sessions.close(id);
+            self.mcp.sessions.close(id).await.map_err(Rejection::from)?;
         }
         if own.upstream_id.is_some() {
             let exchange = Exchange {
@@ -112,7 +113,7 @@ impl BurgonetGateway {
             let message = "Only the sessions have a stream";
             return Err(Rejection::refusal(405, message::INVALID_REQUEST, refusal, message).into());
         }
-        let own = self.mcp_session(headers, server, consumer)?;
+        let own = self.mcp_session(headers, server, consumer).await?;
         let _stream = self.open_stream(consumer)?;
         ctx.mcp_trace().method = Some("stream".to_owned());
         let exchange = Exchange {
@@ -166,7 +167,8 @@ impl BurgonetGateway {
         if status == 404 && exchange.session.is_some() {
             // The server has forgotten the session: the client has to open another one.
             if let Some(id) = session.req_header().headers.get(SESSION_HEADER) {
-                self.mcp.sessions.close(id.to_str().unwrap_or_default());
+                let id = id.to_str().unwrap_or_default();
+                self.mcp.sessions.close(id).await.map_err(Rejection::from)?;
             }
         }
         let body = self.check_answer(ctx, exchange, answer?).await;
@@ -278,8 +280,10 @@ impl BurgonetGateway {
                 if let Err(e) = self.check_content(server, Some(exchange), &mut params).await {
                     return ignore(&format!("request {method:?} refused ({e})"));
                 }
-                if !own.expect_answer(&id) {
-                    return ignore(&format!("request {method:?}"));
+                match self.mcp.sessions.expect_answer(own, &id).await {
+                    Ok(true) => {}
+                    Ok(false) => return ignore(&format!("request {method:?}")),
+                    Err(e) => return ignore(&format!("request {method:?}: {e:#}")),
                 }
                 let message =
                     json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});

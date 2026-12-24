@@ -15,14 +15,13 @@ pub use discovery::challenge;
 use super::McpServerConf;
 use super::message::Rejection;
 use crate::auth::{Secret, Store, random_id};
-use crate::db::MCP_ACCOUNTS;
+use crate::storage::{Backend, BeforeCommit, SharedState, Storage};
 use ::http::HeaderValue;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{SecondsFormat, Utc};
 use discovery::{ClientAuth, Discovered, discover, split_scopes};
 use log::{error, info, warn};
-use redb::{Database, ReadableDatabase, ReadableTable};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -46,6 +45,8 @@ const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(30);
 const MARGIN_SECONDS: i64 = 30;
 /// Time before another attempt, when the provider fails or its new token is refused.
 const PAUSE: Duration = Duration::from_secs(10);
+/// Longer than any exchange with a provider
+const LOCK_LEASE: Duration = Duration::from_secs(60);
 
 /// `mcp_accounts` of the configuration.
 #[derive(Debug, Deserialize, Clone)]
@@ -159,6 +160,7 @@ pub struct Row {
 }
 
 /// Remembered between the redirection to the provider and the callback.
+#[derive(Serialize, Deserialize)]
 struct PendingLink {
     /// Web session that started it
     session: String,
@@ -204,8 +206,11 @@ struct Slot {
 type Key = (String, String);
 
 pub struct Accounts {
-    db: Arc<Database>,
+    storage: Arc<dyn Storage>,
+    state: Arc<dyn SharedState>,
     vault: Vault,
+    /// Those that may have encrypted some accounts
+    previous: Vec<Vault>,
     http: http::Fetcher,
     /// By name of server
     clients: HashMap<String, Client>,
@@ -266,7 +271,7 @@ fn read_tokens(answer: &Value) -> Result<(Tokens, Option<BTreeSet<String>>)> {
 impl Accounts {
     /// `None` if no server has personal accounts.
     pub fn new(
-        db: Arc<Database>,
+        backend: &Backend,
         conf: Option<&AccountsConf>,
         servers: &[McpServerConf],
         public_url: Option<&str>,
@@ -294,14 +299,17 @@ impl Accounts {
             None => bail!("the personal accounts of the MCP servers require admin_auth.oidc"),
         };
         let vault = |key: &Secret| Vault::new(&key.resolve()?);
+        let previous = conf.previous_keys.iter().map(vault).collect::<Result<Vec<_>>>();
         let accounts = Self {
-            db,
+            storage: backend.storage.clone(),
+            state: backend.state.clone(),
             vault: vault(&conf.encryption_key).context("mcp_accounts.encryption_key")?,
+            previous: previous.context("mcp_accounts.previous_keys")?,
             http: http::Fetcher::new(&conf.private_networks)
                 .context("mcp_accounts.private_networks")?,
             clients,
             public_url,
-            pending: Store::new(LINK_LIFETIME, MAX_PENDING_LINKS),
+            pending: Store::new(&backend.state, "mcp_link", LINK_LIFETIME, MAX_PENDING_LINKS),
             slots: Mutex::default(),
         };
         for (name, client) in &accounts.clients {
@@ -311,39 +319,26 @@ impl Accounts {
             };
             check().with_context(|| format!("MCP server {name}: oauth"))?;
         }
-        let previous = conf.previous_keys.iter().map(vault).collect::<Result<Vec<_>>>();
-        accounts.change_key(&previous.context("mcp_accounts.previous_keys")?)?;
         Ok(Some(Arc::new(accounts)))
     }
 
     /// Encrypts with the current key what is encrypted with a former one.
-    fn change_key(&self, previous: &[Vault]) -> Result<()> {
+    pub async fn change_key(&self) -> Result<()> {
         let (mut changed, mut unreadable) = (0, 0);
-        let txn = self.db.begin_write()?;
-        {
-            let mut table = txn.open_table(MCP_ACCOUNTS)?;
-            let mut rows = Vec::new();
-            for entry in table.iter()? {
-                let (key, row) = entry?;
-                let (server, user) = key.value();
-                if self.vault.open(server, user, row.value()).is_ok() {
-                    continue;
-                }
-                match previous.iter().find_map(|v| v.open(server, user, row.value()).ok()) {
-                    Some(content) => rows.push((
-                        server.to_owned(),
-                        user.to_owned(),
-                        self.vault.seal(server, user, &content)?,
-                    )),
-                    None => unreadable += 1,
-                }
+        for (server, user, row) in self.storage.accounts().await? {
+            if self.vault.open(&server, &user, &row).is_ok() {
+                continue;
             }
-            for (server, user, row) in rows {
-                table.insert((server.as_str(), user.as_str()), row.as_slice())?;
-                changed += 1;
+            match self.previous.iter().find_map(|v| v.open(&server, &user, &row).ok()) {
+                Some(content) => {
+                    let new = self.vault.seal(&server, &user, &content)?;
+                    // Another instance may have changed it.
+                    let is_replaced = self.storage.replace_account(&server, &user, row, new);
+                    changed += usize::from(is_replaced.await?);
+                }
+                None => unreadable += 1,
             }
         }
-        txn.commit()?;
         if changed > 0 {
             info!("{changed} MCP accounts encrypted with the new key: remove previous_keys");
         }
@@ -397,10 +392,14 @@ impl Accounts {
     }
 
     /// `None` if there is no account, or if it can't be read.
-    fn read(&self, server: &str, user: &str) -> Result<Option<Account>> {
-        let table = self.db.begin_read()?.open_table(MCP_ACCOUNTS)?;
-        let row = table.get((server, user))?;
-        Ok(row.and_then(|row| self.decode(server, user, row.value())))
+    async fn read(&self, server: &str, user: &str) -> Result<Option<Account>> {
+        let row = self.storage.account(server, user).await?;
+        Ok(row.and_then(|row| self.decode(server, user, &row)))
+    }
+
+    /// Waits for the other instances that change this account.
+    async fn lock(&self, server: &str, user: &str) -> Result<Box<dyn Send>> {
+        self.state.lock(&format!("mcp account {} {server} {user}", server.len()), LOCK_LEASE).await
     }
 
     fn decode(&self, server: &str, user: &str, row: &[u8]) -> Option<Account> {
@@ -412,15 +411,7 @@ impl Accounts {
     /// Waits for the disk: a renewed token replaces the only valid one.
     async fn write(&self, server: &str, user: &str, account: &Account) -> Result<()> {
         let row = self.vault.seal(server, user, &serde_json::to_vec(account)?)?;
-        let (db, server, user) = (self.db.clone(), server.to_owned(), user.to_owned());
-        tokio::task::spawn_blocking(move || {
-            let txn = db.begin_write()?;
-            txn.open_table(MCP_ACCOUNTS)?
-                .insert((server.as_str(), user.as_str()), row.as_slice())?;
-            txn.commit()?;
-            Ok(())
-        })
-        .await?
+        self.storage.set_account(server, user, row).await
     }
 
     /// Whether the tokens can still be used with the configuration.
@@ -471,22 +462,18 @@ impl Accounts {
     }
 
     /// Accounts of all the users.
-    pub fn list(&self) -> Result<Vec<Row>> {
-        let table = self.db.begin_read()?.open_table(MCP_ACCOUNTS)?;
-        let mut rows = Vec::new();
-        for entry in table.iter()? {
-            let (key, row) = entry?;
-            let (server, user) = key.value();
-            rows.push(self.row(server, user, self.decode(server, user, row.value())));
-        }
-        Ok(rows)
+    pub async fn list(&self) -> Result<Vec<Row>> {
+        let rows = self.storage.accounts().await?.into_iter().map(|(server, user, row)| {
+            let account = self.decode(&server, &user, &row);
+            self.row(&server, &user, account)
+        });
+        Ok(rows.collect())
     }
 
     /// The account of a user on a server, linked or not.
-    pub fn describe(&self, server: &str, user: &str) -> Result<Row> {
-        let table = self.db.begin_read()?.open_table(MCP_ACCOUNTS)?;
-        let stored = table.get((server, user))?;
-        let account = stored.as_ref().and_then(|row| self.decode(server, user, row.value()));
+    pub async fn describe(&self, server: &str, user: &str) -> Result<Row> {
+        let stored = self.storage.account(server, user).await?;
+        let account = stored.as_ref().and_then(|row| self.decode(server, user, row));
         let mut row = self.row(server, user, account);
         if stored.is_none() {
             row.status = Status::NotLinked;
@@ -510,7 +497,7 @@ impl Accounts {
             None => {
                 let mut scopes = found.scopes.clone().unwrap_or_default();
                 // Keeps the rights that it already has: the server only names the missing ones.
-                if let Some(account) = self.read(server, user)?
+                if let Some(account) = self.read(server, user).await?
                     && account.grant.issuer == found.issuer
                     && !account.missing_scopes.is_empty()
                 {
@@ -544,7 +531,7 @@ impl Accounts {
             },
             scopes: scopes.clone(),
         };
-        let state = self.pending.insert(pending);
+        let state = self.pending.insert(&pending, "", "").await?;
         let mut url = found.authorization_endpoint;
         url.query_pairs_mut()
             .append_pair("response_type", "code")
@@ -598,7 +585,7 @@ impl Accounts {
     ) -> Result<(), LinkError> {
         // Taken whatever happens next: a state can't be tried twice.
         let state = callback.state.as_deref().unwrap_or_default();
-        let link = self.pending.take(state).ok_or(LinkError::Expired)?;
+        let link = self.pending.take(state).await?.ok_or(LinkError::Expired)?;
         let is_same_session = bool::from(link.session.as_bytes().ct_eq(session.as_bytes()));
         if !is_same_session || link.user != user || link.server != server {
             warn!("MCP account of {:?} on {}: finished by {user:?}", link.user, link.server);
@@ -645,6 +632,7 @@ impl Accounts {
         };
         let slot = self.slot(server, user);
         let mut slot = slot.lock().await;
+        let _lock = self.lock(server, user).await?;
         self.write(server, user, &account).await?;
         *slot = Slot::default();
         Ok(())
@@ -689,27 +677,15 @@ impl Accounts {
         &self,
         server: &str,
         user: &str,
-        record: impl FnOnce() -> Result<()> + Send + 'static,
+        record: BeforeCommit,
     ) -> Result<Option<bool>> {
         let slot = self.slot(server, user);
         let account = {
             // A token being renewed would otherwise be written after.
             let _slot = slot.lock().await;
-            let account = self.read(server, user)?;
-            let (db, server, user) = (self.db.clone(), server.to_owned(), user.to_owned());
-            let is_removed = tokio::task::spawn_blocking(move || {
-                let txn = db.begin_write()?;
-                let is_removed = txn
-                    .open_table(MCP_ACCOUNTS)?
-                    .remove((server.as_str(), user.as_str()))?
-                    .is_some();
-                if is_removed {
-                    record()?;
-                }
-                txn.commit()?;
-                Ok::<_, anyhow::Error>(is_removed)
-            });
-            if !is_removed.await?? {
+            let _lock = self.lock(server, user).await?;
+            let account = self.read(server, user).await?;
+            if !self.storage.delete_account(server, user, record).await? {
                 return Ok(None);
             }
             account
@@ -751,8 +727,8 @@ impl Accounts {
     }
 
     /// The account, if its tokens can be used.
-    fn usable(&self, server: &str, user: &str) -> Result<(Account, Tokens), Rejection> {
-        let account = self.read(server, user)?;
+    async fn usable(&self, server: &str, user: &str) -> Result<(Account, Tokens), Rejection> {
+        let account = self.read(server, user).await?;
         let account = account.ok_or_else(|| self.refuse(server, "is not linked"))?;
         match account.tokens.clone() {
             Some(tokens) if self.is_current(server, &account.grant) => Ok((account, tokens)),
@@ -768,7 +744,7 @@ impl Accounts {
         user: &str,
         rejected: Option<&str>,
     ) -> Result<String, Rejection> {
-        let (_, tokens) = self.usable(server, user)?;
+        let (_, tokens) = self.usable(server, user).await?;
         if !is_expired(&tokens, MARGIN_SECONDS) && rejected != Some(tokens.access.as_str()) {
             return Ok(tokens.access);
         }
@@ -788,8 +764,9 @@ impl Accounts {
     ) -> Result<String, Rejection> {
         let slot = self.slot(server, user);
         let mut slot = slot.lock().await;
+        let _lock = self.lock(server, user).await?;
         // Somebody else may have renewed it, or unlinked the account, in the meantime.
-        let (mut account, tokens) = self.usable(server, user)?;
+        let (mut account, tokens) = self.usable(server, user).await?;
         let is_rejected = rejected == Some(tokens.access.as_str());
         if !is_expired(&tokens, MARGIN_SECONDS) && !is_rejected {
             return Ok(tokens.access);
@@ -865,7 +842,11 @@ impl Accounts {
         }
         let slot = self.slot(server, user);
         let _slot = slot.lock().await;
-        let mut account = match self.usable(server, user) {
+        let _lock = match self.lock(server, user).await {
+            Ok(lock) => lock,
+            Err(e) => return e.into(),
+        };
+        let mut account = match self.usable(server, user).await {
             Ok((account, _)) => account,
             Err(rejection) => return rejection,
         };

@@ -131,6 +131,9 @@ pub struct ServerConf {
     pub models: Vec<ModelConfig>,
     #[serde(default = "default_db_filepath")]
     pub db_filepath: String,
+    /// Replaces the files of the data and of the audit, see docs/extensions.md
+    #[serde(default, skip_serializing)]
+    pub storage: Option<ExtensionConf>,
     #[serde(default = "default_port")]
     pub port: u16,
     #[serde(default = "default_host")]
@@ -284,6 +287,11 @@ impl ServerConf {
 
     /// Refuses the settings that would silently have no effect.
     pub fn check(&self) -> Result<()> {
+        if self.storage.is_some()
+            && (self.audit.directory.is_some() || self.settings.contains_key("db_filepath"))
+        {
+            bail!("storage replaces db_filepath and audit.directory: remove them");
+        }
         let mut names = BTreeSet::new();
         for export in &self.audit.exports {
             export.check().with_context(|| format!("audit.exports {}", export.name))?;

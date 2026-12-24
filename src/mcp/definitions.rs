@@ -8,14 +8,13 @@
 //! see it.
 use super::Approval;
 use super::content::inspect;
-use crate::db::MCP_DEFINITIONS;
-use anyhow::Result;
+use crate::storage::{BeforeCommit, DefinitionChange, DefinitionKey, Storage};
+use anyhow::{Result, bail};
 use chrono::{SecondsFormat, Utc};
-use redb::{Database, ReadableDatabase, ReadableTable};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -27,6 +26,8 @@ pub const FRESHNESS: Duration = Duration::from_secs(60);
 /// Limits of what a server can store in the database.
 const MAX_DEFINITION_BYTES: usize = 256 * 1024;
 const MAX_DEFINITIONS: usize = 2_000;
+/// How many times a change is tried when somebody else changes the same definitions.
+const MAX_TRIES: usize = 10;
 
 /// Part of a server that is read by the models.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -130,7 +131,7 @@ pub fn fingerprint(definition: &Value) -> String {
 }
 
 /// Result of the review of a definition.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Review {
     pub fingerprint: String,
     pub is_approved: bool,
@@ -140,59 +141,56 @@ pub struct Review {
     pub approval: Approval,
 }
 
-type Key<'a> = (&'a str, &'a str, &'a str);
+fn key(server: &str, part: Part, name: &str) -> DefinitionKey {
+    (server.to_owned(), part.as_str().to_owned(), name.to_owned())
+}
 
-fn read(table: &impl ReadableTable<Key<'static>, &'static [u8]>, key: Key) -> Result<Entry> {
-    let entry = table.get(key)?.map(|entry| serde_json::from_slice(entry.value())).transpose()?;
+fn decode(stored: Option<&Vec<u8>>) -> Result<Entry> {
+    let entry = stored.map(|entry| serde_json::from_slice(entry)).transpose()?;
     Ok(entry.unwrap_or_default())
 }
 
+/// Whether a definition is the approved one, and whether it is the pending one.
+fn is_known(entry: &Entry, fingerprint: &str) -> (bool, bool) {
+    let is = |version: &Option<Version>| {
+        version.as_ref().is_some_and(|version| version.fingerprint == fingerprint)
+    };
+    (is(&entry.approved), is(&entry.pending))
+}
+
 /// Compares the definitions offered by a server with the approved ones, and
-/// stores the others. Blocks if there are new ones.
-pub fn review(
-    db: &Database,
+/// stores the others.
+pub async fn review(
+    storage: &dyn Storage,
     server: &str,
     part: Part,
     definitions: &[(&str, &Value, Approval)],
 ) -> Result<Vec<Review>> {
-    let is_known = |entry: &Entry, fingerprint: &str| {
-        let is = |version: &Option<Version>| {
-            version.as_ref().is_some_and(|version| version.fingerprint == fingerprint)
-        };
-        (is(&entry.approved), is(&entry.pending))
-    };
-    let mut reviews = Vec::new();
-    let mut has_news = false;
-    {
-        let table = db.begin_read()?.open_table(MCP_DEFINITIONS)?;
-        for (name, definition, approval) in definitions {
-            let fingerprint = fingerprint(definition);
-            let entry = read(&table, (server, part.as_str(), name))?;
-            let (is_approved, is_pending) = is_known(&entry, &fingerprint);
+    let keys: Vec<_> = definitions.iter().map(|(name, ..)| key(server, part, name)).collect();
+    let fingerprints: Vec<_> = definitions.iter().map(|(_, d, _)| fingerprint(d)).collect();
+    for _ in 0..MAX_TRIES {
+        let stored = storage.definitions(keys.clone()).await?;
+        let mut reviews = Vec::new();
+        let mut has_news = false;
+        for (((_, _, approval), fingerprint), stored) in
+            definitions.iter().zip(&fingerprints).zip(&stored)
+        {
+            let (is_approved, is_pending) = is_known(&decode(stored.as_ref())?, fingerprint);
             has_news |= !is_approved && (!is_pending || *approval == Approval::Automatic);
+            let fingerprint = fingerprint.clone();
             reviews.push(Review { fingerprint, is_approved, news: None, approval: *approval });
         }
-    }
-    if !has_news {
-        return Ok(reviews);
-    }
-
-    let txn = db.begin_write()?;
-    {
-        let mut table = txn.open_table(MCP_DEFINITIONS)?;
-        let mut count = 0;
-        for entry in table.range((server, "", "")..)? {
-            if entry?.0.value().0 != server {
-                break;
-            }
-            count += 1;
+        if !has_news {
+            return Ok(reviews);
         }
-        for ((name, definition, approval), review) in definitions.iter().zip(&mut reviews) {
-            let key = (server, part.as_str(), *name);
-            let mut entry = read(&table, key)?;
-            let (is_approved, is_pending) = is_known(&entry, &review.fingerprint);
-            review.is_approved = is_approved;
-            if is_approved || is_pending && *approval == Approval::Manual {
+
+        let mut count = storage.list_definitions(Some(server)).await?.len();
+        let mut changes = Vec::new();
+        for (i, (_, definition, approval)) in definitions.iter().enumerate() {
+            let (review, stored) = (&mut reviews[i], &stored[i]);
+            let mut entry = decode(stored.as_ref())?;
+            let (_, is_pending) = is_known(&entry, &review.fingerprint);
+            if review.is_approved || is_pending && *approval == Approval::Manual {
                 continue;
             }
             let is_new = entry.approved.is_none() && entry.pending.is_none();
@@ -224,51 +222,50 @@ pub fn review(
                 }
             };
             review.news = Some(format!("{change}, {decision}, {}", review.fingerprint));
-            table.insert(key, serde_json::to_vec(&entry)?.as_slice())?;
+            changes.push(DefinitionChange {
+                key: keys[i].clone(),
+                expected: stored.clone(),
+                value: Some(serde_json::to_vec(&entry)?),
+            });
+        }
+        if changes.is_empty() || storage.change_definitions(changes, Box::new(|| Ok(()))).await? {
+            return Ok(reviews);
         }
     }
-    txn.commit()?;
-    Ok(reviews)
+    bail!("the definitions of {server} are changed too often")
 }
 
-/// Whether a definition is approved now.
-pub fn is_approved(db: &Database, server: &str, tool: &str, fingerprint: &str) -> Result<bool> {
-    let table = db.begin_read()?.open_table(MCP_DEFINITIONS)?;
-    let entry = read(&table, (server, Part::Tool.as_str(), tool))?;
-    Ok(entry.approved.is_some_and(|version| version.fingerprint == fingerprint))
+/// Whether each of these tools of a server, with their fingerprints, is approved now.
+pub async fn are_approved(
+    storage: &dyn Storage,
+    server: &str,
+    tools: &[(&str, &str)],
+) -> Result<Vec<bool>> {
+    let keys = tools.iter().map(|(name, _)| key(server, Part::Tool, name)).collect();
+    let stored = storage.definitions(keys).await?;
+    let tools = tools.iter().zip(&stored);
+    tools.map(|((_, print), entry)| Ok(is_known(&decode(entry.as_ref())?, print).0)).collect()
 }
 
-pub fn list(db: &Database) -> Result<Vec<Row>> {
-    let table = db.begin_read()?.open_table(MCP_DEFINITIONS)?;
+pub async fn list(storage: &dyn Storage) -> Result<Vec<Row>> {
     let mut rows = Vec::new();
-    for entry in table.iter()? {
-        let (key, entry) = entry?;
-        let (server, part, name) = key.value();
-        let entry: Entry = serde_json::from_slice(entry.value())?;
+    for ((server, part, name), entry) in storage.list_definitions(None).await? {
+        let entry = decode(Some(&entry))?;
         let last = entry.pending.as_ref().or(entry.approved.as_ref());
-        rows.push(Row {
-            server: server.to_owned(),
-            part: part.to_owned(),
-            name: name.to_owned(),
-            suspicious: last.and_then(|version| inspect(&version.definition)),
-            entry,
-        });
+        let suspicious = last.and_then(|version| inspect(&version.definition));
+        rows.push(Row { server, part, name, suspicious, entry });
     }
     Ok(rows)
 }
 
 /// Names and definitions of the approved tools of a server.
-pub fn approved_tools(db: &Database, server: &str) -> Result<Vec<(String, Value)>> {
-    let table = db.begin_read()?.open_table(MCP_DEFINITIONS)?;
+pub async fn approved_tools(storage: &dyn Storage, server: &str) -> Result<Vec<(String, Value)>> {
     let mut tools = Vec::new();
-    for entry in table.range((server, Part::Tool.as_str(), "")..)? {
-        let (key, entry) = entry?;
-        let (other, part, name) = key.value();
-        if (other, part) != (server, Part::Tool.as_str()) {
-            break;
+    for ((_, part, name), entry) in storage.list_definitions(Some(server)).await? {
+        if part == Part::Tool.as_str() {
+            let approved = decode(Some(&entry))?.approved;
+            tools.extend(approved.map(|version| (name, version.definition)));
         }
-        let entry: Entry = serde_json::from_slice(entry.value())?;
-        tools.extend(entry.approved.map(|version| (name.to_owned(), version.definition)));
     }
     Ok(tools)
 }
@@ -277,49 +274,41 @@ pub fn approved_tools(db: &Database, server: &str) -> Result<Vec<(String, Value)
 /// one is no longer what the admin has read: returns `false`.
 ///
 /// `record` keeps the trace of the approval. If it fails, nothing is approved.
-pub fn approve(
-    db: &Database,
+pub async fn approve(
+    storage: &dyn Storage,
     choices: &[Choice],
     admin: &str,
-    record: impl FnOnce() -> Result<()>,
+    record: BeforeCommit,
 ) -> Result<bool> {
-    let txn = db.begin_write()?;
-    {
-        let mut table = txn.open_table(MCP_DEFINITIONS)?;
-        for Choice { server, part, name, fingerprint } in choices {
-            let key = (server.as_str(), part.as_str(), name.as_str());
-            let Some(mut version) =
-                read(&table, key)?.pending.filter(|version| version.fingerprint == *fingerprint)
-            else {
-                return Ok(false);
-            };
-            version.time = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
-            version.by = Some(admin.to_owned());
-            let entry = Entry { approved: Some(version), pending: None };
-            table.insert(key, serde_json::to_vec(&entry)?.as_slice())?;
-        }
+    let keys = choices.iter().map(|c| key(&c.server, c.part, &c.name)).collect::<Vec<_>>();
+    let stored = storage.definitions(keys.clone()).await?;
+    let mut changes = Vec::new();
+    for ((choice, key), expected) in choices.iter().zip(keys).zip(stored) {
+        let pending = decode(expected.as_ref())?.pending;
+        let Some(mut version) = pending.filter(|v| v.fingerprint == choice.fingerprint) else {
+            return Ok(false);
+        };
+        version.time = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
+        version.by = Some(admin.to_owned());
+        let value = serde_json::to_vec(&Entry { approved: Some(version), pending: None })?;
+        changes.push(DefinitionChange { key, expected, value: Some(value) });
     }
-    record()?;
-    txn.commit()?;
-    Ok(true)
+    storage.change_definitions(changes, record).await
 }
 
-/// Forgets definitions. Those that are still offered come back as new ones.
-pub fn remove(
-    db: &Database,
+/// Forgets definitions, unless one of them has just changed: returns `false`. Those that are
+/// still offered come back as new ones.
+pub async fn remove(
+    storage: &dyn Storage,
     choices: &[Choice],
-    record: impl FnOnce() -> Result<()>,
-) -> Result<()> {
-    let txn = db.begin_write()?;
-    {
-        let mut table = txn.open_table(MCP_DEFINITIONS)?;
-        for Choice { server, part, name, .. } in choices {
-            table.remove((server.as_str(), part.as_str(), name.as_str()))?;
-        }
-    }
-    record()?;
-    txn.commit()?;
-    Ok(())
+    record: BeforeCommit,
+) -> Result<bool> {
+    let keys = choices.iter().map(|c| key(&c.server, c.part, &c.name));
+    let keys: Vec<_> = keys.collect::<BTreeSet<_>>().into_iter().collect();
+    let stored = storage.definitions(keys.clone()).await?;
+    let changes = keys.into_iter().zip(stored);
+    let changes = changes.map(|(key, expected)| DefinitionChange { key, expected, value: None });
+    storage.change_definitions(changes.collect(), record).await
 }
 
 /// Headers that must repeat arguments of a tool: their names, and the paths of
@@ -500,7 +489,7 @@ pub fn by_name(tools: &[Value]) -> Vec<(&str, Option<&Value>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use anyhow::bail;
+    use crate::storage::FileStorage;
     use serde_json::json;
 
     #[test]
@@ -520,13 +509,14 @@ mod tests {
         assert_ne!(fingerprint(&json!("1")), fingerprint(&json!(1)));
     }
 
-    #[test]
-    fn definitions_are_approved_once_read() {
+    #[tokio::test]
+    async fn definitions_are_approved_once_read() {
         let dir = tempfile::tempdir().unwrap();
-        let db = crate::db::open(&dir.path().join("data.redb")).unwrap();
+        let db = FileStorage::open(&dir.path().join("data.redb")).unwrap();
         let [one, two] = ["one", "two"].map(|text| json!({"name": "a", "description": text}));
-        let look = |approval, definition: &Value| {
-            let reviews = review(&db, "s", Part::Tool, &[("a", definition, approval)]).unwrap();
+        let look = async |approval, definition: &Value| {
+            let definitions = [("a", definition, approval)];
+            let reviews = review(&db, "s", Part::Tool, &definitions).await.unwrap();
             let Review { is_approved, news, .. } = reviews.into_iter().next().unwrap();
             (is_approved, news.map(|news| news.split(", ").next().unwrap().to_owned()))
         };
@@ -536,36 +526,38 @@ mod tests {
         };
         let news = |text: &str| Some(text.to_owned());
 
-        assert_eq!(look(Approval::Manual, &one), (false, news("new")));
-        assert_eq!(look(Approval::Manual, &one), (false, None));
+        assert_eq!(look(Approval::Manual, &one).await, (false, news("new")));
+        assert_eq!(look(Approval::Manual, &one).await, (false, None));
         // It has changed while the admin was reading.
-        assert_eq!(look(Approval::Manual, &two), (false, news("new")));
-        assert!(!approve(&db, &choose(&one), "root", || Ok(())).unwrap());
-        assert!(approve(&db, &choose(&two), "root", || bail!("no trace")).is_err());
-        assert_eq!(look(Approval::Manual, &two), (false, None));
-        assert!(approve(&db, &choose(&two), "root", || Ok(())).unwrap());
-        assert_eq!(look(Approval::Manual, &two), (true, None));
-        assert!(is_approved(&db, "s", "a", &fingerprint(&two)).unwrap());
-        assert!(!is_approved(&db, "other", "a", &fingerprint(&two)).unwrap());
+        assert_eq!(look(Approval::Manual, &two).await, (false, news("new")));
+        assert!(!approve(&db, &choose(&one), "root", Box::new(|| Ok(()))).await.unwrap());
+        assert!(approve(&db, &choose(&two), "root", Box::new(|| bail!("no trace"))).await.is_err());
+        assert_eq!(look(Approval::Manual, &two).await, (false, None));
+        assert!(approve(&db, &choose(&two), "root", Box::new(|| Ok(()))).await.unwrap());
+        assert_eq!(look(Approval::Manual, &two).await, (true, None));
+        let fingerprint = fingerprint(&two);
+        let tools = [("a", fingerprint.as_str()), ("a", "other"), ("b", &fingerprint)];
+        assert_eq!(are_approved(&db, "s", &tools).await.unwrap(), [true, false, false]);
+        assert_eq!(are_approved(&db, "other", &tools[..1]).await.unwrap(), [false]);
 
         // The approved one is still accepted if it comes back.
-        assert_eq!(look(Approval::Manual, &one), (false, news("changed")));
-        assert_eq!(look(Approval::Manual, &two), (true, None));
-        let row = serde_json::to_value(list(&db).unwrap()).unwrap()[0].take();
+        assert_eq!(look(Approval::Manual, &one).await, (false, news("changed")));
+        assert_eq!(look(Approval::Manual, &two).await, (true, None));
+        let row = serde_json::to_value(list(&db).await.unwrap()).unwrap()[0].take();
         assert_eq!(row["approved"]["by"], "root");
         assert_eq!(row["pending"]["definition"], one);
 
-        assert_eq!(look(Approval::Automatic, &one), (true, news("changed")));
-        assert_eq!(look(Approval::Automatic, &one), (true, None));
-        assert_eq!(look(Approval::Manual, &one), (true, None));
-        remove(&db, &choose(&one), || Ok(())).unwrap();
-        assert_eq!(look(Approval::Manual, &one), (false, news("new")));
+        assert_eq!(look(Approval::Automatic, &one).await, (true, news("changed")));
+        assert_eq!(look(Approval::Automatic, &one).await, (true, None));
+        assert_eq!(look(Approval::Manual, &one).await, (true, None));
+        remove(&db, &choose(&one), Box::new(|| Ok(()))).await.unwrap();
+        assert_eq!(look(Approval::Manual, &one).await, (false, news("new")));
     }
 
-    #[test]
-    fn what_a_server_can_store_is_limited() {
+    #[tokio::test]
+    async fn what_a_server_can_store_is_limited() {
         let dir = tempfile::tempdir().unwrap();
-        let db = crate::db::open(&dir.path().join("data.redb")).unwrap();
+        let db = FileStorage::open(&dir.path().join("data.redb")).unwrap();
         let large = json!({"description": "x".repeat(MAX_DEFINITION_BYTES)});
         let small = json!({});
         let automatic = Approval::Automatic;
@@ -573,12 +565,12 @@ mod tests {
         let mut tools: Vec<_> =
             names.iter().map(|name| (name.as_str(), &small, automatic)).collect();
         tools.push(("large", &large, automatic));
-        let reviews = review(&db, "s", Part::Tool, &tools).unwrap();
+        let reviews = review(&db, "s", Part::Tool, &tools).await.unwrap();
         assert_eq!(reviews.iter().filter(|r| r.is_approved).count(), MAX_DEFINITIONS);
         assert!(reviews.iter().all(|r| r.is_approved == (r.approval == automatic)));
-        assert_eq!(list(&db).unwrap().len(), MAX_DEFINITIONS);
+        assert_eq!(list(&db).await.unwrap().len(), MAX_DEFINITIONS);
         // The other servers have their own limit.
-        let reviews = review(&db, "r", Part::Tool, &tools[..1]).unwrap();
+        let reviews = review(&db, "r", Part::Tool, &tools[..1]).await.unwrap();
         assert!(reviews[0].is_approved);
     }
 

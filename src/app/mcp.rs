@@ -27,14 +27,14 @@ use crate::mcp::message::{self, INVALID_PARAMS, INVALID_REQUEST, METHOD_NOT_FOUN
 use crate::mcp::message::{Message, Rejection};
 use crate::mcp::session::{Session, Sessions, StateKey, Stream, Streams};
 use crate::mcp::{Kind, McpServer};
+use crate::storage::Backend;
 use anyhow::{Context, ensure};
 use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, header};
 use hub::HubClient;
-use log::warn;
+use log::{error, warn};
 use pingora::http::ResponseHeader;
 use pingora::prelude::{Error, Result, Session as HttpSession};
-use redb::Database;
 use serde_json::{Map, Value, json};
 use std::sync::Arc;
 use std::time::Duration;
@@ -74,14 +74,15 @@ pub struct Mcp {
 impl Mcp {
     pub fn new(
         conf: &ServerConf,
-        db: Arc<Database>,
+        backend: &Backend,
+        secret: &[u8; 32],
         directory: Option<Arc<Directory>>,
     ) -> anyhow::Result<Self> {
         // The users must be known by the page where they link their accounts.
         let admin_auth = conf.admin_auth.as_ref().filter(|auth| auth.oidc.is_some());
         let public_url = admin_auth.and_then(|auth| auth.public_url.as_deref());
         let accounts =
-            Accounts::new(db, conf.mcp_accounts.as_ref(), &conf.mcp_servers, public_url)?;
+            Accounts::new(backend, conf.mcp_accounts.as_ref(), &conf.mcp_servers, public_url)?;
         let mut servers: Vec<McpServer> = Vec::new();
         for server in &conf.mcp_servers {
             let name = &server.name;
@@ -115,8 +116,8 @@ impl Mcp {
             access_tokens: access_tokens.transpose().context("mcp_auth")?,
             servers,
             allowed_origins: conf.mcp_allowed_origins.clone(),
-            sessions: Sessions::default(),
-            states: StateKey::new(),
+            sessions: Sessions::new(&backend.state),
+            states: StateKey::new(secret),
             accounts,
         })
     }
@@ -151,8 +152,10 @@ impl Mcp {
     }
 
     /// Forgets what a server has said to an account that is no longer the same.
-    pub fn forget_account(&self, server: &str, user: &str) {
-        self.sessions.close_all(user, server);
+    pub async fn forget_account(&self, server: &str, user: &str) {
+        if let Err(e) = self.sessions.close_all(user, server).await {
+            error!("MCP sessions of {user:?} with {server} not closed: {e:#}");
+        }
         if let Some(server) = self.servers.iter().find(|other| other.conf.name == server) {
             server.forget_offered(user);
         }
@@ -365,7 +368,7 @@ impl BurgonetGateway {
             return Ok(session.write_response_header(Box::new(header), true).await?);
         }
         let user = self.authenticate_mcp(session, path).await?;
-        let consumer = Consumer::load(&self.db, user)?;
+        let consumer = Consumer::load(&*self.backend.storage, user).await?;
         ctx.consumer = Some(consumer.clone());
 
         if path == HUB_PATH {
@@ -430,7 +433,7 @@ impl BurgonetGateway {
                     self.stateless_headers(client, &exchange, &params).await?
                 } else {
                     if method != "initialize" {
-                        exchange.session = Some(self.mcp_session(client, server, &consumer)?);
+                        exchange.session = Some(self.mcp_session(client, server, &consumer).await?);
                     }
                     self.check_mcp_request(ctx, &mut exchange, &mut params).await?;
                     HeaderMap::new()
@@ -453,7 +456,7 @@ impl BurgonetGateway {
                     }
                     None
                 } else {
-                    let own = self.mcp_session(headers, server, &consumer)?;
+                    let own = self.mcp_session(headers, server, &consumer).await?;
                     match method.as_str() {
                         "notifications/initialized" | "notifications/roots/list_changed" => {
                             Some(own)
@@ -484,7 +487,8 @@ impl BurgonetGateway {
             }
             Message::Response { id: answered, content: (kind, mut content) } => {
                 ctx.mcp_trace().method = Some("response".to_owned());
-                let own = self.mcp_session(&session.req_header().headers, server, &consumer)?;
+                let headers = &session.req_header().headers;
+                let own = self.mcp_session(headers, server, &consumer).await?;
                 if let Some(policy) = arguments_policy
                     && !content::protect(policy, &mut content, None).await?.is_empty()
                 {
@@ -493,7 +497,7 @@ impl BurgonetGateway {
                     let message = "Personal data found in the response";
                     return Err(Rejection::refusal(403, INVALID_REQUEST, refusal, message).into());
                 }
-                if !own.take_answer(&answered) {
+                if !self.mcp.sessions.take_answer(&own, &answered).await? {
                     let message = "The server did not ask for this response";
                     return Err(Rejection::invalid(INVALID_REQUEST, message).into());
                 }
@@ -514,7 +518,7 @@ impl BurgonetGateway {
     }
 
     /// Finds the session of a request. It must belong to the same user.
-    fn mcp_session(
+    async fn mcp_session(
         &self,
         headers: &HeaderMap,
         server: &McpServer,
@@ -528,10 +532,10 @@ impl BurgonetGateway {
             return Err(refuse(400, "Repeated Mcp-Session-Id"));
         };
         let id = id.ok_or_else(|| refuse(400, "Mcp-Session-Id is missing"))?;
-        let own = id
-            .to_str()
-            .ok()
-            .and_then(|id| self.mcp.sessions.find(id, &consumer.user, &server.conf.name));
+        let own = match id.to_str() {
+            Ok(id) => self.mcp.sessions.find(id, &consumer.user, &server.conf.name).await?,
+            Err(_) => None,
+        };
         // The client has to open a new one.
         let own = own.ok_or_else(|| refuse(404, "Unknown session"))?;
         if headers.get_all(VERSION_HEADER).iter().any(|version| version != own.version.as_str()) {
@@ -602,7 +606,7 @@ impl BurgonetGateway {
                 if !is_allowed {
                     return Err(refuse(name));
                 }
-                server.count_call(consumer, None)?;
+                server.count_call(&*self.backend.state, consumer, None).await??;
                 None
             }
             "subscriptions/listen" if is_stateless => {
@@ -638,7 +642,8 @@ impl BurgonetGateway {
                 return Err(refuse(name));
             }
             if !matches!(method, "resources/subscribe" | "resources/unsubscribe") {
-                server.count_call(consumer, (kind == Kind::Tool).then_some(name))?;
+                let tool = (kind == Kind::Tool).then_some(name);
+                server.count_call(&*self.backend.state, consumer, tool).await??;
             }
             if kind == Kind::Tool {
                 server.check_arguments(name, params.get("arguments"))?;

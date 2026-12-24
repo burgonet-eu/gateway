@@ -36,7 +36,7 @@ impl BurgonetGateway {
         session: &HttpSession,
         path: &str,
     ) -> Result<String, Rejection> {
-        if let Some(user) = self.authenticate(session)? {
+        if let Some(user) = self.authenticate(session).await? {
             return Ok(user);
         }
         let refuse = |status, message: &str| {
@@ -49,7 +49,7 @@ impl BurgonetGateway {
         let token = bearer(session).ok_or_else(invalid)?;
         match tokens.identify(token, path).await {
             Ok(identity) => {
-                groups::remember(&self.db, &identity).await?;
+                groups::remember(&*self.backend.storage, &identity).await?;
                 Ok(identity.user)
             }
             Err(TokenError::Invalid(reason)) => {

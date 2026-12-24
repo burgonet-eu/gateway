@@ -3,21 +3,18 @@
 
 //! Audit of the requests: storage, retention, search and export. See docs/audit.md.
 //!
-//! Records are kept in one redb file per day (UTC), separate from the main database:
-//! - a file whose records have all expired is deleted, which is immediate, gives the space
-//!   back and leaves nothing readable in the free pages of a database;
-//! - the metadata are searched without reading the bodies;
-//! - neither the size nor the locks of the audit affect the authentication.
-//!
 //! Requests never wait for the disk: [`Audit::record`] puts the record in a bounded queue,
 //! read by a thread that groups the commits.
 mod export;
+pub mod file;
+pub mod store;
 
 pub use export::{ExportConf, Exporter, is_trace_parent};
 
 use crate::config::{AuditConf, ContentMode};
 use crate::cost::Amount;
-use anyhow::{Context, Result, anyhow, bail};
+use crate::storage::{AuditStore, Bodies, NewRecord, Position, StoredRecord, Verification, hex};
+use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use bytes::Bytes;
 use chrono::{DateTime, Days, NaiveDate, NaiveTime, SecondsFormat, Utc};
@@ -28,32 +25,15 @@ use log::{error, info, warn};
 use pingora::server::ShutdownWatch;
 use pingora::services::background::BackgroundService;
 use prometheus::{IntCounter, register_int_counter};
-use redb::backends::FileBackend;
-use redb::{
-    Builder, Database, DatabaseError, ReadOnlyDatabase, ReadTransaction, ReadableDatabase,
-    ReadableTable, TableDefinition,
-};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::borrow::Cow;
-use std::collections::VecDeque;
-use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::net::IpAddr;
-use std::path::{Path, PathBuf};
+use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel};
-use std::sync::{Arc, LazyLock, Mutex, RwLock};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
-
-type Hash = [u8; 32];
-
-/// Id -> hash of the chain, and the [`Record`] in JSON.
-const RECORDS: TableDefinition<u64, (&Hash, &[u8])> = TableDefinition::new("records");
-/// Id -> bodies of the request and of the response, compressed.
-const BODIES: TableDefinition<u64, (&[u8], &[u8])> = TableDefinition::new("bodies");
-/// `previous`: last hash of the previous file.
-const META: TableDefinition<&str, &Hash> = TableDefinition::new("meta");
 
 const QUEUE_RECORDS: usize = 20_000;
 const QUEUE_BYTES: usize = 64 * 1024 * 1024;
@@ -64,7 +44,6 @@ const RETRY_DELAY: Duration = Duration::from_secs(2);
 const PURGE_INTERVAL: Duration = Duration::from_secs(3600);
 /// Limit of what the shutdown, or somebody reading the audit, waits for.
 const FLUSH_TIMEOUT: Duration = Duration::from_secs(10);
-const CACHE_BYTES: usize = 32 * 1024 * 1024;
 
 /// A page of results stops there, even if it is not full.
 const PAGE_TIME: Duration = Duration::from_secs(1);
@@ -246,18 +225,6 @@ pub struct Page {
     pub next: Option<u64>,
 }
 
-/// Result of the verification of the hash chain.
-#[derive(Debug, Default, Serialize)]
-pub struct Verification {
-    pub valid: bool,
-    pub records: u64,
-    pub first_day: Option<NaiveDate>,
-    pub last_day: Option<NaiveDate>,
-    /// Last hash. Keep it elsewhere to detect that the whole chain has been rewritten.
-    pub head: Option<String>,
-    pub error: Option<String>,
-}
-
 /// Selection of records, all of them by default.
 #[derive(Debug, Default, Clone)]
 pub struct Filter {
@@ -327,22 +294,14 @@ enum Message {
     Stop,
 }
 
-/// An open file.
-struct Day {
-    date: NaiveDate,
-    db: Database,
-}
-
-/// State shared by the requests, the readers and the writer.
+/// State shared by the requests and the writer.
 struct Shared {
-    directory: PathBuf,
-    /// The file being written. `None` while the disk fails.
-    current: RwLock<Option<Arc<Day>>>,
     queued_bytes: AtomicUsize,
     stopping: AtomicBool,
 }
 
 pub struct Audit {
+    store: Arc<dyn AuditStore>,
     shared: Arc<Shared>,
     queue: SyncSender<Message>,
     /// Until the thread is started.
@@ -357,35 +316,28 @@ pub struct Audit {
 
 impl Audit {
     /// Opens the audit, without starting to write: the server may still fork.
-    pub fn open(conf: &AuditConf, directory: &Path) -> Result<Self> {
+    pub fn open(conf: &AuditConf, store: Arc<dyn AuditStore>) -> Result<Self> {
         if conf.retention_days == 0 {
             bail!("audit.retention_days must be positive");
         }
         for counter in [&WRITTEN, &LOST, &BODIES_LOST, &WRITE_ERRORS] {
             LazyLock::force(counter);
         }
-        create_directory(directory)
-            .with_context(|| format!("Unable to create {}", directory.display()))?;
         let shared = Arc::new(Shared {
-            directory: directory.to_owned(),
-            current: RwLock::default(),
             queued_bytes: AtomicUsize::new(0),
             stopping: AtomicBool::new(false),
         });
         let (queue, receiver) = sync_channel(QUEUE_RECORDS);
         let (finish, finished) = sync_channel(0);
-        let mut writer = Writer {
+        let writer = Writer {
+            store: store.clone(),
             shared: shared.clone(),
             receiver,
             retention: Days::new(conf.retention_days.into()),
-            last_id: 0,
-            head: Hash::default(),
             _finish: finish,
         };
-        writer
-            .open_latest()
-            .with_context(|| format!("Unable to open the audit in {}", directory.display()))?;
         Ok(Audit {
+            store,
             shared,
             queue,
             writer: Mutex::new(Some(writer)),
@@ -579,30 +531,6 @@ fn shorten(body: &[u8], max: usize) -> String {
     )
 }
 
-fn create_directory(path: &Path) -> std::io::Result<()> {
-    let mut builder = fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    builder.create(path)
-}
-
-/// Hash of a record, which depends on all the previous ones.
-fn chain(previous: &Hash, id: u64, record: &[u8], (request, response): (&[u8], &[u8])) -> Hash {
-    let mut hasher = Sha256::new();
-    hasher.update(previous);
-    hasher.update(id.to_be_bytes());
-    for part in [record, request, response] {
-        hasher.update((part.len() as u64).to_be_bytes());
-        hasher.update(part);
-    }
-    hasher.finalize().into()
-}
-
-fn hex(hash: &Hash) -> String {
-    hash.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
 fn compress(text: &str) -> Vec<u8> {
     if text.is_empty() {
         return Vec::new();
@@ -624,39 +552,34 @@ fn time_of(id: u64) -> DateTime<Utc> {
     time.unwrap_or(DateTime::<Utc>::MAX_UTC)
 }
 
-/// Day of the file that contains a record.
-fn date_of(id: u64) -> NaiveDate {
-    time_of(id).date_naive()
-}
-
-/// A record ready to be inserted.
-struct Prepared {
-    id: u64,
-    record: Vec<u8>,
-    /// Compressed bodies.
-    request: Vec<u8>,
-    response: Vec<u8>,
-    written: Option<SyncSender<()>>,
+/// The records being written, and who waits for each of them.
+#[derive(Default)]
+struct Batch {
+    records: Vec<NewRecord>,
+    waiting: Vec<Option<SyncSender<()>>>,
 }
 
 struct Writer {
+    store: Arc<dyn AuditStore>,
     shared: Arc<Shared>,
     receiver: Receiver<Message>,
     retention: Days,
-    last_id: u64,
-    /// Hash of the last record written.
-    head: Hash,
     /// Dropped with the writer.
     _finish: SyncSender<()>,
 }
 
 impl Writer {
     fn run(mut self) {
-        let mut batch = VecDeque::new();
+        self.write_all();
+        self.store.close();
+    }
+
+    fn write_all(&mut self) {
+        let mut batch = Batch::default();
         let mut next_purge = Instant::now();
         loop {
             let stopping = self.shared.stopping.load(Ordering::Acquire);
-            if batch.is_empty() {
+            if batch.records.is_empty() {
                 if !stopping && Instant::now() >= next_purge {
                     if let Err(e) = self.purge(Utc::now().date_naive()) {
                         error!("Unable to purge the audit: {e:#}");
@@ -664,7 +587,7 @@ impl Writer {
                     next_purge = Instant::now() + PURGE_INTERVAL;
                 }
                 self.fill(&mut batch, stopping, next_purge);
-                if batch.is_empty() {
+                if batch.records.is_empty() {
                     if stopping {
                         return;
                     }
@@ -673,15 +596,14 @@ impl Writer {
             }
             if let Err(e) = self.write(&mut batch) {
                 WRITE_ERRORS.inc();
-                // A database refuses everything after an error: open it again.
-                *self.shared.current.write().unwrap() = None;
+                let waiting = batch.records.len();
                 if stopping {
-                    let lost = batch.len() + self.receiver.try_iter().count();
+                    let lost = waiting + self.receiver.try_iter().count();
                     LOST.inc_by(lost as u64);
                     error!("Unable to write the audit, about {lost} records lost: {e:#}");
                     return;
                 }
-                error!("Unable to write the audit, {} records waiting: {e:#}", batch.len());
+                error!("Unable to write the audit, {waiting} records waiting: {e:#}");
                 let retry = Instant::now() + RETRY_DELAY;
                 while Instant::now() < retry && !self.shared.stopping.load(Ordering::Acquire) {
                     std::thread::sleep(Duration::from_millis(50));
@@ -691,231 +613,55 @@ impl Writer {
     }
 
     /// Waits for a record, then for those that can be written with it.
-    fn fill(&mut self, batch: &mut VecDeque<Prepared>, stopping: bool, until: Instant) {
+    fn fill(&mut self, batch: &mut Batch, stopping: bool, until: Instant) {
         let mut deadline = if stopping { Instant::now() } else { until };
-        while batch.len() < BATCH_RECORDS {
+        while batch.records.len() < BATCH_RECORDS {
             let timeout = deadline.saturating_duration_since(Instant::now());
             let Ok(Message::Entry(entry)) = self.receiver.recv_timeout(timeout) else {
                 return;
             };
             let urgent = entry.written.is_some();
-            batch.push_back(self.prepare(*entry));
+            self.prepare(*entry, batch);
             if urgent {
                 return;
             }
-            if batch.len() == 1 && !stopping {
+            if batch.records.len() == 1 && !stopping {
                 deadline = Instant::now() + BATCH_DELAY;
             }
         }
     }
 
-    fn prepare(&mut self, entry: Entry) -> Prepared {
+    fn prepare(&mut self, entry: Entry, batch: &mut Batch) {
         self.shared.queued_bytes.fetch_sub(entry.size, Ordering::Relaxed);
-        // Always increasing, even if the clock goes back.
-        self.last_id = (entry.time.timestamp_micros().max(0) as u64).max(self.last_id + 1);
-        Prepared {
-            id: self.last_id,
+        batch.records.push(NewRecord {
+            time: entry.time.timestamp_micros().max(0) as u64,
+            id: None,
             record: serde_json::to_vec(&entry.record).expect("serializable record"),
-            request: compress(&entry.request),
-            response: compress(&entry.response),
-            written: entry.written,
-        }
+            bodies: Bodies {
+                request: compress(&entry.request),
+                response: compress(&entry.response),
+            },
+        });
+        batch.waiting.push(entry.written);
     }
 
-    /// Writes the records and removes them from the batch, with one commit per file.
-    fn write(&mut self, batch: &mut VecDeque<Prepared>) -> Result<()> {
-        while let Some(first) = batch.front() {
-            let day = self.open_day(date_of(first.id))?;
-            let stored = last_record(&day.db.begin_read()?)?.map_or(0, |(id, _)| id);
-            let count = batch.iter().take_while(|entry| date_of(entry.id) <= day.date).count();
-            let mut head = self.head;
-
-            let txn = day.db.begin_write()?;
-            {
-                let mut records = txn.open_table(RECORDS)?;
-                let mut bodies = txn.open_table(BODIES)?;
-                // The commit of a previous attempt may have succeeded despite its error.
-                for entry in batch.iter().take(count).filter(|entry| entry.id > stored) {
-                    let content = (&entry.request[..], &entry.response[..]);
-                    head = chain(&head, entry.id, &entry.record, content);
-                    records.insert(entry.id, (&head, &entry.record[..]))?;
-                    if content != (&[], &[]) {
-                        bodies.insert(entry.id, content)?;
-                    }
-                }
-            }
-            txn.commit()?;
-            self.head = head;
+    /// Writes the records and removes them from the batch.
+    fn write(&mut self, batch: &mut Batch) -> Result<()> {
+        while !batch.records.is_empty() {
+            let count = self.store.append(&mut batch.records)?;
             WRITTEN.inc_by(count as u64);
-            for entry in batch.drain(..count) {
-                if let Some(written) = entry.written {
-                    let _ = written.send(());
-                }
+            batch.records.drain(..count);
+            for written in batch.waiting.drain(..count).flatten() {
+                let _ = written.send(());
             }
         }
         Ok(())
     }
 
-    /// Continues the most recent file, or starts the one of today.
-    fn open_latest(&mut self) -> Result<()> {
-        let today = Utc::now().date_naive();
-        if let Some(latest) = self.shared.days()?.pop() {
-            if latest > today {
-                error!("The audit has records of {latest}, in the future: check the clock");
-            }
-            let day = self.open_file(latest)?;
-            *self.shared.current.write().unwrap() = Some(Arc::new(day));
-        }
-        self.open_day(today)?;
-        Ok(())
-    }
-
-    /// Returns the file of a day, or a later one: files are never written after the next one.
-    fn open_day(&mut self, date: NaiveDate) -> Result<Arc<Day>> {
-        let current = self.shared.current.read().unwrap().clone();
-        if let Some(day) = current {
-            if day.date >= date {
-                return Ok(day);
-            }
-            info!(target: "audit", "Hash of the audit at the end of {}: {}", day.date, hex(&self.head));
-        }
-        *self.shared.current.write().unwrap() = None;
-        let latest = self.shared.days()?.pop();
-        let day = Arc::new(self.open_file(latest.map_or(date, |latest| latest.max(date)))?);
-        *self.shared.current.write().unwrap() = Some(day.clone());
-        Ok(day)
-    }
-
-    /// Opens a file to write in it, and continues its chain.
-    fn open_file(&mut self, date: NaiveDate) -> Result<Day> {
-        let path = self.shared.path(date);
-        let mut options = OpenOptions::new();
-        options.read(true).write(true).create(true).truncate(false);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        let file = options.open(&path).with_context(|| format!("{}", path.display()))?;
-        let db = Builder::new()
-            .set_cache_size(CACHE_BYTES)
-            .create_with_backend(FileBackend::new(file))
-            .with_context(|| format!("{}", path.display()))?;
-
-        let txn = db.begin_write()?;
-        {
-            txn.open_table(RECORDS)?;
-            txn.open_table(BODIES)?;
-            let mut meta = txn.open_table(META)?;
-            if meta.get("previous")?.is_none() {
-                meta.insert("previous", &self.head)?;
-            }
-        }
-        txn.commit()?;
-
-        // The ids stay in the day of their file, even if the clock goes back.
-        self.last_id = self.last_id.max(start_of(date));
-        let txn = db.begin_read()?;
-        match last_record(&txn)? {
-            Some((id, hash)) => {
-                self.last_id = self.last_id.max(id);
-                self.head = hash;
-            }
-            None => self.head = previous_hash(&txn)?,
-        }
-        Ok(Day { date, db })
-    }
-
-    /// Deletes the files whose records have all expired.
+    /// Deletes the days whose records have all expired.
     fn purge(&mut self, today: NaiveDate) -> Result<()> {
-        // Carries the chain on if there has been no request for a long time.
-        let current = self.open_day(today)?.date;
-        let Some(limit) = today.checked_sub_days(self.retention) else {
-            return Ok(());
-        };
-        for date in self.shared.days()? {
-            if date < limit && date < current {
-                fs::remove_file(self.shared.path(date))?;
-                info!("Audit of {date} deleted, its retention period is over");
-            }
-        }
-        Ok(())
-    }
-}
-
-/// Smaller than the ids of a day
-fn start_of(date: NaiveDate) -> u64 {
-    date.and_time(NaiveTime::MIN).and_utc().timestamp_micros().max(0) as u64
-}
-
-fn last_record(txn: &ReadTransaction) -> Result<Option<(u64, Hash)>> {
-    let records = txn.open_table(RECORDS)?;
-    let last = records.last()?;
-    Ok(last.map(|(id, value)| (id.value(), *value.value().0)))
-}
-
-fn previous_hash(txn: &ReadTransaction) -> Result<Hash> {
-    let meta = txn.open_table(META)?;
-    let hash = meta.get("previous")?.ok_or_else(|| anyhow!("no previous hash"))?;
-    Ok(*hash.value())
-}
-
-/// A file open to be read.
-enum Reader {
-    Current(Arc<Day>),
-    Past(ReadOnlyDatabase),
-}
-
-impl Reader {
-    fn begin_read(&self) -> Result<ReadTransaction> {
-        Ok(match self {
-            Reader::Current(day) => day.db.begin_read()?,
-            Reader::Past(db) => db.begin_read()?,
-        })
-    }
-}
-
-impl Shared {
-    fn path(&self, date: NaiveDate) -> PathBuf {
-        self.directory.join(format!("{date}.redb"))
-    }
-
-    /// Days that have a file, in order.
-    fn days(&self) -> Result<Vec<NaiveDate>> {
-        let mut days = Vec::new();
-        for entry in fs::read_dir(&self.directory)? {
-            let name = entry?.file_name();
-            days.extend(
-                name.to_str()
-                    .and_then(|name| name.strip_suffix(".redb"))
-                    .and_then(|date| date.parse::<NaiveDate>().ok()),
-            );
-        }
-        days.sort();
-        Ok(days)
-    }
-
-    /// Returns `None` if the file has been purged.
-    fn reader(&self, date: NaiveDate) -> Result<Option<Reader>> {
-        let path = self.path(date);
-        let start = Instant::now();
-        loop {
-            if let Some(day) = self.current.read().unwrap().as_ref()
-                && day.date == date
-            {
-                return Ok(Some(Reader::Current(day.clone())));
-            }
-            match Builder::new().set_cache_size(CACHE_BYTES).open_read_only(&path) {
-                Ok(db) => return Ok(Some(Reader::Past(db))),
-                Err(_) if !path.exists() => return Ok(None),
-                // The writer is opening or closing it.
-                Err(DatabaseError::DatabaseAlreadyOpen) if start.elapsed() < FLUSH_TIMEOUT => {
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-                // The disk failed on that day: opening it for writing repairs it.
-                Err(DatabaseError::RepairAborted) if start.elapsed() < FLUSH_TIMEOUT => {
-                    drop(Database::open(&path)?);
-                }
-                Err(e) => return Err(e).with_context(|| format!("{}", path.display())),
-            }
-        }
+        let first_kept = today.checked_sub_days(self.retention).unwrap_or(NaiveDate::MIN);
+        self.store.purge(today, first_kept)
     }
 }
 
@@ -941,163 +687,98 @@ impl Audit {
         let is_full = |page: &Page, bytes: usize| {
             page.records.len() >= limit || bytes > PAGE_BYTES || start.elapsed() > PAGE_TIME
         };
-        let (first_day, last_day) = (date_of(first), date_of(end - 1));
-        for date in self.shared.days()?.into_iter().rev() {
-            if date < first_day || date > last_day {
-                continue;
+        let wants_bodies = query.bodies || filter.text.is_some();
+        self.store.newest_first(first..end, wants_bodies, &mut |stored, bodies| {
+            if last_seen.is_some() && is_full(&page, bytes) {
+                page.next = last_seen;
+                return Ok(ControlFlow::Break(()));
             }
-            let Some(reader) = self.shared.reader(date)? else { continue };
-            let txn = reader.begin_read()?;
-            let records = txn.open_table(RECORDS)?;
-            let bodies = txn.open_table(BODIES)?;
-            for entry in records.range(first..end)?.rev() {
-                if last_seen.is_some() && is_full(&page, bytes) {
-                    page.next = last_seen;
-                    return Ok(page);
-                }
-                let (id, value) = entry?;
-                let id = id.value();
-                last_seen = Some(id);
-                let Ok(record) = serde_json::from_slice::<Record>(value.value().1) else {
-                    warn!("Record {id} of the audit can't be read");
-                    continue;
-                };
-                if !filter.matches(&record) {
-                    continue;
-                }
-                let mut row = Row {
-                    id,
-                    time: time_of(id).to_rfc3339_opts(SecondsFormat::Millis, true),
-                    record,
-                    request: None,
-                    response: None,
-                };
-                if (query.bodies || filter.text.is_some())
-                    && let Some(content) = bodies.get(id)?
-                {
-                    let (request, response) = content.value();
-                    row.request = Some(decompress(request)?);
-                    row.response = Some(decompress(response)?);
-                }
-                if let Some(text) = &filter.text {
-                    let bodies = [&row.request, &row.response];
-                    if !bodies.into_iter().flatten().any(|body| text.is_in(body)) {
-                        continue;
-                    }
-                }
-                if !query.bodies {
-                    (row.request, row.response) = (None, None);
-                }
-                bytes += value.value().1.len();
-                bytes += [&row.request, &row.response]
-                    .into_iter()
-                    .flatten()
-                    .map(String::len)
-                    .sum::<usize>();
-                page.records.push(row);
+            last_seen = Some(stored.id);
+            let Some(mut row) = Row::parse(stored) else { return Ok(ControlFlow::Continue(())) };
+            if !filter.matches(&row.record) {
+                return Ok(ControlFlow::Continue(()));
             }
-        }
+            if wants_bodies {
+                row.add(&bodies()?)?;
+            }
+            if let Some(text) = &filter.text {
+                let bodies = [&row.request, &row.response];
+                if !bodies.into_iter().flatten().any(|body| text.is_in(body)) {
+                    return Ok(ControlFlow::Continue(()));
+                }
+            }
+            if !query.bodies {
+                (row.request, row.response) = (None, None);
+            }
+            bytes += stored.record.len() + row.bodies_length();
+            page.records.push(row);
+            Ok(ControlFlow::Continue(()))
+        })?;
         Ok(page)
     }
 
-    /// Id of the last record, or the start of the current file if it is empty.
-    fn last_id(&self) -> Result<u64> {
-        let Some(date) = self.shared.days()?.pop() else { return Ok(0) };
-        let Some(reader) = self.shared.reader(date)? else { return Ok(0) };
-        let last = last_record(&reader.begin_read()?)?;
-        Ok(last.map_or(start_of(date), |(id, _)| id))
-    }
-
-    /// Returns the records that follow another one, oldest first, and the id after which to
-    /// continue. Blocks.
+    /// Returns the records that follow a position, in the order of each chain, and the
+    /// position where to continue. Blocks.
     fn after(
         &self,
-        id: u64,
+        position: &Position,
         max_records: usize,
         max_bytes: usize,
         bodies: bool,
-    ) -> Result<(Vec<export::Exported>, u64)> {
+    ) -> Result<(Vec<export::Exported>, Position)> {
         let mut found = Vec::new();
-        let (mut last, mut bytes) = (id, 0);
-        for date in self.shared.days()? {
-            if date < date_of(id) {
-                continue;
-            }
-            // The files before this one are over: they will not be opened again.
-            last = last.max(start_of(date));
-            let Some(reader) = self.shared.reader(date)? else { continue };
-            let txn = reader.begin_read()?;
-            let contents = txn.open_table(BODIES)?;
-            for entry in txn.open_table(RECORDS)?.range(id.saturating_add(1)..)? {
-                let (id, value) = entry?;
-                let (id, (hash, record)) = (id.value(), value.value());
-                let content = if bodies { contents.get(id)? } else { None };
-                let (request, response) = match &content {
-                    Some(content) => {
-                        let (request, response) = content.value();
-                        (Some(decompress(request)?), Some(decompress(response)?))
+        let mut bytes = 0;
+        let next =
+            self.store.after(position, bodies, max_records, &mut |stored, read_bodies| {
+                let row = match Row::parse(stored) {
+                    Some(mut row) => {
+                        if bodies {
+                            row.add(&read_bodies()?)?;
+                        }
+                        Some(row)
                     }
-                    None => (None, None),
+                    None => None,
                 };
-                let texts = [&request, &response].into_iter().flatten();
-                let size = record.len() + texts.map(String::len).sum::<usize>();
+                let size = stored.record.len() + row.as_ref().map_or(0, Row::bodies_length);
                 if found.len() >= max_records || (!found.is_empty() && bytes + size > max_bytes) {
-                    return Ok((found, last));
+                    return Ok(ControlFlow::Break(()));
                 }
-                (last, bytes) = (id, bytes + size);
-                let Ok(record) = serde_json::from_slice::<Record>(record) else {
-                    warn!("Record {id} of the audit can't be read");
-                    continue;
-                };
-                let time = time_of(id).to_rfc3339_opts(SecondsFormat::Millis, true);
-                let row = Row { id, time, record, request, response };
-                found.push(export::Exported { row, hash: hex(hash) });
-            }
-        }
-        Ok((found, last))
+                bytes += size;
+                let hash = hex(&stored.hash);
+                found.extend(row.map(|row| export::Exported { chain: stored.chain, row, hash }));
+                Ok(ControlFlow::Continue(()))
+            })?;
+        Ok((found, next))
     }
 
-    /// Checks the hash chain of the stored days. Blocks, and reads everything.
+    /// Checks the hash chains of the stored days. Blocks, and reads everything.
     pub fn verify(&self) -> Result<Verification> {
-        let mut result = Verification::default();
-        let mut head: Option<Hash> = None;
-        for date in self.shared.days()? {
-            let Some(reader) = self.shared.reader(date)? else {
-                if head.is_none() {
-                    continue; // Purged in the meantime
-                }
-                result.error = Some(format!("{date}: the file has disappeared"));
-                return Ok(result);
-            };
-            result.first_day.get_or_insert(date);
-            result.last_day = Some(date);
-            let txn = reader.begin_read()?;
-            let previous = previous_hash(&txn)?;
-            // The start of the oldest file can't be checked: the days before it are purged.
-            if head.is_some_and(|head| head != previous) {
-                result.error = Some(format!("{date}: doesn't follow the previous file"));
-                return Ok(result);
-            }
-            let mut hash = previous;
-            let records = txn.open_table(RECORDS)?;
-            let bodies = txn.open_table(BODIES)?;
-            for entry in records.iter()? {
-                let (id, value) = entry?;
-                let (id, (stored, record)) = (id.value(), value.value());
-                let content = bodies.get(id)?;
-                let content = content.as_ref().map_or((&[][..], &[][..]), |c| c.value());
-                hash = chain(&hash, id, record, content);
-                if hash != *stored {
-                    result.error = Some(format!("{date}: record {id} or its predecessor changed"));
-                    return Ok(result);
-                }
-                result.records += 1;
-            }
-            head = Some(hash);
+        self.store.verify()
+    }
+}
+
+impl Row {
+    /// Without the bodies. `None` if it can't be read.
+    fn parse(stored: &StoredRecord) -> Option<Self> {
+        let id = stored.id;
+        let Ok(record) = serde_json::from_slice(stored.record) else {
+            warn!("Record {id} of the audit can't be read");
+            return None;
+        };
+        let time = time_of(id).to_rfc3339_opts(SecondsFormat::Millis, true);
+        Some(Row { id, time, record, request: None, response: None })
+    }
+
+    fn add(&mut self, bodies: &Bodies) -> Result<()> {
+        if *bodies != Bodies::default() {
+            self.request = Some(decompress(&bodies.request)?);
+            self.response = Some(decompress(&bodies.response)?);
         }
-        result.valid = true;
-        result.head = head.as_ref().map(hex);
-        Ok(result)
+        Ok(())
+    }
+
+    fn bodies_length(&self) -> usize {
+        [&self.request, &self.response].into_iter().flatten().map(String::len).sum()
     }
 }
 
@@ -1348,10 +1029,19 @@ fn write_csv(output: &mut String, row: &Row) {
 
 #[cfg(test)]
 mod tests {
+    use super::file::{BODIES, FileAudit, RECORDS, date_of, start_of};
     use super::*;
+    use redb::{Database, ReadableTable};
+    use std::fs;
+    use std::path::Path;
+
+    fn open_with_store(directory: &Path, yaml: &str) -> (Audit, Arc<FileAudit>) {
+        let store = Arc::new(FileAudit::open(directory).unwrap());
+        (Audit::open(&serde_yaml::from_str(yaml).unwrap(), store.clone()).unwrap(), store)
+    }
 
     fn open(directory: &Path, yaml: &str) -> Audit {
-        Audit::open(&serde_yaml::from_str(yaml).unwrap(), directory).unwrap()
+        open_with_store(directory, yaml).0
     }
 
     fn record(user: &str) -> Record {
@@ -1420,14 +1110,15 @@ mod tests {
     #[test]
     fn export_continues_where_it_stopped() {
         let dir = tempfile::tempdir().unwrap();
-        let audit = open(dir.path(), "content: full");
-        let start = audit.last_id().unwrap();
+        let (audit, store) = open_with_store(dir.path(), "content: full");
+        let start = store.hold_export("x").unwrap().unwrap()[&0];
         for user in ["a", "b", "c"] {
             audit.record(with_content(user, "question", "answer"));
         }
         audit.close();
         let after = |id, records, bytes, bodies| {
-            let (found, next) = audit.after(id, records, bytes, bodies).unwrap();
+            let (found, next) = audit.after(&[(0, id)].into(), records, bytes, bodies).unwrap();
+            let next = next[&0];
             let users: Vec<_> = found.iter().map(|e| e.row.record.user.clone().unwrap()).collect();
             (users.concat(), next, found)
         };
@@ -1443,7 +1134,10 @@ mod tests {
         assert_eq!(after(start, 9, 1, false).0, "a");
         // Files that are over are not read again.
         assert_eq!(after(0, 0, 0, false).1, start_of(date_of(start)));
-        assert_eq!(audit.last_id().unwrap(), next);
+        assert_eq!(store.hold_export("y").unwrap().unwrap()[&0], next);
+        assert_eq!(store.hold_export("x").unwrap().unwrap()[&0], start);
+        store.save_export("x", &[(0, next)].into()).unwrap();
+        assert_eq!(store.hold_export("x").unwrap().unwrap()[&0], next);
     }
 
     #[cfg(unix)]
@@ -1452,8 +1146,8 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let directory = dir.path().join("a/audit");
-        let audit = open(&directory, "{}");
-        let file = audit.shared.path(audit.shared.days().unwrap()[0]);
+        let (_audit, store) = open_with_store(&directory, "{}");
+        let file = store.path(store.days().unwrap()[0]);
         let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
         assert_eq!((mode(&directory), mode(&file)), (0o700, 0o600));
     }
@@ -1592,14 +1286,14 @@ mod tests {
     #[test]
     fn expired_days_are_deleted() {
         let dir = tempfile::tempdir().unwrap();
-        let audit = open(dir.path(), "retention_days: 2");
+        let (audit, store) = open_with_store(dir.path(), "retention_days: 2");
         let mut writer = audit.writer.lock().unwrap().take().unwrap();
-        let mut batch = VecDeque::new();
+        let mut batch = Batch::default();
         let mut add = |writer: &mut Writer, day: &str| {
             let (time, record) = (time(&format!("2030-01-{day}T12:00:00Z")), record(day));
             let [request, response] = [String::new(), String::new()];
             let entry = Entry { time, record, request, response, size: 0, written: None };
-            batch.push_back(writer.prepare(entry));
+            writer.prepare(entry, &mut batch);
             writer.write(&mut batch).unwrap();
         };
         for day in ["01", "02", "03"] {
@@ -1617,12 +1311,12 @@ mod tests {
         let head = audit.verify().unwrap().head;
         // Without any request in the meantime, the chain goes on.
         assert_eq!(purge(&mut writer, "2030-02-01"), "");
-        assert_eq!(audit.shared.days().unwrap(), ["2030-02-01".parse().unwrap()]);
+        assert_eq!(store.days().unwrap(), ["2030-02-01".parse().unwrap()]);
         assert_eq!(audit.verify().unwrap().head, head);
 
         // The clock goes back: the order is kept.
         add(&mut writer, "05");
-        assert_eq!(audit.shared.days().unwrap().len(), 1);
+        assert_eq!(store.days().unwrap().len(), 1);
         assert_eq!(users(&search(&audit, "from=2030-02-01")), ["05"]);
         assert!(audit.verify().unwrap().valid);
     }
@@ -1676,17 +1370,13 @@ mod tests {
     #[test]
     fn disk_errors_are_retried() {
         let dir = tempfile::tempdir().unwrap();
-        let audit = open(dir.path(), "{}");
+        let (audit, store) = open_with_store(dir.path(), "{}");
         audit.start();
         // The file of the next day can't be created.
         let blocker = dir.path().join("2100-01-01.redb");
         let errors = WRITE_ERRORS.get();
         audit.enqueue(time("2099-12-31T12:00:00Z"), record("before"), None);
-        let is_open = |date: &str| {
-            let current = audit.shared.current.read().unwrap();
-            current.as_ref().is_some_and(|day| day.date.to_string() == date)
-        };
-        while !is_open("2099-12-31") {
+        while !store.is_open("2099-12-31") {
             std::thread::sleep(Duration::from_millis(5));
         }
         fs::create_dir(&blocker).unwrap();
@@ -1789,7 +1479,7 @@ mod tests {
 
         let start = Instant::now();
         let mut writer = audit.writer.lock().unwrap().take().unwrap();
-        let mut batch = VecDeque::new();
+        let mut batch = Batch::default();
         let day = Duration::from_secs(86_400);
         for i in 0..count {
             let question = format!("Question {i} about the invoice {}. ", i * 7919 % 100_003);
@@ -1808,8 +1498,8 @@ mod tests {
                 size: 0,
                 written: None,
             };
-            batch.push_back(writer.prepare(entry));
-            if batch.len() == BATCH_RECORDS || i == count - 1 {
+            writer.prepare(entry, &mut batch);
+            if batch.records.len() == BATCH_RECORDS || i == count - 1 {
                 writer.write(&mut batch).unwrap();
             }
         }

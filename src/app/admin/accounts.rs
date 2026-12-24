@@ -81,11 +81,12 @@ impl HttpAdminApp {
         };
         match (method.as_str(), path.as_str()) {
             ("GET", "/mcp/accounts") => {
-                let rows = self.own_accounts(accounts, user);
+                let rows = self.own_accounts(accounts, user).await;
                 rows.map_or_else(failed, |rows| json_response(StatusCode::OK, &rows))
             }
             ("GET", "/mcp/accounts/all") => {
-                accounts.list().map_or_else(failed, |rows| json_response(StatusCode::OK, &rows))
+                let rows = accounts.list().await;
+                rows.map_or_else(failed, |rows| json_response(StatusCode::OK, &rows))
             }
             ("POST", "/mcp/accounts") => {
                 let Ok(OwnAccount { server }) = serde_json::from_slice(&body) else {
@@ -111,12 +112,14 @@ impl HttpAdminApp {
 
     /// Accounts that a user can link, and those already linked, even if the user
     /// no longer has access to the server.
-    fn own_accounts(&self, accounts: &Accounts, user: &str) -> Result<Vec<Row>> {
-        let consumer = Consumer::load(&self.db, user.to_owned())?;
+    async fn own_accounts(&self, accounts: &Accounts, user: &str) -> Result<Vec<Row>> {
+        let consumer = Consumer::load(&*self.storage, user.to_owned()).await?;
         let linkable: Vec<_> = self.mcp.linkable(&consumer).collect();
-        let rows = linkable.iter().map(|server| accounts.describe(server, user));
-        let mut rows = rows.collect::<Result<Vec<_>>>()?;
-        let others = accounts.list()?.into_iter();
+        let mut rows = Vec::new();
+        for server in &linkable {
+            rows.push(accounts.describe(server, user).await?);
+        }
+        let others = accounts.list().await?.into_iter();
         rows.extend(others.filter(|r| r.user == user && !linkable.contains(&r.server.as_str())));
         Ok(rows)
     }
@@ -135,7 +138,7 @@ impl HttpAdminApp {
                 "Log in with your identity provider to link an account",
             );
         };
-        let consumer = match Consumer::load(&self.db, user.to_owned()) {
+        let consumer = match Consumer::load(&*self.storage, user.to_owned()).await {
             Ok(consumer) => consumer,
             Err(e) => return failed(e),
         };
@@ -174,7 +177,7 @@ impl HttpAdminApp {
         // Only these words are shown: the answer may have been written by anybody.
         let result = match accounts.finish(server, user, web_session, callback).await {
             Ok(()) => {
-                self.mcp.forget_account(server, user);
+                self.mcp.forget_account(server, user).await;
                 self.audit.record(self.link_record(session, Event::McpLink, server, user, user));
                 "linked"
             }
@@ -198,8 +201,9 @@ impl HttpAdminApp {
     ) -> Response<Vec<u8>> {
         let record = self.link_record(session, Event::McpUnlink, server, owner, user);
         let audit = self.audit.clone();
-        let result = accounts.unlink(server, owner, move || audit.record_all(vec![record])).await;
-        self.mcp.forget_account(server, owner);
+        let result =
+            accounts.unlink(server, owner, Box::new(move || audit.record_all(vec![record]))).await;
+        self.mcp.forget_account(server, owner).await;
         match result {
             Ok(None) => json_error(StatusCode::NOT_FOUND, "No account"),
             Ok(Some(revoked)) => {

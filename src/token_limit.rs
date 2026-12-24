@@ -4,13 +4,12 @@
 //! Tokens and costs used by period, and their quotas.
 use crate::config::{Quota, QuotaPeriod};
 use crate::cost::Amount;
-use crate::db::{MODEL_COST, MODEL_USAGE, USAGE};
-use crate::groups::Consumer;
+use crate::groups::{Consumer, Owner};
 use crate::rate_limit::LimitExceeded;
+use crate::storage::{Storage, Usage, UsageKey, UsageUpdate};
 use crate::streaming::Tally;
 use anyhow::Result;
 use chrono::{DateTime, Utc};
-use redb::{Database, ReadableDatabase, ReadableTable};
 
 struct Period {
     prefix: &'static str,
@@ -51,10 +50,15 @@ pub enum UsageExceeded {
     Cost(LimitExceeded),
 }
 
+fn usage_key(period: &str, (kind, owner): Owner, model: &str) -> UsageKey {
+    let [period, kind, owner, model] = [period, kind, owner, model].map(str::to_owned);
+    UsageKey { period, kind, owner, model }
+}
+
 /// Checks the tokens and the cost of the model already used by the user and
 /// their groups against the `max_tokens` and `max_cost` quotas.
-pub fn check_usage_limits(
-    db: &Database,
+pub async fn check_usage_limits(
+    storage: &dyn Storage,
     consumer: &Consumer,
     model: &str,
     quotas: &[Quota],
@@ -64,82 +68,65 @@ pub fn check_usage_limits(
         return Ok(Ok(()));
     }
 
-    let txn = db.begin_read()?;
-    let (tokens, costs) = (txn.open_table(MODEL_USAGE)?, txn.open_table(MODEL_COST)?);
-    for period in &PERIODS {
-        let bucket = period.bucket(time);
-        for (kind, owner) in consumer.owners() {
-            let key = (bucket.as_str(), kind, owner, model);
-            let used = tokens.get(key)?.map_or(0, |tokens| {
-                let (input, output) = tokens.value();
-                input + output
-            });
-            let spent = costs.get(key)?.map_or(0, |cost| cost.value());
-            let exceeded = |used: u64, limit: u64| {
-                let exceeded = LimitExceeded { limit, reset_seconds: period.seconds };
-                (limit > 0 && used > limit).then_some(exceeded)
-            };
-            for quota in quotas.iter().filter(|q| q.applies_to((kind, owner))) {
-                if let Some(max) = &quota.max_tokens
-                    && let Some(exceeded) = exceeded(used, period.limit(max))
-                {
-                    return Ok(Err(UsageExceeded::Tokens(exceeded)));
-                }
-                if let Some(max) = &quota.max_cost
-                    && let Some(exceeded) = exceeded(spent, period.limit(max).0)
-                {
-                    return Ok(Err(UsageExceeded::Cost(exceeded)));
-                }
+    let counters = PERIODS.iter().flat_map(|period| consumer.owners().map(move |o| (period, o)));
+    let counters: Vec<_> = counters.collect();
+    let keys =
+        counters.iter().map(|(period, owner)| usage_key(&period.bucket(time), *owner, model));
+    let used = storage.usage(keys.collect()).await?;
+    for ((period, owner), used) in counters.into_iter().zip(used) {
+        let exceeded = |used: u64, limit: u64| {
+            let exceeded = LimitExceeded { limit, reset_seconds: period.seconds };
+            (limit > 0 && used > limit).then_some(exceeded)
+        };
+        for quota in quotas.iter().filter(|q| q.applies_to(owner)) {
+            if let Some(max) = &quota.max_tokens
+                && let Some(exceeded) = exceeded(used.input + used.output, period.limit(max))
+            {
+                return Ok(Err(UsageExceeded::Tokens(exceeded)));
+            }
+            if let Some(max) = &quota.max_cost
+                && let Some(exceeded) = exceeded(used.cost, period.limit(max).0)
+            {
+                return Ok(Err(UsageExceeded::Cost(exceeded)));
             }
         }
     }
     Ok(Ok(()))
 }
 
-/// Adds the tokens and the cost of a request to the counters of the user and of
-/// their groups.
-///
-/// Counters are read and written in the same transaction, so concurrent
-/// requests are all accounted for.
-pub fn add_usage(
-    db: &Database,
+/// What a request adds to the counters of the user and of their groups.
+pub fn usage_of(
     consumer: &Consumer,
     model: &str,
     time: DateTime<Utc>,
     tally: &Tally,
     cost: Amount,
-) -> Result<()> {
-    let txn = db.begin_write()?;
-    {
-        let mut totals = txn.open_table(USAGE)?;
-        let mut by_model = txn.open_table(MODEL_USAGE)?;
-        let mut costs = txn.open_table(MODEL_COST)?;
-        for period in &PERIODS {
-            let bucket = period.bucket(time);
-            for (direction, tokens) in [("in", tally.input), ("out", tally.output)] {
-                let key = format!("{bucket}:{}:{direction}", consumer.user);
-                let used = totals.get(key.as_str())?.map_or(0, |v| v.value());
-                totals.insert(key.as_str(), used + tokens)?;
-            }
-            for (kind, owner) in consumer.owners() {
-                let key = (bucket.as_str(), kind, owner, model);
-                let (input, output) = by_model.get(key)?.map_or((0, 0), |v| v.value());
-                by_model.insert(key, (input + tally.input, output + tally.output))?;
-                if cost > Amount(0) {
-                    let spent = costs.get(key)?.map_or(0, |v| v.value());
-                    costs.insert(key, spent.saturating_add(cost.0))?;
-                }
-            }
+) -> UsageUpdate {
+    let mut update = UsageUpdate::default();
+    let usage = Usage { input: tally.input, output: tally.output, cost: cost.0 };
+    for period in &PERIODS {
+        let bucket = period.bucket(time);
+        for (direction, tokens) in [("in", tally.input), ("out", tally.output)] {
+            update.totals.insert(format!("{bucket}:{}:{direction}", consumer.user), tokens);
+        }
+        for owner in consumer.owners() {
+            update.by_model.insert(usage_key(&bucket, owner, model), usage);
         }
     }
-    txn.commit()?;
-    Ok(())
+    update
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage::FileStorage;
     use chrono::TimeZone;
+
+    fn storage() -> (tempfile::TempDir, FileStorage) {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = FileStorage::open(&dir.path().join("test.redb")).unwrap();
+        (dir, storage)
+    }
 
     fn consumer(user: &str, groups: &[&str]) -> Consumer {
         let groups = groups.iter().map(|g| g.to_string()).collect();
@@ -155,16 +142,14 @@ mod tests {
         Tally { input, output, ..Default::default() }
     }
 
-    #[test]
-    fn total_keys_match_existing_databases() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = crate::db::open(&dir.path().join("test.redb")).unwrap();
+    #[tokio::test]
+    async fn total_keys_match_existing_databases() {
+        let (_dir, storage) = storage();
         let time = Utc.with_ymd_and_hms(2026, 12, 22, 10, 23, 36).unwrap();
-        add_usage(&db, &consumer("alice", &["it"]), "gemma2:2b", time, &tokens(1, 2), Amount(0))
-            .unwrap();
-
-        let table = db.begin_read().unwrap().open_table(USAGE).unwrap();
-        let keys: Vec<_> = table.iter().unwrap().map(|e| e.unwrap().0.value().to_owned()).collect();
+        let alice = consumer("alice", &["it"]);
+        let update = usage_of(&alice, "gemma2:2b", time, &tokens(1, 2), Amount(0));
+        storage.add_usage(update).await.unwrap();
+        let keys: Vec<_> = storage.list_usage("").await.unwrap().totals.into_keys().collect();
         assert_eq!(
             keys,
             [
@@ -182,65 +167,63 @@ mod tests {
         );
     }
 
-    #[test]
-    fn usage_is_accumulated_and_limited() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = crate::db::open(&dir.path().join("test.redb")).unwrap();
+    #[tokio::test]
+    async fn usage_is_accumulated_and_limited() {
+        let (_dir, storage) = storage();
         let time = Utc.with_ymd_and_hms(2026, 12, 22, 10, 23, 36).unwrap();
         let (alice, bob) = (consumer("alice", &["it"]), consumer("bob", &["it", "hr"]));
         let quotas = quota(None, QuotaPeriod { hour: 10, ..Default::default() });
-        let check = |consumer: &Consumer, model: &str, quotas: &[Quota], time| {
-            check_usage_limits(&db, consumer, model, quotas, time).unwrap()
+        let check = async |consumer: &Consumer, model: &str, quotas: &[Quota], time| {
+            check_usage_limits(&storage, consumer, model, quotas, time).await.unwrap()
         };
 
-        std::thread::scope(|s| {
-            for _ in 0..5 {
-                s.spawn(|| add_usage(&db, &alice, "m", time, &tokens(1, 1), Amount(0)).unwrap());
-            }
-        });
-        assert_eq!(check(&alice, "m", &quotas, time), Ok(()));
+        let add = |tally| storage.add_usage(usage_of(&alice, "m", time, &tally, Amount(0)));
+        let added = [(); 5].map(|()| add(tokens(1, 1)));
+        futures_util::future::join_all(added).await.into_iter().for_each(Result::unwrap);
+        assert_eq!(check(&alice, "m", &quotas, time).await, Ok(()));
 
-        add_usage(&db, &alice, "m", time, &tokens(1, 0), Amount(0)).unwrap();
+        add(tokens(1, 0)).await.unwrap();
         let exceeded =
             || Err(UsageExceeded::Tokens(LimitExceeded { limit: 10, reset_seconds: 3600 }));
-        assert_eq!(check(&alice, "m", &quotas, time), exceeded());
-        assert_eq!(check(&alice, "other", &quotas, time), Ok(()));
-        assert_eq!(check(&bob, "m", &quotas, time), Ok(()));
-        assert_eq!(check(&alice, "m", &quotas, time + chrono::Duration::hours(1)), Ok(()));
+        assert_eq!(check(&alice, "m", &quotas, time).await, exceeded());
+        assert_eq!(check(&alice, "other", &quotas, time).await, Ok(()));
+        assert_eq!(check(&bob, "m", &quotas, time).await, Ok(()));
+        assert_eq!(check(&alice, "m", &quotas, time + chrono::Duration::hours(1)).await, Ok(()));
 
         // Shared by the members of the group
         let shared = quota(Some("it"), QuotaPeriod { hour: 10, ..Default::default() });
-        assert_eq!(check(&bob, "m", &shared, time), exceeded());
-        assert_eq!(check(&bob, "other", &shared, time), Ok(()));
-        assert_eq!(check(&consumer("eve", &["hr"]), "m", &shared, time), Ok(()));
+        assert_eq!(check(&bob, "m", &shared, time).await, exceeded());
+        assert_eq!(check(&bob, "other", &shared, time).await, Ok(()));
+        assert_eq!(check(&consumer("eve", &["hr"]), "m", &shared, time).await, Ok(()));
         // A user named like a group is not limited by it
-        assert_eq!(check(&consumer("it", &[]), "m", &shared, time), Ok(()));
+        assert_eq!(check(&consumer("it", &[]), "m", &shared, time).await, Ok(()));
     }
 
-    #[test]
-    fn costs_are_accumulated_and_limited() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = crate::db::open(&dir.path().join("test.redb")).unwrap();
+    #[tokio::test]
+    async fn costs_are_accumulated_and_limited() {
+        let (_dir, storage) = storage();
         let time = Utc.with_ymd_and_hms(2026, 12, 22, 10, 23, 36).unwrap();
         let (alice, bob) = (consumer("alice", &["it"]), consumer("bob", &["it"]));
         let quotas: Vec<Quota> = serde_yaml::from_str(
             "[{max_cost: {day: 0.5}}, {group: it, max_cost: {month: 0.6}}, {max_tokens: {day: 9}}]",
         )
         .unwrap();
-        let check =
-            |consumer, model| check_usage_limits(&db, consumer, model, &quotas, time).unwrap();
-        let spend = |consumer, nanos| {
-            add_usage(&db, consumer, "m", time, &tokens(1, 1), Amount(nanos)).unwrap();
+        let check = async |consumer: &Consumer, model: &str| {
+            check_usage_limits(&storage, consumer, model, &quotas, time).await.unwrap()
+        };
+        let spend = async |consumer: &Consumer, nanos| {
+            let update = usage_of(consumer, "m", time, &tokens(1, 1), Amount(nanos));
+            storage.add_usage(update).await.unwrap();
         };
         let exceeded =
             |limit, reset_seconds| Err(UsageExceeded::Cost(LimitExceeded { limit, reset_seconds }));
-        spend(&alice, 500_000_000);
-        assert_eq!(check(&alice, "m"), Ok(()));
-        spend(&alice, 1);
-        assert_eq!(check(&alice, "m"), exceeded(500_000_000, 86_400));
-        assert_eq!(check(&alice, "other"), Ok(()));
-        assert_eq!(check(&bob, "m"), Ok(()));
-        spend(&bob, 100_000_000);
-        assert_eq!(check(&bob, "m"), exceeded(600_000_000, 2_592_000));
+        spend(&alice, 500_000_000).await;
+        assert_eq!(check(&alice, "m").await, Ok(()));
+        spend(&alice, 1).await;
+        assert_eq!(check(&alice, "m").await, exceeded(500_000_000, 86_400));
+        assert_eq!(check(&alice, "other").await, Ok(()));
+        assert_eq!(check(&bob, "m").await, Ok(()));
+        spend(&bob, 100_000_000).await;
+        assert_eq!(check(&bob, "m").await, exceeded(600_000_000, 2_592_000));
     }
 }

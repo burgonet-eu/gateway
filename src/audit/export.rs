@@ -3,10 +3,11 @@
 
 //! Sends the records of the audit to other systems, as they are written.
 //!
-//! They are read from the disk, and the last one received by each system is kept in a
-//! file: nothing is missing after an outage or a restart, but some can be sent twice.
+//! They are read from the storage, that also keeps the last one received by each system:
+//! nothing is missing after an outage or a restart, but some can be sent twice.
 use super::{Audit, Event, Row, time_of};
 use crate::credentials::{self, Authorization, ExtensionConf, Extensions};
+use crate::storage::Position;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use async_trait::async_trait;
 use http::{HeaderMap, HeaderName, HeaderValue, header};
@@ -17,7 +18,6 @@ use prometheus::{GaugeVec, IntCounterVec, register_gauge_vec, register_int_count
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 use url::Url;
@@ -25,6 +25,8 @@ use uuid::Uuid;
 
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_DELAY: Duration = Duration::from_secs(60);
+/// The storage has to know that the export goes on.
+const HOLD_INTERVAL: Duration = Duration::from_secs(10);
 const TIMEOUT: Duration = Duration::from_secs(30);
 /// Of the records in the audit: they are longer once written for the other system.
 const BATCH_BYTES: usize = 512 * 1024;
@@ -94,6 +96,13 @@ pub struct Exported {
     #[serde(flatten)]
     pub row: Row,
     pub hash: String,
+    /// Records of the same chain follow each other.
+    #[serde(skip_serializing_if = "is_first_chain")]
+    pub chain: u32,
+}
+
+fn is_first_chain(chain: &u32) -> bool {
+    *chain == 0
 }
 
 pub struct Exporter {
@@ -102,8 +111,6 @@ pub struct Exporter {
     headers: HeaderMap,
     authorization: Option<Authorization>,
     audit: Arc<Audit>,
-    /// Contains the id of the last record received.
-    file: PathBuf,
 }
 
 impl Exporter {
@@ -127,53 +134,49 @@ impl Exporter {
             None => None,
         };
         let url = Url::parse(&conf.url).context("invalid url")?;
-        let file = audit.shared.directory.join(format!("export-{}", conf.name));
-        let exporter = Self { conf: conf.clone(), url, headers, authorization, audit, file };
-        // Kept now: the records of the first outage must be sent too.
-        if !exporter.file.exists() {
-            exporter.save(exporter.audit.last_id()?)?;
-        }
-        exporter.load()?;
+        // Now: the records of the first outage must be sent too.
+        audit.store.hold_export(&conf.name)?;
+        let exporter = Self { conf: conf.clone(), url, headers, authorization, audit };
         SENT.with_label_values(&[&conf.name]);
         ERRORS.with_label_values(&[&conf.name]);
         DELAY.with_label_values(&[&conf.name]);
         Ok(exporter)
     }
 
-    fn load(&self) -> Result<u64> {
-        let read = || Ok::<_, anyhow::Error>(std::fs::read_to_string(&self.file)?.trim().parse()?);
-        read().with_context(|| format!("Unable to read {}", self.file.display()))
-    }
-
-    fn save(&self, id: u64) -> Result<()> {
-        let new = self.file.with_extension("new");
-        std::fs::write(&new, id.to_string())
-            .and_then(|()| std::fs::rename(&new, &self.file))
-            .with_context(|| format!("Unable to write {}", self.file.display()))
-    }
-
-    /// Sends the next records, and returns the id after which to continue.
-    async fn send_next(
+    /// Runs something that waits for the storage.
+    async fn with_audit<T: Send + 'static>(
         &self,
-        http: &reqwest::Client,
-        position: u64,
-        waiting_since: &mut Option<u64>,
-    ) -> Result<(u64, bool)> {
-        let (audit, bodies) = (self.audit.clone(), self.conf.bodies);
-        let read = move || audit.after(position, BATCH_RECORDS, BATCH_BYTES, bodies);
-        let (mut records, mut next) = tokio::task::spawn_blocking(read).await??;
-        *waiting_since = records.first().map(|record| record.row.id);
-        if records.is_empty() {
-            return Ok((next, false));
+        task: impl FnOnce(&Audit, &str) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let (audit, name) = (self.audit.clone(), self.conf.name.clone());
+        tokio::task::spawn_blocking(move || task(&audit, &name)).await?
+    }
+
+    /// Sends the next records, if there are some and if no other instance does it.
+    async fn send_next(&self, http: &reqwest::Client, oldest: &mut Option<u64>) -> Result<bool> {
+        let bodies = self.conf.bodies;
+        let next = self.with_audit(move |audit, name| {
+            let Some(position) = audit.store.hold_export(name)? else { return Ok(None) };
+            let (records, next) = audit.after(&position, BATCH_RECORDS, BATCH_BYTES, bodies)?;
+            Ok(Some((position, records, next)))
+        });
+        let Some((position, mut records, mut next)) = next.await? else {
+            *oldest = None;
+            return Ok(false);
+        };
+        *oldest = records.iter().map(|record| record.row.id).min();
+        if !records.is_empty() {
+            let body = fitting_body(self.conf.format, &mut records, &position, &mut next)?;
+            if let Some(body) = body {
+                self.post(http, body).await?;
+            }
         }
-        let body = fitting_body(self.conf.format, &mut records, &mut next)?;
-        if let Some(body) = body {
-            self.post(http, body).await?;
+        if next != position {
+            self.with_audit(move |audit, name| audit.store.save_export(name, &next)).await?;
         }
-        self.save(next)?;
-        *waiting_since = None;
+        *oldest = None;
         SENT.with_label_values(&[&self.conf.name]).inc_by(records.len() as u64);
-        Ok((next, true))
+        Ok(!records.is_empty())
     }
 
     async fn post(&self, http: &reqwest::Client, body: Vec<u8>) -> Result<()> {
@@ -226,18 +229,16 @@ impl Exporter {
             .user_agent(concat!("burgonet-gw/", env!("CARGO_PKG_VERSION")))
             .build()?;
         let name = &self.conf.name;
-        let mut position = self.load()?;
         let mut retry = POLL_INTERVAL;
-        let mut waiting_since = None;
+        let mut oldest = None;
         loop {
             let mut pause = POLL_INTERVAL;
-            match self.send_next(&http, position, &mut waiting_since).await {
-                Ok((next, has_sent)) => {
+            match self.send_next(&http, &mut oldest).await {
+                Ok(has_sent) => {
                     if retry > POLL_INTERVAL {
                         info!("Export {name} of the audit: working again");
                     }
                     retry = POLL_INTERVAL;
-                    position = next;
                     if has_sent {
                         pause = Duration::ZERO;
                     }
@@ -249,9 +250,15 @@ impl Exporter {
                     error!("Export {name} of the audit, tried again in {retry:?}: {e:#}");
                 }
             }
-            let age = waiting_since
+            let age = oldest
                 .map_or(0.0, |id| (chrono::Utc::now() - time_of(id)).as_seconds_f64().max(0.0));
             DELAY.with_label_values(&[name]).set(age);
+            while pause > HOLD_INTERVAL {
+                tokio::time::sleep(HOLD_INTERVAL).await;
+                pause -= HOLD_INTERVAL;
+                // If it fails, so will the next export.
+                let _ = self.with_audit(|audit, name| audit.store.hold_export(name)).await;
+            }
             tokio::time::sleep(pause).await;
         }
     }
@@ -269,6 +276,11 @@ impl BackgroundService for Exporter {
             }
             _ = shutdown.changed() => {}
         }
+        let released = self.with_audit(|audit, name| {
+            audit.store.release_export(name);
+            Ok(())
+        });
+        let _ = released.await;
     }
 }
 
@@ -407,11 +419,12 @@ fn otlp_span(exported: &Exported) -> Result<Option<Value>> {
 }
 
 /// Leaves out the last records, for the next request, until the body is small enough.
-/// `next` is then the last one that it contains.
+/// `next` is then the position after those that it contains.
 fn fitting_body(
     format: ExportFormat,
     records: &mut Vec<Exported>,
-    next: &mut u64,
+    position: &Position,
+    next: &mut Position,
 ) -> Result<Option<Vec<u8>>> {
     loop {
         let body = body(format, records)?.map(|body| serde_json::to_vec(&body)).transpose()?;
@@ -420,7 +433,8 @@ fn fitting_body(
             return Ok(body);
         }
         records.truncate(records.len() / 2);
-        *next = records.last().map_or(*next, |record| record.row.id);
+        *next = position.clone();
+        next.extend(records.iter().map(|record| (record.chain, record.row.id)));
     }
 }
 
@@ -467,7 +481,7 @@ mod tests {
             request: None,
             response: None,
         };
-        Exported { row, hash: "abc".to_owned() }
+        Exported { chain: 0, row, hash: "abc".to_owned() }
     }
 
     #[test]
@@ -499,9 +513,12 @@ mod tests {
             (1..=count).map(record).collect::<Vec<_>>()
         };
         let fit = |format, count, size| {
-            let (mut records, mut next) = (records(count, size), 1000);
-            let body = fitting_body(format, &mut records, &mut next).unwrap().unwrap();
-            (records.len(), next, body.len() <= BODY_BYTES)
+            let mut records = records(count, size);
+            let position = [(0, 0), (1, 7)].into();
+            let mut next = [(0, 1000), (1, 7)].into();
+            let body = fitting_body(format, &mut records, &position, &mut next).unwrap().unwrap();
+            assert_eq!(next[&1], 7);
+            (records.len(), next[&0], body.len() <= BODY_BYTES)
         };
         assert_eq!(fit(ExportFormat::Json, 8, 1000), (8, 1000, true));
         assert_eq!(fit(ExportFormat::Json, 8, 100_000), (4, 4, true));

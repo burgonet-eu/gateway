@@ -9,8 +9,9 @@ use crate::app::mcp::Mcp;
 use crate::audit::{Audit, Event, Query, Record};
 use crate::auth::{Access, AdminAuth, Caller, protect};
 use crate::cost::Amount;
-use crate::db::{GROUPS, MODEL_COST, MODEL_USAGE, TOKENS, USAGE};
 use crate::mcp::definitions::{self, Choice};
+use crate::storage::Storage;
+use crate::tokens::TokenInfo;
 use crate::{groups, tokens};
 use anyhow::Result;
 use async_trait::async_trait;
@@ -21,9 +22,8 @@ use pingora::apps::{HttpPersistentSettings, HttpServerApp, ReusedHttpStream};
 use pingora::protocols::http::ServerSession;
 use pingora::server::ShutdownWatch;
 use prometheus::{IntCounter, register_int_counter};
-use redb::{Database, ReadableDatabase, ReadableTable};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::ControlFlow;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
@@ -39,7 +39,7 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(60);
 const EXPORT_PAGE: usize = 5_000;
 
 pub struct HttpAdminApp {
-    pub db: Arc<Database>,
+    pub storage: Arc<dyn Storage>,
     pub auth: AdminAuth,
     pub currency: String,
     pub audit: Arc<Audit>,
@@ -152,7 +152,7 @@ impl HttpServerApp for HttpAdminApp {
                     (self.review_definitions(&mut session, &caller).await, None)
                 }
                 "/mcp/catalogue" if session.req_header().method == Method::GET => {
-                    (self.show_catalogue(&caller), None)
+                    (self.show_catalogue(&caller).await, None)
                 }
                 path if accounts::is_endpoint(path) => {
                     (self.serve_accounts(&mut session, &caller).await, None)
@@ -318,16 +318,14 @@ impl HttpAdminApp {
             ..Default::default()
         };
         let records = definitions.iter().map(record).collect();
-        let (db, audit, admin) = (self.db.clone(), self.audit.clone(), admin.clone());
-        let result = blocking(move || {
-            let record = || audit.record_all(records);
-            if is_approval {
-                definitions::approve(&db, &definitions, &admin, record)
-            } else {
-                definitions::remove(&db, &definitions, record).map(|()| true)
-            }
-        });
-        match result.await {
+        let audit = self.audit.clone();
+        let record = Box::new(move || audit.record_all(records));
+        let result = if is_approval {
+            definitions::approve(&*self.storage, &definitions, &admin, record).await
+        } else {
+            definitions::remove(&*self.storage, &definitions, record).await
+        };
+        match result {
             Ok(true) => ok(),
             Ok(false) => json_error(
                 StatusCode::CONFLICT,
@@ -363,32 +361,32 @@ impl HttpAdminApp {
         let path = session.req_header().uri.path().to_owned();
 
         let result = match (method.as_str(), path.as_str()) {
-            ("GET", "/tokens") => self.list_tokens(access),
+            ("GET", "/tokens") => self.list_tokens(access).await,
             ("POST", "/tokens") => match read_body(session).await {
-                Ok(body) => self.create_tokens(&body, access),
+                Ok(body) => self.create_tokens(&body, access).await,
                 Err(response) => return response,
             },
             ("DELETE", "/tokens") => match read_body(session).await {
-                Ok(body) => self.delete_tokens(&body, access),
+                Ok(body) => self.delete_tokens(&body, access).await,
                 Err(response) => return response,
             },
-            ("GET", "/groups") => self.list_groups(),
-            ("GET", "/mcp/definitions") => {
-                definitions::list(&self.db).map(|rows| json_response(StatusCode::OK, &rows))
-            }
+            ("GET", "/groups") => self.list_groups().await,
+            ("GET", "/mcp/definitions") => definitions::list(&*self.storage)
+                .await
+                .map(|rows| json_response(StatusCode::OK, &rows)),
             ("POST", "/groups") => match read_body(session).await {
-                Ok(body) => self.set_groups(&body),
+                Ok(body) => self.set_groups(&body).await,
                 Err(response) => return response,
             },
             ("DELETE", "/groups") => match read_body(session).await {
-                Ok(body) => self.delete_groups(&body),
+                Ok(body) => self.delete_groups(&body).await,
                 Err(response) => return response,
             },
             ("GET", path) => {
                 if let Some(prefix) = path.strip_suffix("/models").and_then(usage_prefix) {
-                    self.list_model_usage(prefix, access)
+                    self.list_model_usage(prefix, access).await
                 } else if let Some(prefix) = usage_prefix(path) {
-                    self.list_usage(prefix, access)
+                    self.list_usage(prefix, access).await
                 } else {
                     let name = if path == "/" { "index.html" } else { &path[1..] };
                     Ok(static_asset(name)
@@ -404,13 +402,13 @@ impl HttpAdminApp {
         })
     }
 
-    fn list_tokens(&self, access: &Access) -> Result<Response<Vec<u8>>> {
-        let mut tokens = tokens::list(&self.db)?;
+    async fn list_tokens(&self, access: &Access) -> Result<Response<Vec<u8>>> {
+        let mut tokens = tokens::list(&*self.storage).await?;
         tokens.retain(|token| access.allows_user(&token.user));
         Ok(json_response(StatusCode::OK, &tokens))
     }
 
-    fn create_tokens(&self, body: &[u8], access: &Access) -> Result<Response<Vec<u8>>> {
+    async fn create_tokens(&self, body: &[u8], access: &Access) -> Result<Response<Vec<u8>>> {
         let Ok(NewTokens { tokens, expires_at }) = serde_json::from_slice(body) else {
             return Ok(bad_request("Invalid JSON"));
         };
@@ -431,22 +429,15 @@ impl HttpAdminApp {
             Some(Err(_)) => return Ok(bad_request("expires_at is not a valid RFC 3339 date")),
         };
 
-        let mut created = Vec::new();
-        let txn = self.db.begin_write()?;
-        {
-            let mut table = txn.open_table(TOKENS)?;
-            for (token, user) in &tokens {
-                // Inserting an existing token would take it from its user.
-                let owned = table
-                    .get(&tokens::hash(token))?
-                    .is_none_or(|record| access.allows_user(record.value().2));
-                if !owned {
-                    return Ok(json_error(StatusCode::FORBIDDEN, "Token can't be used"));
-                }
-                created.push(tokens::insert(&mut table, token, user, Some(now), expires)?);
-            }
+        let tokens =
+            tokens.iter().map(|(token, user)| tokens::new(token, user, Some(now), expires));
+        let tokens: Vec<_> = tokens.collect();
+        let created: Vec<TokenInfo> =
+            tokens.iter().map(|(_, token)| token.clone().into()).collect();
+        // Inserting an existing token would take it from its user.
+        if !self.storage.insert_tokens(tokens, access.owner()).await? {
+            return Ok(json_error(StatusCode::FORBIDDEN, "Token can't be used"));
         }
-        txn.commit()?;
         for token in &created {
             info!("Token {} created for user {}", token.id, token.user);
         }
@@ -454,7 +445,7 @@ impl HttpAdminApp {
         Ok(json_response(StatusCode::OK, &body))
     }
 
-    fn delete_tokens(&self, body: &[u8], access: &Access) -> Result<Response<Vec<u8>>> {
+    async fn delete_tokens(&self, body: &[u8], access: &Access) -> Result<Response<Vec<u8>>> {
         let deleted = match serde_json::from_slice(body) {
             Ok(DeletedTokens { ids: None, tokens: None }) | Err(_) => {
                 return Ok(bad_request("Invalid JSON"));
@@ -463,38 +454,20 @@ impl HttpAdminApp {
         };
         let ids = deleted.ids.unwrap_or_default();
 
-        let txn = self.db.begin_write()?;
-        {
-            let mut table = txn.open_table(TOKENS)?;
-            for token in deleted.tokens.unwrap_or_default() {
-                let hash = tokens::hash(&token);
-                let owned =
-                    table.get(&hash)?.is_some_and(|record| access.allows_user(record.value().2));
-                if owned && let Some(record) = table.remove(&hash)? {
-                    let (id, _, user, ..) = record.value();
-                    info!("Token {id} of user {user} removed");
-                }
-            }
-            if !ids.is_empty() {
-                table.retain(|_, (id, _, user, ..)| {
-                    let removed = ids.contains(id) && access.allows_user(user);
-                    if removed {
-                        info!("Token {id} of user {user} removed");
-                    }
-                    !removed
-                })?;
-            }
+        let hashes = deleted.tokens.unwrap_or_default();
+        let hashes = hashes.iter().map(|token| tokens::hash(token)).collect();
+        for token in self.storage.delete_tokens(ids, hashes, access.owner()).await? {
+            info!("Token {} of user {} removed", token.id, token.user);
         }
-        txn.commit()?;
         Ok(ok())
     }
 
-    fn list_groups(&self) -> Result<Response<Vec<u8>>> {
-        Ok(json_response(StatusCode::OK, &groups::list(&self.db)?))
+    async fn list_groups(&self) -> Result<Response<Vec<u8>>> {
+        Ok(json_response(StatusCode::OK, &groups::list(&*self.storage).await?))
     }
 
     /// Replaces the groups of the given users.
-    fn set_groups(&self, body: &[u8]) -> Result<Response<Vec<u8>>> {
+    async fn set_groups(&self, body: &[u8]) -> Result<Response<Vec<u8>>> {
         let Ok(NewGroups { groups }) = serde_json::from_slice(body) else {
             return Ok(bad_request("Invalid JSON"));
         };
@@ -507,58 +480,45 @@ impl HttpAdminApp {
             return Ok(bad_request("Groups must be non-empty names without comma"));
         }
 
-        let txn = self.db.begin_write()?;
-        {
-            let mut table = txn.open_table(GROUPS)?;
-            for (user, groups) in &groups {
+        let groups: BTreeMap<_, _> = groups
+            .into_iter()
+            .map(|(user, groups)| {
                 let groups: Vec<_> = groups.iter().map(|group| group.trim()).collect();
-                let groups = groups.join(", ");
-                table.insert(user.as_str(), groups.as_str())?;
-                info!("Groups of user {user} set to {groups}");
-            }
+                (user, groups.join(", "))
+            })
+            .collect();
+        self.storage.set_groups(groups.clone()).await?;
+        for (user, groups) in groups {
+            info!("Groups of user {user} set to {groups}");
         }
-        txn.commit()?;
         Ok(ok())
     }
 
-    fn delete_groups(&self, body: &[u8]) -> Result<Response<Vec<u8>>> {
+    async fn delete_groups(&self, body: &[u8]) -> Result<Response<Vec<u8>>> {
         let Ok(DeletedGroups { users }) = serde_json::from_slice(body) else {
             return Ok(bad_request("Invalid JSON"));
         };
-        let txn = self.db.begin_write()?;
-        {
-            let mut table = txn.open_table(GROUPS)?;
-            for user in &users {
-                if table.remove(user.as_str())?.is_some() {
-                    info!("User {user} removed from all groups");
-                }
-            }
+        for user in self.storage.delete_groups(users).await? {
+            info!("User {user} removed from all groups");
         }
-        txn.commit()?;
         Ok(ok())
     }
 
-    fn list_model_usage(&self, prefix: &str, access: &Access) -> Result<Response<Vec<u8>>> {
-        let txn = self.db.begin_read()?;
-        let (table, costs) = (txn.open_table(MODEL_USAGE)?, txn.open_table(MODEL_COST)?);
+    async fn list_model_usage(&self, prefix: &str, access: &Access) -> Result<Response<Vec<u8>>> {
         let mut usage = Vec::new();
-        for entry in table.iter()? {
-            let (key, tokens) = entry?;
-            let (bucket, kind, name, model) = key.value();
-            if let Some((period, time)) = bucket.split_once(':')
-                && bucket.starts_with(prefix)
-                && access.allows_counter(kind, name)
+        for (key, used) in self.storage.list_usage(prefix).await?.by_model {
+            if let Some((period, time)) = key.period.split_once(':')
+                && access.allows_counter(&key.kind, &key.owner)
             {
-                let (input_tokens, output_tokens) = tokens.value();
                 usage.push(ModelUsage {
                     period: period.to_owned(),
                     time: time.to_owned(),
-                    kind: kind.to_owned(),
-                    name: name.to_owned(),
-                    model: model.to_owned(),
-                    input_tokens,
-                    output_tokens,
-                    cost: Amount(costs.get(key.value())?.map_or(0, |cost| cost.value())),
+                    kind: key.kind,
+                    name: key.owner,
+                    model: key.model,
+                    input_tokens: used.input,
+                    output_tokens: used.output,
+                    cost: Amount(used.cost),
                     currency: self.currency.clone(),
                 });
             }
@@ -566,15 +526,10 @@ impl HttpAdminApp {
         Ok(json_response(StatusCode::OK, &usage))
     }
 
-    fn list_usage(&self, prefix: &str, access: &Access) -> Result<Response<Vec<u8>>> {
-        let table = self.db.begin_read()?.open_table(USAGE)?;
-        let mut usage = Vec::new();
-        for entry in table.iter()? {
-            let (key, tokens) = entry?;
-            if key.value().starts_with(prefix) && access.allows_usage(key.value()) {
-                usage.push(HashMap::from([(key.value().to_owned(), tokens.value())]));
-            }
-        }
+    async fn list_usage(&self, prefix: &str, access: &Access) -> Result<Response<Vec<u8>>> {
+        let totals = self.storage.list_usage(prefix).await?.totals.into_iter();
+        let totals = totals.filter(|(key, _)| access.allows_usage(key));
+        let usage: Vec<_> = totals.map(|total| HashMap::from([total])).collect();
         Ok(json_response(StatusCode::OK, &usage))
     }
 }

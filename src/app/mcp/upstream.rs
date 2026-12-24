@@ -332,25 +332,39 @@ impl BurgonetGateway {
         let tool = found.ok_or_else(|| {
             refuse(audit::Refusal::Access, "not offered by the server, or invalid")
         })?;
-        if !self.is_approved(exchange.server, name, &tool)? {
+        if self.are_approved(exchange.server, &[(name, &tool)]).await? != [true] {
             return Err(refuse(audit::Refusal::Approval, "definition not approved"));
         }
         Ok(tool)
     }
 
     /// Read again at each call: an admin may have removed the approval.
-    pub(super) fn is_approved(
+    pub(super) async fn are_approved(
         &self,
         server: &McpServer,
-        name: &str,
-        tool: &Tool,
-    ) -> Result<bool, Rejection> {
+        tools: &[(&str, &Tool)],
+    ) -> Result<Vec<bool>, Rejection> {
         // Without the choice of an admin, the last definition recorded may be the
         // one offered to another user.
-        if tool.approval == Approval::Automatic && server.accounts().is_some() {
-            return Ok(true);
-        }
-        Ok(definitions::is_approved(&self.db, &server.conf.name, name, &tool.fingerprint)?)
+        let is_free =
+            |tool: &Tool| tool.approval == Approval::Automatic && server.accounts().is_some();
+        let checked: Vec<_> = tools
+            .iter()
+            .filter(|(_, tool)| !is_free(tool))
+            .map(|(name, tool)| (*name, tool.fingerprint.as_str()))
+            .collect();
+        let approved = match checked.is_empty() {
+            true => Vec::new(),
+            false => {
+                let storage = &*self.backend.storage;
+                definitions::are_approved(storage, &server.conf.name, &checked).await?
+            }
+        };
+        let mut approved = approved.into_iter();
+        let is_approved = |(_, tool): &(&str, &Tool)| {
+            is_free(tool) || approved.next().is_some_and(|is_approved| is_approved)
+        };
+        Ok(tools.iter().map(is_approved).collect())
     }
 
     /// Sends a request of the gateway itself. Returns its id with the response.
@@ -408,20 +422,16 @@ impl BurgonetGateway {
         part: Part,
         definitions: Vec<(String, Value)>,
     ) -> Result<Vec<(String, Value, Review)>, Rejection> {
-        let (db, name) = (self.db.clone(), server.conf.name.clone());
         let suspicious: Vec<_> =
             definitions.iter().map(|(_, definition)| inspect(definition)).collect();
-        let approvals: Vec<_> =
-            suspicious.iter().map(|found| server.approval_of(found.is_some())).collect();
-        // May wait for the disk.
-        let reviewed = tokio::task::spawn_blocking(move || {
-            let items = definitions.iter().zip(approvals);
-            let items: Vec<_> = items.map(|((n, item), a)| (n.as_str(), item, a)).collect();
-            let reviews = definitions::review(&db, &name, part, &items)?;
-            let items = definitions.into_iter().zip(reviews);
-            Ok::<_, anyhow::Error>(items.map(|((n, d), review)| (n, d, review)).collect::<Vec<_>>())
-        });
-        let reviewed = reviewed.await.map_err(anyhow::Error::from)??;
+        let items = definitions.iter().zip(&suspicious);
+        let items: Vec<_> = items
+            .map(|((name, item), found)| (name.as_str(), item, server.approval_of(found.is_some())))
+            .collect();
+        let storage = &*self.backend.storage;
+        let reviews = definitions::review(storage, &server.conf.name, part, &items).await?;
+        let reviewed = definitions.into_iter().zip(reviews);
+        let reviewed: Vec<_> = reviewed.map(|((n, d), review)| (n, d, review)).collect();
         for ((name, _, Review { news, .. }), suspicious) in reviewed.iter().zip(suspicious) {
             let Some(mut news) = news.clone() else { continue };
             if let Some(what) = suspicious {

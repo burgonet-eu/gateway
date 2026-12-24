@@ -13,19 +13,19 @@ mod session;
 pub use access_token::{AccessTokens, ApiAuthConf, ApiTokens, McpAuthConf, TokenError};
 pub use config::{AdminAuthConf, OidcConf, Secret, TrustedProxy, is_loopback, is_trusted_peer};
 pub use directory::{Directory, GroupLookup};
-pub use policy::{Access, Identity, ProviderGroups};
+pub use policy::{Access, Identity};
 pub use session::{Store, random_id};
 
 use crate::app::http_util::{is_asset, json_error, json_response, read_body, response};
 use crate::groups;
 use crate::mcp::accounts::{CALLBACK_PATH, CLIENT_PATH};
+use crate::storage::{Backend, Storage};
 use anyhow::{Context, Result, bail};
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Response, StatusCode, header};
 use log::{error, info, warn};
 use oidc::{Callback, LoginError, Oidc};
 use pingora::protocols::http::ServerSession;
 use policy::{Role, authorize, is_page};
-use redb::Database;
 use serde::Deserialize;
 use serde_json::json;
 use session::Session;
@@ -52,7 +52,7 @@ pub struct AdminAuth {
     /// The browser of the users reaches the service with https.
     https: bool,
     sessions: Store<Session>,
-    db: Arc<Database>,
+    storage: Arc<dyn Storage>,
 }
 
 struct Methods {
@@ -82,14 +82,21 @@ struct SecretLogin {
     return_to: String,
 }
 
+/// The sessions can't be read.
+fn unavailable(e: anyhow::Error) -> HttpResponse {
+    error!("Unable to read or write the sessions: {e:#}");
+    json_error(StatusCode::SERVICE_UNAVAILABLE, "Unavailable for now, try later")
+}
+
 impl AdminAuth {
     /// Fails when the service would be open to the network.
     pub fn new(
         conf: Option<&AdminAuthConf>,
         admin_host: &str,
-        db: Arc<Database>,
+        backend: &Backend,
         directory: Option<Arc<Directory>>,
     ) -> Result<Self> {
+        let Backend { storage, state, .. } = backend;
         let Some(conf) = conf else {
             if !is_loopback(admin_host) {
                 bail!(
@@ -104,8 +111,8 @@ impl AdminAuth {
             return Ok(Self {
                 methods: None,
                 https: false,
-                sessions: Store::new(Duration::ZERO, 1),
-                db,
+                sessions: Store::new(state, "web_session", Duration::ZERO, 1),
+                storage: storage.clone(),
             });
         };
 
@@ -132,7 +139,7 @@ impl AdminAuth {
         let oidc = match &conf.oidc {
             Some(oidc) => {
                 let url = public_url.context("admin_auth.oidc requires admin_auth.public_url")?;
-                Some(Oidc::new(oidc, &url, directory)?)
+                Some(Oidc::new(oidc, &url, directory, state)?)
             }
             None => None,
         };
@@ -143,8 +150,8 @@ impl AdminAuth {
         Ok(Self {
             methods: Some(Methods { secret, oidc }),
             https,
-            sessions: Store::new(lifetime, MAX_SESSIONS),
-            db,
+            sessions: Store::new(state, "web_session", lifetime, MAX_SESSIONS),
+            storage: storage.clone(),
         })
     }
 
@@ -176,9 +183,16 @@ impl AdminAuth {
 
         let headers = &session.req_header().headers;
         let mut web_session = None;
+        let current = match bearer(headers) {
+            Some(_) => None,
+            None => match self.session(headers).await {
+                Ok(current) => current,
+                Err(e) => return ControlFlow::Break(unavailable(e)),
+            },
+        };
         let identity = if let Some(token) = bearer(headers) {
             methods.check_secret(token).then(secret_identity)
-        } else if let Some(current) = self.session(headers) {
+        } else if let Some(current) = current {
             if !read_only && !has_csrf_token(headers, &current) {
                 warn!("Missing CSRF token: {method} {path}, user {:?}", current.identity.user);
                 return ControlFlow::Break(json_error(StatusCode::FORBIDDEN, "Invalid CSRF token"));
@@ -252,23 +266,28 @@ impl AdminAuth {
         response.headers_mut().append(header::SET_COOKIE, cookie);
     }
 
-    fn session(&self, headers: &HeaderMap) -> Option<Session> {
-        self.sessions.get(self.cookie(headers, SESSION_COOKIE)?)
+    async fn session(&self, headers: &HeaderMap) -> Result<Option<Session>> {
+        match self.cookie(headers, SESSION_COOKIE) {
+            Some(id) => self.sessions.get(id).await,
+            None => Ok(None),
+        }
     }
 
-    fn open_session(
+    async fn open_session(
         &self,
         headers: &HeaderMap,
         response: &mut HttpResponse,
         identity: Identity,
         is_person: bool,
-    ) {
+    ) -> Result<()> {
         info!(target: "audit", "Admin login of {:?} as {:?}", identity.user, identity.role);
         if let Some(previous) = self.cookie(headers, SESSION_COOKIE) {
-            self.sessions.take(previous);
+            self.sessions.take(previous).await?;
         }
-        let id = self.sessions.insert(Session { identity, csrf_token: random_id(), is_person });
+        let session = Session { identity, csrf_token: random_id(), is_person };
+        let id = self.sessions.insert(&session, "", "").await?;
         self.set_cookie(headers, response, SESSION_COOKIE, &id, self.sessions.lifetime());
+        Ok(())
     }
 
     async fn login_api(
@@ -283,8 +302,8 @@ impl AdminAuth {
         let oidc = self.methods.as_ref().and_then(|methods| methods.oidc.as_ref());
 
         match (method.as_str(), path, oidc) {
-            ("GET", "/auth/me", _) => self.describe(&headers),
-            ("POST", "/auth/logout", _) => self.logout(&headers),
+            ("GET", "/auth/me", _) => self.describe(&headers).await.unwrap_or_else(unavailable),
+            ("POST", "/auth/logout", _) => self.logout(&headers).await.unwrap_or_else(unavailable),
             ("GET", "/auth/login", Some(oidc)) => {
                 self.start_oidc(oidc, &headers, uri.query()).await
             }
@@ -300,7 +319,10 @@ impl AdminAuth {
                     return json_error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "JSON expected");
                 }
                 match read_body(session).await {
-                    Ok(body) => self.login_with_secret(&headers, &body),
+                    Ok(body) => {
+                        let response = self.login_with_secret(&headers, &body).await;
+                        response.unwrap_or_else(unavailable)
+                    }
                     Err(response) => response,
                 }
             }
@@ -309,49 +331,49 @@ impl AdminAuth {
     }
 
     /// Tells the web pages who is logged in and how to log in.
-    fn describe(&self, headers: &HeaderMap) -> HttpResponse {
+    async fn describe(&self, headers: &HeaderMap) -> Result<HttpResponse> {
         let Some(methods) = &self.methods else {
-            return json_response(StatusCode::OK, &json!({"open": true, "role": Role::Admin}));
+            return Ok(json_response(StatusCode::OK, &json!({"open": true, "role": Role::Admin})));
         };
         let mut body = json!({
             "open": false,
             "methods": {"secret": methods.secret.is_some(), "oidc": methods.oidc.is_some()},
         });
-        if let Some(Session { identity, csrf_token, .. }) = self.session(headers) {
+        if let Some(Session { identity, csrf_token, .. }) = self.session(headers).await? {
             body["user"] = json!(identity.user);
             body["role"] = json!(identity.role);
             body["csrf_token"] = json!(csrf_token);
         }
-        json_response(StatusCode::OK, &body)
+        Ok(json_response(StatusCode::OK, &body))
     }
 
-    fn login_with_secret(&self, headers: &HeaderMap, body: &[u8]) -> HttpResponse {
+    async fn login_with_secret(&self, headers: &HeaderMap, body: &[u8]) -> Result<HttpResponse> {
         let Ok(login) = serde_json::from_slice::<SecretLogin>(body) else {
-            return json_error(StatusCode::BAD_REQUEST, "Invalid JSON");
+            return Ok(json_error(StatusCode::BAD_REQUEST, "Invalid JSON"));
         };
         if !self.methods.as_ref().is_some_and(|methods| methods.check_secret(&login.secret)) {
             warn!("Admin login with a wrong secret");
-            return json_error(StatusCode::UNAUTHORIZED, "Wrong secret");
+            return Ok(json_error(StatusCode::UNAUTHORIZED, "Wrong secret"));
         }
         let redirect = json!({"redirect": local_path(&login.return_to)});
         let mut response = json_response(StatusCode::OK, &redirect);
-        self.open_session(headers, &mut response, secret_identity(), false);
-        response
+        self.open_session(headers, &mut response, secret_identity(), false).await?;
+        Ok(response)
     }
 
-    fn logout(&self, headers: &HeaderMap) -> HttpResponse {
+    async fn logout(&self, headers: &HeaderMap) -> Result<HttpResponse> {
         let mut response = json_response(StatusCode::OK, &json!({"redirect": LOGIN_PAGE}));
-        if let Some(session) = self.session(headers) {
+        if let Some(session) = self.session(headers).await? {
             if !has_csrf_token(headers, &session) {
-                return json_error(StatusCode::FORBIDDEN, "Invalid CSRF token");
+                return Ok(json_error(StatusCode::FORBIDDEN, "Invalid CSRF token"));
             }
             if let Some(id) = self.cookie(headers, SESSION_COOKIE) {
-                self.sessions.take(id);
+                self.sessions.take(id).await?;
             }
             info!(target: "audit", "Admin logout of {:?}", session.identity.user);
         }
         self.set_cookie(headers, &mut response, SESSION_COOKIE, "", Duration::ZERO);
-        response
+        Ok(response)
     }
 
     async fn start_oidc(
@@ -389,18 +411,22 @@ impl AdminAuth {
         };
         let result = oidc.finish(self.cookie(headers, LOGIN_COOKIE), callback).await;
         let result = match result {
-            Ok((identity, return_to)) => match groups::remember(&self.db, &identity).await {
+            Ok((identity, return_to)) => match groups::remember(&*self.storage, &identity).await {
                 Ok(()) => Ok((identity, return_to)),
                 Err(e) => Err(LoginError::Failed(e)),
             },
             result => result,
         };
-        let mut response = match result {
+        let result = match result {
             Ok((identity, return_to)) => {
                 let mut response = redirect(&return_to);
-                self.open_session(headers, &mut response, identity, true);
-                response
+                let opened = self.open_session(headers, &mut response, identity, true).await;
+                opened.map(|()| response).map_err(LoginError::Failed)
             }
+            Err(e) => Err(e),
+        };
+        let mut response = match result {
+            Ok(response) => response,
             Err(e) => {
                 let code = match e {
                     LoginError::Expired => "expired",
@@ -507,9 +533,9 @@ pub fn protect(mut response: HttpResponse) -> HttpResponse {
 mod tests {
     use super::*;
 
-    fn db() -> Arc<Database> {
-        let memory = redb::backends::InMemoryBackend::new();
-        Arc::new(Database::builder().create_with_backend(memory).unwrap())
+    fn new(conf: Option<&AdminAuthConf>, host: &str) -> Result<AdminAuth> {
+        let dir = tempfile::tempdir().unwrap();
+        AdminAuth::new(conf, host, &crate::storage::test_backend(dir.path()), None)
     }
 
     #[test]
@@ -538,23 +564,26 @@ mod tests {
 
     #[test]
     fn configurations() {
-        let new = |yaml: &str, host: &str| {
+        let is_valid = |yaml: &str, host: &str| {
             let conf: AdminAuthConf = serde_yaml::from_str(yaml).unwrap();
-            AdminAuth::new(Some(&conf), host, db(), None).is_ok()
+            new(Some(&conf), host).is_ok()
         };
         let secret = "s".repeat(32);
-        assert!(new(&format!("secret: {secret}"), "0.0.0.0"));
-        assert!(!new("secret: short", "127.0.0.1"));
-        assert!(!new("secret: $BURGONET_UNSET_VARIABLE", "127.0.0.1"));
-        assert!(!new("session_minutes: 5", "127.0.0.1"));
-        assert!(!new(&format!("{{secret: {secret}, session_minutes: 0}}"), "127.0.0.1"));
-        assert!(!new(&format!("{{secret: {secret}, public_url: 'https://a/b'}}"), "127.0.0.1"));
+        assert!(is_valid(&format!("secret: {secret}"), "0.0.0.0"));
+        assert!(!is_valid("secret: short", "127.0.0.1"));
+        assert!(!is_valid("secret: $BURGONET_UNSET_VARIABLE", "127.0.0.1"));
+        assert!(!is_valid("session_minutes: 5", "127.0.0.1"));
+        assert!(!is_valid(&format!("{{secret: {secret}, session_minutes: 0}}"), "127.0.0.1"));
+        assert!(!is_valid(
+            &format!("{{secret: {secret}, public_url: 'https://a/b'}}"),
+            "127.0.0.1"
+        ));
         let oidc = "oidc: {issuer: 'https://idp', client_id: a, roles: {admin: [a]}}";
-        assert!(!new(oidc, "127.0.0.1"));
-        assert!(new(&format!("{{public_url: 'https://a', {oidc}}}"), "0.0.0.0"));
+        assert!(!is_valid(oidc, "127.0.0.1"));
+        assert!(is_valid(&format!("{{public_url: 'https://a', {oidc}}}"), "0.0.0.0"));
         assert!(serde_yaml::from_str::<AdminAuthConf>("secrets: a").is_err());
 
-        assert!(AdminAuth::new(None, "127.0.0.1", db(), None).is_ok());
-        assert!(AdminAuth::new(None, "0.0.0.0", db(), None).is_err());
+        assert!(new(None, "127.0.0.1").is_ok());
+        assert!(new(None, "0.0.0.0").is_err());
     }
 }

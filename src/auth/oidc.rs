@@ -9,6 +9,7 @@ use super::directory::Directory;
 use super::policy::{Identity, ProviderGroups, Role};
 use super::provider::{Provider, SIGNING_ALGORITHMS};
 use super::session::{Store, random_id};
+use crate::storage::SharedState;
 use anyhow::{Context, Result, anyhow, bail};
 use openidconnect::core::{
     CoreAuthDisplay, CoreAuthPrompt, CoreAuthenticationFlow, CoreClientAuthMethod,
@@ -68,6 +69,7 @@ type OidcClient = Client<
 >;
 
 /// What is remembered between the redirection to the provider and the callback.
+#[derive(Serialize, Deserialize)]
 struct PendingLogin {
     state: String,
     nonce: Nonce,
@@ -112,6 +114,7 @@ impl Oidc {
         conf: &OidcConf,
         public_url: &url::Url,
         directory: Option<Arc<Directory>>,
+        state: &Arc<dyn SharedState>,
     ) -> Result<Self> {
         let provider = Provider::new(&conf.issuer)?;
         if conf.client_id.is_empty() {
@@ -133,7 +136,7 @@ impl Oidc {
                 None => None,
             },
             redirect_url: RedirectUrl::from_url(public_url.join("/auth/callback")?),
-            logins: Store::new(LOGIN_LIFETIME, MAX_PENDING_LOGINS),
+            logins: Store::new(state, "web_login", LOGIN_LIFETIME, MAX_PENDING_LOGINS),
             conf: conf.clone(),
             directory,
         })
@@ -172,7 +175,7 @@ impl Oidc {
             .set_pkce_challenge(challenge)
             .url();
         let login = PendingLogin { state: state.into_secret(), nonce, pkce_verifier, return_to };
-        Ok((url.into(), self.logins.insert(login)))
+        Ok((url.into(), self.logins.insert(&login, "", "").await?))
     }
 
     /// Checks the answer of the provider, returns the identity and the page to show.
@@ -182,7 +185,11 @@ impl Oidc {
         callback: Callback,
     ) -> Result<(Identity, String), LoginError> {
         // Taken whatever happens next: a login can't be tried twice.
-        let login = login_id.and_then(|id| self.logins.take(id)).ok_or(LoginError::Expired)?;
+        let login = match login_id {
+            Some(id) => self.logins.take(id).await?,
+            None => None,
+        };
+        let login = login.ok_or(LoginError::Expired)?;
         let state = callback.state.unwrap_or_default();
         if !bool::from(state.as_bytes().ct_eq(login.state.as_bytes())) {
             return Err(LoginError::Failed(anyhow!("state mismatch")));
@@ -406,7 +413,8 @@ mod tests {
         let new = |issuer: &str, roles: &str| {
             let mut conf = conf(&format!("roles: {roles}"));
             conf.issuer = issuer.to_string();
-            Oidc::new(&conf, &url, None).is_ok()
+            let state: Arc<dyn SharedState> = Arc::new(crate::storage::MemoryState::default());
+            Oidc::new(&conf, &url, None, &state).is_ok()
         };
         assert!(new("https://idp", "{admin: [a]}"));
         assert!(new("http://127.0.0.1:8080/realms/a", "{admin: [a]}"));

@@ -18,8 +18,9 @@ use crate::groups::{self, Consumer};
 use crate::model_access::{check_requested_models, is_model_allowed};
 use crate::pii_protection::check_pii_protection;
 use crate::rate_limit::check_rate_limits;
+use crate::storage::Backend;
 use crate::streaming::{Provider, Tally, estimate_input_tokens, request_usage};
-use crate::token_limit::{add_usage, check_usage_limits};
+use crate::token_limit::{check_usage_limits, usage_of};
 use crate::tokens;
 use anyhow::{Context, anyhow};
 use bytes::Bytes;
@@ -28,7 +29,6 @@ use log::{error, info, warn};
 use pingora::connectors::http::Connector;
 use pingora::http::ResponseHeader;
 use pingora::prelude::*;
-use redb::Database;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -141,7 +141,7 @@ pub struct BurgonetGateway {
     pub input_tokens: prometheus::IntCounter,
     pub output_tokens: prometheus::IntCounter,
     pub conf: Arc<ServerConf>,
-    pub db: Arc<Database>,
+    pub backend: Backend,
     pub audit: Arc<Audit>,
     /// By location
     pub anonymizers: HashMap<String, Policy>,
@@ -244,7 +244,7 @@ impl BurgonetGateway {
             credentials: self.extensions.credentials(&conf)?,
             extensions: self.extensions.clone(),
             conf: Arc::new(conf),
-            db: self.db.clone(),
+            backend: self.backend.clone(),
             audit: self.audit.clone(),
             mcp: self.mcp.clone(),
             api_tokens: self.api_tokens.clone(),
@@ -253,12 +253,12 @@ impl BurgonetGateway {
     }
 
     /// Identifies the user from the bearer token, or else from a trusted header.
-    pub fn authenticate(&self, session: &Session) -> anyhow::Result<Option<String>> {
+    pub async fn authenticate(&self, session: &Session) -> anyhow::Result<Option<String>> {
         let headers = &session.req_header().headers;
         let header_value = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
 
         if let Some(token) = header_value("Authorization").and_then(|v| v.strip_prefix("Bearer ")) {
-            return tokens::find_user(&self.db, token, chrono::Utc::now());
+            return tokens::find_user(&*self.backend.storage, token, chrono::Utc::now()).await;
         }
         let peer = session.client_addr().and_then(|a| a.as_inet()).map(|a| a.ip());
         if !is_trusted_peer(self.conf.trusted_proxies.as_deref(), peer) {
@@ -286,7 +286,7 @@ impl BurgonetGateway {
         };
         match tokens.identify(token).await {
             Ok(identity) => {
-                groups::remember(&self.db, &identity).await?;
+                groups::remember(&*self.backend.storage, &identity).await?;
                 Ok(identity.user)
             }
             Err(TokenError::Invalid(reason)) => Err(explain(invalid(), "Invalid token", &reason)),
@@ -344,18 +344,18 @@ impl BurgonetGateway {
         api: Api,
         location: Option<&ModelConfig>,
     ) -> Result<(), Failure> {
-        let user = match self.authenticate(session)? {
+        let user = match self.authenticate(session).await? {
             Some(user) => user,
             None => self.authenticate_api(session).await?,
         };
-        let consumer = Consumer::load(&self.db, user)?;
+        let consumer = Consumer::load(&*self.backend.storage, user).await?;
         ctx.consumer = Some(consumer.clone());
 
         let named = |json: &Value| json["model"].as_str().map(str::to_owned);
         let (model, json) = match location {
             Some(model) => {
                 ctx.model = Some(model.clone());
-                self.check_access(&consumer, model, ctx.time)?;
+                self.check_access(&consumer, model, ctx.time).await?;
                 ctx.request_body = read_body(session, MAX_REQUEST_BYTES).await?;
                 let json = parse_body(&ctx.request_body)?;
                 ctx.requested_model = named(&json);
@@ -391,7 +391,7 @@ impl BurgonetGateway {
                     refusal
                 })?;
                 ctx.model = Some(model.clone());
-                self.check_access(&consumer, model, ctx.time)?;
+                self.check_access(&consumer, model, ctx.time).await?;
                 (model, json)
             }
         };
@@ -457,7 +457,7 @@ impl BurgonetGateway {
     }
 
     /// Checks that don't depend on the content of the request.
-    fn check_access(
+    async fn check_access(
         &self,
         consumer: &Consumer,
         model: &ModelConfig,
@@ -467,8 +467,9 @@ impl BurgonetGateway {
             return Err(Refusal::new(401, "group_not_allowed", "Group not allowed"));
         }
         let quotas = model.quotas.as_deref().unwrap_or_default();
-        check_rate_limits(consumer, &model.model_name, quotas)?;
-        check_usage_limits(&self.db, consumer, &model.model_name, quotas, time)??;
+        check_rate_limits(&*self.backend.state, consumer, &model.model_name, quotas).await??;
+        let storage = &*self.backend.storage;
+        check_usage_limits(storage, consumer, &model.model_name, quotas, time).await??;
         Ok(())
     }
 
@@ -664,7 +665,7 @@ impl BurgonetGateway {
                 json["model"] = json!(name);
             }
             let body = Bytes::from(json.to_string());
-            let outgoing = match self.check_access(consumer, model, time) {
+            let outgoing = match self.check_access(consumer, model, time).await {
                 Ok(()) => self.prepare(api, model, consumer, &body, &json).await,
                 Err(refusal) => Err(refusal),
             };
@@ -758,16 +759,10 @@ impl BurgonetGateway {
         if let (Some(consumer), Some(model)) = (&ctx.consumer, &ctx.model)
             && tally.input + tally.output > 0
         {
-            let (db, consumer, model, time) =
-                (self.db.clone(), consumer.clone(), model.model_name.clone(), ctx.time);
-            // Commits wait for the disk.
-            let update = tokio::task::spawn_blocking(move || {
-                add_usage(&db, &consumer, &model, time, &tally, cost.unwrap_or(Amount(0)))
-            });
-            match update.await {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => error!("Failed to update usage: {e:#}"),
-                Err(e) => error!("Failed to update usage: {e}"),
+            let cost = cost.unwrap_or(Amount(0));
+            let update = usage_of(consumer, &model.model_name, ctx.time, &tally, cost);
+            if let Err(e) = self.backend.storage.add_usage(update).await {
+                error!("Failed to update usage: {e:#}");
             }
         }
 

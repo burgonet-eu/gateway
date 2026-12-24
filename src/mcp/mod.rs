@@ -17,6 +17,7 @@ use crate::config::{Quota, QuotaPeriod, split_list};
 use crate::groups::Consumer;
 use crate::pii::DetectionConf;
 use crate::rate_limit::{LimitExceeded, check_rate_limits};
+use crate::storage::SharedState;
 use accounts::{Accounts, OAuthConf};
 use anyhow::{Context, Result, bail, ensure};
 use arguments::ArgumentRule;
@@ -359,19 +360,29 @@ impl McpServer {
     }
 
     /// Counts a call, of a tool or not.
-    pub fn count_call(&self, consumer: &Consumer, tool: Option<&str>) -> Result<(), LimitExceeded> {
+    pub async fn count_call(
+        &self,
+        state: &dyn SharedState,
+        consumer: &Consumer,
+        tool: Option<&str>,
+    ) -> anyhow::Result<Result<(), LimitExceeded>> {
         let quotas = |is_applicable: &dyn Fn(&CallQuota) -> bool| -> Vec<Quota> {
             let quotas = self.conf.quotas.iter().filter(|quota| is_applicable(quota));
             quotas.map(CallQuota::to_quota).collect()
         };
         // Can't be the name of a model: they share the counters.
         let counter = format!("/mcp/{}", self.conf.name);
-        check_rate_limits(consumer, &counter, &quotas(&|quota| quota.tools.is_none()))?;
+        let general = quotas(&|quota| quota.tools.is_none());
+        let result = check_rate_limits(state, consumer, &counter, &general).await?;
+        if result.is_err() {
+            return Ok(result);
+        }
         if let Some(tool) = tool {
             let quotas = quotas(&|q| q.tools.as_ref().is_some_and(|tools| matches(tools, tool)));
-            check_rate_limits(consumer, &format!("{counter}\n{tool}"), &quotas)?;
+            return check_rate_limits(state, consumer, &format!("{counter}\n{tool}"), &quotas)
+                .await;
         }
-        Ok(())
+        Ok(Ok(()))
     }
 
     /// Checks the arguments of a call. The client is told what is expected.
@@ -589,23 +600,25 @@ mod tests {
         assert!(!format!("{key:?}").contains("secret"));
     }
 
-    #[test]
-    fn calls_are_counted_by_user_group_and_tool() {
+    #[tokio::test]
+    async fn calls_are_counted_by_user_group_and_tool() {
         let server = server(
             "tools: [{allow: '*'}], quotas: [{max_calls: {minute: 3}}, \
              {tools: 'create_*', max_calls: {minute: 1}}, \
              {group: team, tools: delete, max_calls: {minute: 1}}]",
         )
         .unwrap();
-        let call = |user: &str, tool: &str| {
+        let state = crate::storage::MemoryState::default();
+        let call = async |user: &str, tool: &str| {
             let consumer = Consumer { user: user.to_owned(), groups: vec!["team".to_owned()] };
-            server.count_call(&consumer, Some(tool)).map_err(|e| e.limit)
+            let result = server.count_call(&state, &consumer, Some(tool)).await.unwrap();
+            result.map_err(|e| e.limit)
         };
-        assert_eq!(call("alice", "create_a"), Ok(()));
-        assert_eq!(call("alice", "create_a"), Err(1));
-        assert_eq!(call("alice", "create_b"), Ok(()));
-        assert_eq!(call("alice", "search"), Err(3));
-        assert_eq!(call("bob", "delete"), Ok(()));
-        assert_eq!(call("carol", "delete"), Err(1));
+        assert_eq!(call("alice", "create_a").await, Ok(()));
+        assert_eq!(call("alice", "create_a").await, Err(1));
+        assert_eq!(call("alice", "create_b").await, Ok(()));
+        assert_eq!(call("alice", "search").await, Err(3));
+        assert_eq!(call("bob", "delete").await, Ok(()));
+        assert_eq!(call("carol", "delete").await, Err(1));
     }
 }
