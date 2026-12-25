@@ -147,7 +147,18 @@ Streaming is supported on this API and on the locations of the models.
 
 The gateway works with models in Azure, on your own servers or both, and with the accounts and groups of Entra ID, Keycloak or any OpenID Connect provider.
 
-Extensions for **Microsoft Azure** and **Amazon Web Services** are available for pilot projects, with a commercial license and support: the models of Azure OpenAI and Amazon Bedrock without any key to store, with the identity of the machine. See [docs/integrations.md](docs/integrations.md).
+### Extensions for companies
+
+These extensions are available for pilot projects, with a commercial license and support. They can be combined in a single program:
+
+| Extension | What it adds |
+|---|---|
+| ☁️ **Microsoft Azure** | Models of Azure OpenAI without any key to store, with the managed identity of a virtual machine, App Service, Container Apps or AKS<br>Audit in **Microsoft Sentinel**, with alerts<br>Groups of **Entra ID** through Microsoft Graph, even for the users who are in hundreds of them<br>Bicep templates of a deployment in a private network |
+| ☁️ **Amazon Web Services** | Models of **Amazon Bedrock** without any key to store, with the role of a virtual machine (EC2), a container (ECS) or a pod (EKS)<br>Audit in **CloudWatch Logs**, with signed requests |
+| ♻️ **[High availability](docs/high-availability.md)** | Several instances that share a **PostgreSQL** database: the service goes on during an update or the failure of an instance<br>Quotas, sessions and audit common to all the instances<br>Migration of the data of an existing gateway |
+| 🧩 **Yours** | On request: an internal service of secrets, a private model, a security tool |
+
+See [docs/integrations.md](docs/integrations.md). Installation, connection to your identity provider and choice of the rules of protection are also possible as a service.
 
 **Do you have a project?** Write to Sébastien Campion, [sebastien.campion@foss4.eu](mailto:sebastien.campion@foss4.eu).
 

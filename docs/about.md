@@ -13,7 +13,8 @@ The license is the only reference, this summary doesn't replace it. The versions
 ## Commercial offer
 
 - A commercial license, for those who can't accept the obligations of the AGPL
-- [Integrations](integrations.md) with your cloud and your tools
+- [Extensions](integrations.md) for Microsoft Azure and Amazon Web Services, or for your own tools
+- [High availability](high-availability.md), with several instances and PostgreSQL
 - Priority support, custom features and compliance consulting
 
 Contact [sebastien.campion@foss4.eu](mailto:sebastien.campion@foss4.eu) to discuss licensing options and enterprise support.

@@ -34,6 +34,31 @@ providing centralized control over model access, usage tracking, and security po
 Need another feature? Don't hesitate to [send an email](mailto:sebastien.campion@foss4.eu) or [create a GitHub ticket](https://github.com/burgonet-eu/gateway/issues)!
 
 
+## Extensions for companies
+
+The gateway is open source and complete. For what belongs to a cloud or needs several servers, extensions are available for pilot projects, with a commercial license and support:
+
+☁️ **Microsoft Azure**
+
+- Models of Azure OpenAI without any key to store, with the managed identity of a virtual machine, App Service, Container Apps or AKS
+- Audit in **Microsoft Sentinel**, with alerts
+- Groups of **Entra ID** through Microsoft Graph, even for the users who are in hundreds of them
+- Bicep templates of a deployment in a private network
+
+☁️ **Amazon Web Services**
+
+- Models of **Amazon Bedrock** without any key to store, with the role of a virtual machine (EC2), a container (ECS) or a pod (EKS)
+- Audit in **CloudWatch Logs**, with signed requests
+
+♻️ **[High availability](high-availability.md)**
+
+- Several instances that share a **PostgreSQL** database: the service goes on during an update or the failure of an instance
+- Quotas, sessions and audit common to all the instances
+- Migration of the data of an existing gateway
+
+**🧩 Yours**, on request: an internal service of secrets, a private model, a security tool.
+
+**Do you have a project?** See [Cloud Integrations](integrations.md), or write to Sébastien Campion, [sebastien.campion@foss4.eu](mailto:sebastien.campion@foss4.eu).
 
 ## Quick Links
 
@@ -42,6 +67,8 @@ Need another feature? Don't hesitate to [send an email](mailto:sebastien.campion
 - [PII Protection](pii-protection.md): block or anonymize the personal data
 - [MCP Servers](mcp.md): rights, approval and accounts
 - [Authentication](authentication.md): login with your identity provider
+- [Kubernetes](kubernetes.md) and [High availability](high-availability.md)
+- [Cloud Integrations](integrations.md): Azure, AWS, and your own servers
 - [Use Cases](use-cases.md)
 - [API Reference](api-reference.md)
 - [Technical Architecture](technical.md)

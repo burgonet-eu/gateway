@@ -118,6 +118,8 @@ An export starts with the records that follow its first activation. The older on
 
 Each record has a `hash`. Kept in a system that the administrators of the gateway can't change, they reveal if the audit is [rewritten](#integrity) later.
 
+**Microsoft Sentinel and AWS CloudWatch Logs** can receive the records directly, without any key to store, with the [extensions for Azure and AWS](integrations.md#what-we-do-for-you).
+
 ⚠️ The other system then contains the personal data of the audit: it needs its own retention and access rights.
 
 ## Storage

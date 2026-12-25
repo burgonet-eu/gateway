@@ -46,6 +46,9 @@ theme:
   analytics:
     gtag: GTM-TSWFRGBR
 
+extra_css:
+  - css/tables.css
+
 plugins:
   - search
   - mermaid2
