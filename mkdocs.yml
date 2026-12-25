@@ -56,7 +56,6 @@ extra_javascript:
 
 plugins:
   - search
-  - mermaid2
   - git-revision-date-localized
 
 markdown_extensions:

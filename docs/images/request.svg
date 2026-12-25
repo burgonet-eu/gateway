@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 804 746" width="804" height="746" role="img" aria-labelledby="t d" font-family="'Open Sans', 'Segoe UI', system-ui, Helvetica, Arial, sans-serif"><title id="t">Path of a request through the gateway</title><desc id="d">The gateway reads the token in its database, then checks the access, the limits and quotas, the model, the forbidden words and the personal data. It sends the request to the provider, or to a fallback model after the same checks, returns the response, then records the usage and the metrics.</desc>
+<rect width="804" height="746" fill="#fff"/>
+<path d="M60 46V736" stroke="#bbb" stroke-width="1.2"/><rect x="7.5" y="11.5" width="105" height="35" fill="#fff" stroke="#111" stroke-width="3"/><text x="60" y="34" text-anchor="middle" font-weight="700" font-size="14" fill="#111">User</text>
+<path d="M262 46V736" stroke="#bbb" stroke-width="1.2"/><rect x="209.5" y="11.5" width="105" height="35" fill="#111" stroke="#111" stroke-width="3"/><text x="262" y="34" text-anchor="middle" font-weight="700" font-size="14" fill="#fff">Gateway</text>
+<path d="M505 46V736" stroke="#bbb" stroke-width="1.2"/><rect x="452.5" y="11.5" width="105" height="35" fill="#fff" stroke="#111" stroke-width="3"/><text x="505" y="34" text-anchor="middle" font-weight="700" font-size="14" fill="#111">Database</text>
+<path d="M640 46V736" stroke="#bbb" stroke-width="1.2"/><rect x="592.5" y="11.5" width="95" height="35" fill="#fff" stroke="#111" stroke-width="3"/><text x="640" y="34" text-anchor="middle" font-weight="700" font-size="14" fill="#111">Provider</text>
+<path d="M747 46V736" stroke="#bbb" stroke-width="1.2"/><rect x="699.5" y="11.5" width="95" height="35" fill="#fff" stroke="#111" stroke-width="3"/><text x="747" y="34" text-anchor="middle" font-weight="700" font-size="14" fill="#111">Prometheus</text>
+<text x="161.0" y="113" text-anchor="middle" font-weight="400" fill="#111" font-size="14">Request</text>
+<path d="M60 122H253" stroke="#111" stroke-width="1.6"/>
+<path d="M262 122l-10 -5v10z" fill="#111"/>
+<text x="276" y="157" text-anchor="start" font-weight="400" fill="#111" font-size="14">Read the token</text>
+<path d="M262 166H496" stroke="#111" stroke-width="1.6"/>
+<path d="M505 166l-10 -5v10z" fill="#111"/>
+<text x="276" y="201" text-anchor="start" font-weight="400" fill="#111" font-size="14">User and groups</text>
+<path d="M505 210H271" stroke="#111" stroke-width="1.6" stroke-dasharray="6 5"/>
+<path d="M262 210l10 -5v10z" fill="#111"/>
+<rect x="122" y="232" width="280" height="152" fill="#f5f5f5"/>
+<rect x="122" y="232" width="5" height="152" fill="#d2b356"/>
+<text x="142" y="258" text-anchor="start" font-weight="700" fill="#111" font-size="14">Checks</text>
+<text x="142" y="280" text-anchor="start" font-weight="400" fill="#111" font-size="14">Access of the user and groups</text>
+<text x="142" y="302" text-anchor="start" font-weight="400" fill="#111" font-size="14">Rate limits, token and cost quotas</text>
+<text x="142" y="324" text-anchor="start" font-weight="400" fill="#111" font-size="14">Requested model</text>
+<text x="142" y="346" text-anchor="start" font-weight="400" fill="#111" font-size="14">Forbidden words</text>
+<text x="142" y="368" text-anchor="start" font-weight="400" fill="#111" font-size="14">Personal data: refused or replaced</text>
+<text x="276" y="419" text-anchor="start" font-weight="400" fill="#111" font-size="14">Request, converted if needed</text>
+<path d="M262 428H631" stroke="#111" stroke-width="1.6"/>
+<path d="M640 428l-10 -5v10z" fill="#111"/>
+<text x="276" y="463" text-anchor="start" font-weight="400" fill="#111" font-size="14">Response</text>
+<path d="M640 472H271" stroke="#111" stroke-width="1.6" stroke-dasharray="6 5"/>
+<path d="M262 472l10 -5v10z" fill="#111"/>
+<rect x="122" y="494" width="280" height="86" fill="#f8f2e0"/>
+<rect x="122" y="494" width="5" height="86" fill="#d2b356"/>
+<text x="142" y="520" text-anchor="start" font-weight="700" fill="#111" font-size="14">If the provider fails</text>
+<text x="142" y="542" text-anchor="start" font-weight="400" fill="#111" font-size="14">Same checks, then the request goes</text>
+<text x="142" y="564" text-anchor="start" font-weight="400" fill="#111" font-size="14">to the next fallback model</text>
+<text x="161.0" y="615" text-anchor="middle" font-weight="400" fill="#111" font-size="14">Response, streamed or not</text>
+<path d="M262 624H69" stroke="#111" stroke-width="1.6" stroke-dasharray="6 5"/>
+<path d="M60 624l10 -5v10z" fill="#111"/>
+<text x="276" y="659" text-anchor="start" font-weight="400" fill="#111" font-size="14">Record the tokens and cost</text>
+<path d="M262 668H496" stroke="#111" stroke-width="1.6"/>
+<path d="M505 668l-10 -5v10z" fill="#111"/>
+<text x="276" y="703" text-anchor="start" font-weight="400" fill="#111" font-size="14">Metrics</text>
+<path d="M262 712H738" stroke="#111" stroke-width="1.6"/>
+<path d="M747 712l-10 -5v10z" fill="#111"/>
+</svg>

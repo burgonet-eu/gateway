@@ -22,30 +22,7 @@ prometheus_port: 6192  # Metrics endpoint
 
 ## Request Flow
 
-```mermaid
-sequenceDiagram
-    participant 🤓 User
-    participant 🛡️ Gateway
-    participant 💿 Database
-    participant 💬 Provider
-    
-    🤓 User->>🛡️ Gateway: API Request
-    🛡️ Gateway->>💿 Database: Validate token
-    💿 Database-->>🛡️ Gateway: Token status
-    🛡️ Gateway->>🛡️ Gateway: Verify group access
-    🛡️ Gateway->>🛡️ Gateway: Check rate limits
-    🛡️ Gateway->>🛡️ Gateway: Check token and cost quotas
-    🛡️ Gateway->>🛡️ Gateway: Check requested model
-    🛡️ Gateway->>🛡️ Gateway: Check blacklisted words
-    🛡️ Gateway->>🛡️ Gateway: Detect the personal data, refuse or replace it
-    🛡️ Gateway->>🛡️ Gateway: Convert (unified API)
-    🛡️ Gateway->>💬 Provider: Forward request
-    Note over 🛡️ Gateway,💬 Provider: On failure, same checks with the next fallback model
-    💬 Provider-->>🛡️ Gateway: Response
-    🛡️ Gateway-->>🤓 User: Return response, chunk by chunk if streamed
-    🛡️ Gateway->>💿 Database: Record tokens and cost
-    🛡️ Gateway->>Prometheus: Export metrics
-```
+![The gateway reads the token, checks the request, sends it to the provider or to a fallback model, returns the response and records the usage](images/request.svg)
 
 ## Source code
 
