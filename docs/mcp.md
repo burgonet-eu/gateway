@@ -27,7 +27,9 @@ The clients connect to `http://127.0.0.1:6191/mcp/tickets`, or to [`/mcp` for al
 }
 ```
 
-Then **an admin approves the tools** in the *MCP* page of the web UI: they are hidden until then. They appear there once a client has listed them.
+Then **an admin approves the tools** in the *MCP* page of the web UI: they are hidden until then. They appear there once a client has listed them. If a definition changes later, the page shows the difference with the approved version:
+
+![MCP page, with a tool whose description has changed and the approved definitions](images/ui/mcp.webp)
 
 ## Settings
 
@@ -95,6 +97,8 @@ The list of the tools of a server is kept for a minute, for each user if they ha
 ## Catalogue
 
 The *Catalogue* page of the web UI shows to each user the servers and the approved tools that they can use, the accounts that they have to link, and how to configure a client. It shows nothing about the others. For a server with [personal accounts](#personal-accounts) and `approval: automatic`, the tools are not shown: they may be different for each account.
+
+![Catalogue page, with the address of the gateway, the settings of the clients and the tools](images/ui/catalogue.webp)
 
 ## Login of the clients
 
@@ -182,6 +186,8 @@ mcp_servers:
 ```
 
 `admin_auth` must have `oidc` and `public_url`: the users log in to the web UI with your identity provider, then link and unlink their accounts in the *Accounts* page. A client whose user has no account gets an error with the address of this page.
+
+![Accounts page of a user, with a linked account and another one to link](images/ui/accounts.webp)
 
 !!! warning
     The user of the web session (`username_claim`) must have the same name as the user of the tokens and of the trusted headers. Two different people must never have the same name.

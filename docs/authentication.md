@@ -28,6 +28,8 @@ curl -H "Authorization: Bearer $BURGONET_ADMIN_SECRET" http://127.0.0.1:6189/tok
 
 It can be used together with OpenID Connect, for the scripts and in case the identity provider is down.
 
+![Login page, with the account of the organisation and the admin secret](images/ui/login.webp)
+
 ## OpenID Connect
 
 Users log in with the account of their organisation. In the identity provider, declare a *web application* using the *authorization code* flow, with the redirect URI `<public_url>/auth/callback`.

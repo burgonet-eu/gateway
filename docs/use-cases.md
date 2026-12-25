@@ -31,6 +31,9 @@ The organization's governance rules are configured as follows:
 - The Human Resources Department has access to all models with unlimited budget
 
 The users are added to the groups `it`, `finance` and `hr` in the [web UI](http://127.0.0.1:6189/groups.html).
+
+![Groups page, with the groups of each user and the form to change them](images/ui/groups.webp)
+
 On the external models, the IT Department shares a quota and the Finance Department is refused:
 
 ```yaml

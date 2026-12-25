@@ -2,6 +2,8 @@
 
 The gateway stores one record per request, which can be searched and exported by admins and auditors in the *Audit* page of the web UI, or with the [API](#api).
 
+![Audit page, with the filters, the buttons to export and verify, and the records found](images/ui/audit.webp)
+
 ```yaml
 audit:
   directory: /var/lib/burgonet/audit

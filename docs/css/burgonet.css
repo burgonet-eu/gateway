@@ -70,11 +70,14 @@ body, .wy-body-for-nav, .wy-nav-content-wrap, .wy-nav-content { color: var(--ink
 .rst-content pre code, .rst-content pre code.hljs { padding: 16px 18px; border: 0; background: none; font-size: 13.5px; line-height: 1.55; }
 
 /* Tables. The theme never wraps their text, and they are then cut. */
-.rst-content table.docutils, .wy-table-bordered-all, .rst-content .wy-table-responsive table { border: 0; }
-.wy-table-responsive table td, .wy-table-responsive table th { white-space: normal; }
-.wy-table-responsive table td:first-child code { white-space: nowrap; }
-.rst-content table.docutils th { padding: 10px 14px 10px 0; border: 0; border-bottom: 3px solid var(--ink); vertical-align: bottom; }
-.rst-content table.docutils td, .rst-content table.docutils tr:nth-child(2n-1) td { padding: 11px 14px 11px 0; border: 0; border-bottom: 1px solid var(--line); background: none; font-size: 14.5px; vertical-align: top; }
+.rst-content table { border: 0 !important; }
+.rst-content table th, .rst-content table td { padding: 11px 14px 11px 0 !important; border: 0 !important; border-bottom: 1px solid var(--line) !important; background: none !important; font-size: 14.5px; white-space: normal !important; vertical-align: top !important; }
+.rst-content table th { border-bottom: 3px solid var(--ink) !important; vertical-align: bottom !important; }
+.rst-content table td code { overflow-wrap: break-word; }
+.rst-content table td:first-child code { white-space: nowrap; }
+
+/* Screenshots: white pages on a white page */
+.rst-content img[src*="/ui/"], .rst-content img[src$="/screenshot.png"], .rst-content img[src$="/chat-interface.png"] { border: 1px solid #bbb; }
 
 /* Notes */
 .rst-content .admonition, .rst-content details { margin-bottom: 24px; padding: 14px 18px; border-left: 5px solid var(--gold); background: var(--gold-light); }

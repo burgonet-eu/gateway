@@ -96,6 +96,10 @@ models:
 - The prices belong to a location. When `allowed_models` has models with different prices, use one location for each.
 - It is an estimate, to compare with the invoice of the provider: images, tools and discounts are not included.
 
+The *Usage* page of the web UI shows the tokens and costs by user, group and model:
+
+![Usage page, with the totals, a chart by day and the detail by model](images/ui/usage.webp)
+
 ## Unified API
 
 `POST /v1/chat/completions` and `GET /v1/models` give access to all the models with the [API of OpenAI](api-reference.md#unified-api). There is nothing to configure: the `model` of the request is compared to each `model_name`, and the location found applies all its settings: groups, quotas, blacklist, PII protection, prices.

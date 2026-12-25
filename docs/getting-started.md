@@ -40,8 +40,11 @@ To detect personal data, run `download-pii.sh` too, which is in the same archive
 Once the gateway is running, you can access the administration web UI at:
 [http://127.0.0.1:6189/](http://127.0.0.1:6189/)
 
-![Screenshot](images/screenshot.png)
+![Home page of the web UI, with the list of its pages](images/screenshot.png)
 
+Create a token in the *Tokens* page, and copy it at once: only its hash is stored.
+
+![Tokens page, with the token that has just been created and the list of the others](images/ui/tokens.webp)
 
 When you have created your token, you can test it via the convenience chat web app embedded, open the following URL in your browser:
 
