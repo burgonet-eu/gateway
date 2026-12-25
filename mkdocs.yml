@@ -44,8 +44,6 @@ theme:
     - scheme: slate
       primary: blue
       accent: blue
-  analytics:
-    gtag: GTM-TSWFRGBR
 
 extra_css:
   - css/burgonet.css
