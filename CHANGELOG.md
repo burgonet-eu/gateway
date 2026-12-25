@@ -5,8 +5,14 @@
 ✨ New Features
 - Extensions can replace the storage of the gateway: `storage` in the configuration. Several instances can then share the same data, and the Helm chart has `replicas`. A paid extension does it with PostgreSQL. See [docs/high-availability.md](docs/high-availability.md)
 - Extensions can sign the exports of the audit, and ask a directory for the groups that are not in the tokens (`groups_lookup`). See [docs/extensions.md](docs/extensions.md)
+- New style of the web pages and of the documentation, the one of the site. The pages can be used on a phone and with the keyboard
+- The home page lists what each role can do, with the number of MCP definitions that wait for an approval
+- A new token is generated in advance, and shown once with a button to copy it
+- Usage: totals of the period, and the newest first
+- Chat: an answer can be stopped, a conversation can be deleted, and the token is hidden
 
 🐛 Fixes
+- Chat: a refused message no longer leaves an empty conversation in the history
 - The exports of the audit are divided when they are larger than 950 kB, that many systems refuse: with the bodies or many records, OpenTelemetry could be blocked by such a request
 - `conf.yml` stops the gateway in 10 seconds instead of 5 minutes, and the example of the README uses an address that exists
 

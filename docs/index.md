@@ -1,7 +1,12 @@
-<p align="center">
-  <img src="images/logo_draw_name_alpha.png" alt="Burgonet Gateway" style="width: 30%">
-</p>
-
+<div class="hero">
+  <div>
+    <h1>Burgonet Gateway</h1>
+    <p>One entry point for the AI models and tools of your organization, with the security, the quotas and the audit that they lack.</p>
+    <a class="button primary" href="getting-started/">Get started</a>
+    <a class="button" href="https://github.com/burgonet-eu/gateway">Source code</a>
+  </div>
+  <img src="images/helmet.webp" alt="" width="800" height="882">
+</div>
 
 **AI enterprise gateway** implemented in Rust 🦀 that provides secure, governed access to LLMs (Large Language Models) for 
 organizations. It acts as a single entry point for employees and projects to access both cloud-based and self-hosted AI models 

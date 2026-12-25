@@ -4,78 +4,57 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Burgonet Gateway</title>
+    <link rel="icon" href="logo.png">
+    <link rel="stylesheet" href="style.css">
     <style>
-        @import url("style.css");
+        .home { display: grid; grid-template-columns: 7fr 5fr; gap: 48px; align-items: start; }
+        .home h1 { font-size: 48px; }
+        .home img { width: 100%; height: auto; }
+        .tasks { margin: 40px 0 0; padding: 0; list-style: none; border-top: 3px solid var(--ink); }
+        .tasks a { display: grid; grid-template-columns: 150px 1fr auto; gap: 16px; align-items: baseline; padding: 16px 0; border-bottom: 1px solid var(--line); text-decoration: none; }
+        .tasks a:hover { box-shadow: 0 3px var(--gold); }
+        .tasks b { font-size: 17px; }
+        @media (max-width: 960px) {
+            .home { grid-template-columns: 1fr; }
+            .home img { display: none; }
+        }
+        @media (max-width: 760px) {
+            .home h1 { font-size: 34px; }
+            .tasks a { grid-template-columns: 1fr auto; gap: 0 12px; }
+            .tasks a > span:not(.tag) { grid-row: 2; grid-column: 1 / -1; color: var(--muted); }
+        }
     </style>
-    <link rel="stylesheet" href="style.css" />
     <script src="auth.js"></script>
-<!--    <style>-->
-<!--        body {-->
-<!--            margin: 0;-->
-<!--            font-family: Arial, sans-serif;-->
-<!--        }-->
-<!--        .navbar {-->
-<!--            display: flex;-->
-<!--            align-items: center;-->
-<!--            padding: 10px 20px;-->
-<!--            background-color: #f8f9fa;-->
-<!--            border-bottom: 1px solid #dee2e6;-->
-<!--        }-->
-<!--        .navbar img {-->
-<!--            height: 40px;-->
-<!--            margin-right: 20px;-->
-<!--        }-->
-<!--        .navbar a {-->
-<!--            text-decoration: none;-->
-<!--            color: #007bff;-->
-<!--            font-weight: bold;-->
-<!--        }-->
-<!--        .navbar a:hover {-->
-<!--            text-decoration: underline;-->
-<!--        }-->
-<!--        .content {-->
-<!--            display: flex;-->
-<!--            flex-direction: column;-->
-<!--            align-items: center;-->
-<!--            justify-content: center;-->
-<!--            height: calc(100vh - 60px);-->
-<!--        }-->
-<!--        .logo {-->
-<!--            text-align: center;-->
-<!--            margin-bottom: 20px;-->
-<!--        }-->
-
-<!--        .tokens-button {-->
-<!--            padding: 10px 20px;-->
-<!--            background-color: #007bff;-->
-<!--            color: white;-->
-<!--            border: none;-->
-<!--            border-radius: 5px;-->
-<!--            cursor: pointer;-->
-<!--            font-size: 16px;-->
-<!--        }-->
-<!--        .tokens-button:hover {-->
-<!--            background-color: #0056b3;-->
-<!--        }-->
-<!--    </style>-->
 </head>
 <body>
-    <div class="navbar">
-        <img src="logo.png" alt="Burgonet Gateway Logo">
-        <a href="index.html">Home</a>
-        <a href="tokens.html" style="margin-left: 20px;">Tokens</a>
-        <a href="groups.html" data-roles="admin auditor" style="margin-left: 20px;">Groups</a>
-        <a href="usage.html" style="margin-left: 20px;">Usage</a>
-        <a href="mcp.html" data-roles="admin auditor" style="margin-left: 20px;">MCP</a>
-        <a href="catalogue.html" style="margin-left: 20px;">Catalogue</a>
-        <a href="accounts.html" style="margin-left: 20px;">Accounts</a>
-        <a href="audit.html" data-roles="admin auditor" style="margin-left: 20px;">Audit</a>
-    </div>
-    <div class="content">
-        <div class="logo">
-            <img src="logo.png" alt="Burgonet Gateway Logo">
+    <header class="navbar"></header>
+    <main class="content home">
+        <div>
+            <h1>Burgonet Gateway</h1>
+            <p class="lead">One entry point for the AI models and tools of your organization.</p>
+            <ul class="tasks">
+                <li><a href="tokens.html"><b>Tokens</b> <span>Create the token of an application, or delete it</span></a></li>
+                <li><a href="usage.html"><b>Usage</b> <span>See the tokens and costs, by user and by model</span></a></li>
+                <li><a href="catalogue.html"><b>Catalogue</b> <span>Connect an AI assistant to the MCP tools</span></a></li>
+                <li><a href="accounts.html"><b>Accounts</b> <span>Link your own account to an MCP server</span></a></li>
+                <li data-roles="admin auditor" hidden><a href="groups.html"><b>Groups</b> <span>Choose who belongs to which group</span></a></li>
+                <li data-roles="admin auditor" hidden><a href="mcp.html"><b>MCP</b> <span>Read and approve the definitions of the tools</span> <span class="tag wait" id="pending" hidden></span></a></li>
+                <li data-roles="admin auditor" hidden><a href="audit.html"><b>Audit</b> <span>Search, export and verify the records</span></a></li>
+            </ul>
         </div>
-        <button class="tokens-button" onclick="window.location.href='tokens.html'">Manage Tokens</button>
-    </div>
+        <img src="helmet.webp" alt="" width="800" height="881">
+    </main>
+    <script>
+        // Tells how many definitions are waiting for an approval.
+        window.auth.then(async ({ role }) => {
+            if (!['admin', 'auditor'].includes(role)) {
+                return;
+            }
+            const response = await fetch('/mcp/definitions');
+            const count = response.ok ? (await response.json()).filter(row => row.pending).length : 0;
+            document.getElementById('pending').textContent = `${count} waiting`;
+            document.getElementById('pending').hidden = !count;
+        });
+    </script>
 </body>
 </html>

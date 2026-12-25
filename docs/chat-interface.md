@@ -26,23 +26,22 @@ Default values:
 
 ## Interface Components
 
-1. **Navigation Bar**
-    - Gateway URL configuration
-    - API Token input
-    - Save button
+1. **Connection**, at the top right
+    - Address of the gateway
+    - Token, which is only kept in this browser
+    - It opens by itself when the gateway refuses the token or can't be reached
 
-2. **Sidebar**
-    - New Chat button
-    - Conversation history list
+2. **Conversations**
+    - New conversation button
+    - History, where each conversation can be deleted. It is only kept in this browser
 
-3. **Chat Window**
-    - Message display area
-    - User and assistant messages
+3. **Messages**
+    - Your messages, and the answers with the name of the model
+    - The reason when the gateway refuses a message, which is then not kept
 
-4. **Input Area**
-    - Model selection dropdown
-    - Message input field
-    - Send button
+4. **Message field**
+    - Choice of the model
+    - Send button, which stops the answer while it is written
 
 ## Configuration
 
@@ -65,7 +64,7 @@ The page uses the [unified API](api-reference.md#unified-api) of the gateway. Th
 **Issue**: Chat interface not loading
 - Verify chat service is running
 - Check firewall settings for chat port
-- Confirm correct gateway URL in navigation bar
+- Confirm the address of the gateway in *Connection*
 
 **Issue**: Messages not sending
 - Verify API token is valid

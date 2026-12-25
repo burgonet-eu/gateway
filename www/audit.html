@@ -1,133 +1,113 @@
 <!DOCTYPE html>
-<html>
+<html lang="en">
 <head>
     <meta charset="UTF-8">
-    <title>Audit</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Audit - Burgonet Gateway</title>
+    <link rel="icon" href="logo.png">
+    <link rel="stylesheet" href="style.css">
     <style>
-        body { font-family: Arial, sans-serif; margin: 0; }
-        .navbar {
-            display: flex;
-            align-items: center;
-            padding: 10px 20px;
-            background-color: #f8f9fa;
-            border-bottom: 1px solid #dee2e6;
-        }
-        .navbar img {
-            height: 40px;
-            margin-right: 20px;
-        }
-        .navbar a {
-            text-decoration: none;
-            color: #007bff;
-            font-weight: bold;
-            margin-right: 20px;
-        }
-        .navbar a:hover {
-            text-decoration: underline;
-        }
-        .content {
-            padding: 20px;
-        }
-        table { border-collapse: collapse; margin: 20px 0; font-size: 14px; }
-        th, td { border: 1px solid #ddd; padding: 6px 8px; text-align: left; }
-        th { background-color: #f2f2f2; }
-        form { display: flex; flex-wrap: wrap; gap: 12px; align-items: flex-end; }
-        form label { display: flex; flex-direction: column; font-size: 13px; }
-        form input, form select { padding: 5px; }
-        button { padding: 5px 15px; }
-        pre { max-width: 90vw; max-height: 400px; overflow: auto; white-space: pre-wrap; margin: 4px 0; }
-        .error { color: red; }
+        #filters { padding: 28px; background: var(--soft); }
+        #filters details { margin-top: 18px; }
+        #filters summary { width: max-content; font-weight: 700; font-size: 13px; cursor: pointer; }
+        #filters details .fields { margin-top: 14px; }
+        #message { margin: 24px 0; overflow-wrap: anywhere; }
+        #records td, #records th { padding-right: 18px; }
+        #records td.text { min-width: 170px; }
+        #records tr:not(.details) td:last-child { padding-right: 0; }
     </style>
     <script src="auth.js"></script>
 </head>
 <body>
-    <div class="navbar">
-        <img src="logo.png" alt="Burgonet Gateway Logo">
-        <a href="index.html">Home</a>
-        <a href="tokens.html">Tokens</a>
-        <a href="groups.html" data-roles="admin auditor">Groups</a>
-        <a href="usage.html">Usage</a>
-        <a href="mcp.html" data-roles="admin auditor">MCP</a>
-        <a href="catalogue.html">Catalogue</a>
-        <a href="accounts.html">Accounts</a>
-        <a href="audit.html" data-roles="admin auditor">Audit</a>
-    </div>
-    <div class="content">
+    <header class="navbar"></header>
+    <main class="content">
         <h1>Audit</h1>
-        <p>Searches and exports are themselves recorded, with your name. Times are in UTC.</p>
+        <p class="lead">Who asked what, when, and what the gateway answered. Searches and exports are
+            themselves recorded, with your name. Times are in UTC.</p>
 
         <form id="filters">
-            <label>From <input type="date" name="from"></label>
-            <label>To (included) <input type="date" name="to"></label>
-            <label>User <input name="user"></label>
-            <label>Model <input name="model"></label>
-            <label>MCP server <input name="server"></label>
-            <label>MCP tool <input name="target"></label>
-            <label>Status <input name="status" placeholder="403 or 4xx" size="10"></label>
-            <label>Refusal
-                <select name="refusal">
-                    <option value=""></option>
-                    <option value="any">any refusal</option>
-                    <option>authentication</option>
-                    <option>location</option>
-                    <option>group</option>
-                    <option>rate_limit</option>
-                    <option>token_limit</option>
-                    <option>quota</option>
-                    <option>model</option>
-                    <option>invalid_body</option>
-                    <option>blacklist</option>
-                    <option>pii</option>
-                    <option>check_unavailable</option>
-                    <option>origin</option>
-                    <option>session</option>
-                    <option>method</option>
-                    <option>access</option>
-                    <option>approval</option>
-                </select>
-            </label>
-            <label>Event
-                <select name="event">
-                    <option value="request">requests</option>
-                    <option value="mcp_request">requests to MCP servers</option>
-                    <option value="mcp_definition">new definitions of MCP servers</option>
-                    <option value="mcp_approval">approvals of definitions</option>
-                    <option value="mcp_removal">removals of definitions</option>
-                    <option value="mcp_link">accounts linked</option>
-                    <option value="mcp_unlink">accounts unlinked</option>
-                    <option value="mcp_suspicious">suspicious contents</option>
-                    <option value="audit_search">searches in the audit</option>
-                    <option value="audit_export">exports of the audit</option>
-                    <option value="audit_verify">verifications of the audit</option>
-                    <option value="">all</option>
-                </select>
-            </label>
-            <label>Text in the stored bodies <input name="text"></label>
-            <button>Search</button>
-            <button type="button" id="csv">Export CSV</button>
-            <button type="button" id="jsonl">Export JSON Lines</button>
-            <button type="button" id="verify">Verify integrity</button>
+            <div class="fields">
+                <label>Event
+                    <select name="event">
+                        <option value="request">requests</option>
+                        <option value="mcp_request">requests to MCP servers</option>
+                        <option value="mcp_definition">new definitions of MCP servers</option>
+                        <option value="mcp_approval">approvals of definitions</option>
+                        <option value="mcp_removal">removals of definitions</option>
+                        <option value="mcp_link">accounts linked</option>
+                        <option value="mcp_unlink">accounts unlinked</option>
+                        <option value="mcp_suspicious">suspicious contents</option>
+                        <option value="audit_search">searches in the audit</option>
+                        <option value="audit_export">exports of the audit</option>
+                        <option value="audit_verify">verifications of the audit</option>
+                        <option value="">all</option>
+                    </select>
+                </label>
+                <label>From <input type="date" name="from"></label>
+                <label>To <small>(included)</small> <input type="date" name="to"></label>
+                <label>User <input name="user"></label>
+                <label>Model <input name="model"></label>
+                <label>Status <input name="status" placeholder="403 or 4xx"></label>
+            </div>
+            <details>
+                <summary>More filters</summary>
+                <div class="fields">
+                    <label>Refusal
+                        <select name="refusal">
+                            <option value=""></option>
+                            <option value="any">any refusal</option>
+                            <option>authentication</option>
+                            <option>location</option>
+                            <option>group</option>
+                            <option>rate_limit</option>
+                            <option>token_limit</option>
+                            <option>quota</option>
+                            <option>model</option>
+                            <option>invalid_body</option>
+                            <option>blacklist</option>
+                            <option>pii</option>
+                            <option>check_unavailable</option>
+                            <option>origin</option>
+                            <option>session</option>
+                            <option>method</option>
+                            <option>access</option>
+                            <option>approval</option>
+                        </select>
+                    </label>
+                    <label>MCP server <input name="server"></label>
+                    <label>MCP tool <input name="target"></label>
+                    <label>Text in the stored bodies <input name="text"></label>
+                </div>
+            </details>
+            <div class="actions">
+                <button class="primary">Search</button>
+                <button type="button" id="csv">Export CSV</button>
+                <button type="button" id="jsonl">Export JSON Lines</button>
+                <button type="button" id="verify">Verify integrity</button>
+            </div>
         </form>
         <p id="message" role="status"></p>
 
-        <table id="records" hidden>
-            <thead>
-                <tr>
-                    <th>Time</th>
-                    <th>User</th>
-                    <th>Location</th>
-                    <th>Model or tool</th>
-                    <th>Status</th>
-                    <th>Tokens (in / out)</th>
-                    <th>Cost</th>
-                    <th>Duration</th>
-                    <th></th>
-                </tr>
-            </thead>
-            <tbody></tbody>
-        </table>
-        <button id="more" hidden>More</button>
-    </div>
+        <div class="table">
+            <table id="records" hidden>
+                <thead>
+                    <tr>
+                        <th>Time</th>
+                        <th>User</th>
+                        <th>Location</th>
+                        <th>Model or tool</th>
+                        <th>Status</th>
+                        <th class="number">Tokens (in / out)</th>
+                        <th class="number">Cost</th>
+                        <th class="number">Duration</th>
+                        <th></th>
+                    </tr>
+                </thead>
+                <tbody></tbody>
+            </table>
+        </div>
+        <div class="actions"><button id="more" hidden>Show more</button></div>
+    </main>
     <script>
         // The records contain texts written by the users: only insert them with textContent.
         const element = id => document.getElementById(id);
@@ -192,15 +172,27 @@
                 used ?? [method, target].filter(text => text).join(' '),
                 record.refusal ? `${record.status} ${record.refusal}` : record.status,
                 `${record.input_tokens} / ${record.output_tokens}`,
-                record.cost,
+                record.cost?.toLocaleString(undefined, { maximumFractionDigits: 8 }),
                 `${record.duration_ms} ms`,
             ]) {
                 row.insertCell().textContent = value ?? '';
             }
             const button = document.createElement('button');
             button.textContent = 'Details';
+            button.className = 'small';
             button.onclick = () => run(() => toggleDetails(row, record.id));
-            row.insertCell().append(button);
+            const actions = row.insertCell();
+            actions.className = 'actions-cell';
+            actions.append(button);
+            row.cells[0].className = 'time';
+            row.cells[2].className = row.cells[3].className = 'text';
+            [5, 6, 7].forEach(index => { row.cells[index].className = 'number'; });
+            if (record.refusal || record.status >= 400) {
+                const tag = document.createElement('span');
+                tag.className = 'tag bad';
+                tag.textContent = row.cells[4].textContent;
+                row.cells[4].replaceChildren(tag);
+            }
         }
 
         /** Adds records to the table, until there are enough of them or a new search starts. */

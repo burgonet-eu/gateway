@@ -1,82 +1,48 @@
 <!DOCTYPE html>
-<html>
+<html lang="en">
 <head>
     <meta charset="UTF-8">
-    <title>MCP</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>MCP - Burgonet Gateway</title>
+    <link rel="icon" href="logo.png">
+    <link rel="stylesheet" href="style.css">
     <style>
-        body { font-family: Arial, sans-serif; margin: 0; }
-        .navbar {
-            display: flex;
-            align-items: center;
-            padding: 10px 20px;
-            background-color: #f8f9fa;
-            border-bottom: 1px solid #dee2e6;
-        }
-        .navbar img {
-            height: 40px;
-            margin-right: 20px;
-        }
-        .navbar a {
-            text-decoration: none;
-            color: #007bff;
-            font-weight: bold;
-            margin-right: 20px;
-        }
-        .navbar a:hover {
-            text-decoration: underline;
-        }
-        .content {
-            padding: 20px;
-        }
-        table { border-collapse: collapse; margin: 20px 0; font-size: 14px; }
-        th, td { border: 1px solid #ddd; padding: 6px 8px; text-align: left; }
-        th { background-color: #f2f2f2; }
-        section { border: 1px solid #ddd; margin: 20px 0; padding: 0 15px 15px; }
-        h3 { overflow-wrap: anywhere; }
-        .added { background-color: #e6ffec; }
-        .removed { background-color: #ffebe9; }
-        button { padding: 5px 15px; }
-        pre { max-width: 90vw; max-height: 400px; overflow: auto; white-space: pre-wrap; margin: 4px 0; }
-        .error { color: red; }
+        .definition { margin: 20px 0 32px; padding-left: 20px; border-left: 5px solid var(--gold); }
+        .definition .tag { margin-left: 6px; vertical-align: 2px; }
     </style>
     <script src="auth.js"></script>
 </head>
 <body>
-    <div class="navbar">
-        <img src="logo.png" alt="Burgonet Gateway Logo">
-        <a href="index.html">Home</a>
-        <a href="tokens.html">Tokens</a>
-        <a href="groups.html" data-roles="admin auditor">Groups</a>
-        <a href="usage.html">Usage</a>
-        <a href="mcp.html" data-roles="admin auditor">MCP</a>
-        <a href="catalogue.html">Catalogue</a>
-        <a href="accounts.html">Accounts</a>
-        <a href="audit.html" data-roles="admin auditor">Audit</a>
-    </div>
-    <div class="content">
+    <header class="navbar"></header>
+    <main class="content">
         <h1>MCP definitions</h1>
-        <p>The models read the definitions of the tools, and may follow what they say. Read them
+        <p class="lead">The models read the definitions of the tools, and may follow what they say. Read them
             before you approve them: a tool is hidden and refused until then.</p>
         <p id="message" role="status"></p>
 
         <h2>Waiting for an approval</h2>
+        <p id="nothing-pending" class="empty" hidden>Nothing is waiting. The definitions appear when a user,
+            or a client, first lists the tools of a server.</p>
         <button id="approve-all" data-roles="admin" hidden>Approve all the definitions below</button>
         <div id="pending"></div>
 
         <h2>Approved</h2>
-        <table id="approved" hidden>
-            <thead>
-                <tr>
-                    <th>Server</th>
-                    <th>Definition</th>
-                    <th>Approved by</th>
-                    <th>Time (UTC)</th>
-                    <th></th>
-                </tr>
-            </thead>
-            <tbody></tbody>
-        </table>
-    </div>
+        <p id="nothing-approved" class="empty" hidden>No definition is approved yet.</p>
+        <div class="table">
+            <table id="approved" hidden>
+                <thead>
+                    <tr>
+                        <th>Server</th>
+                        <th>Definition</th>
+                        <th>Approved by</th>
+                        <th>Time (UTC)</th>
+                        <th></th>
+                    </tr>
+                </thead>
+                <tbody></tbody>
+            </table>
+        </div>
+    </main>
     <script>
         // These texts are written by third parties: only insert them with textContent.
         const element = id => document.getElementById(id);
@@ -164,8 +130,9 @@
         const choose = ({ server, part, name, pending, approved }) =>
             ({ server, part, name, fingerprint: (pending ?? approved).fingerprint });
 
-        function addButton(parent, text, action) {
+        function addButton(parent, text, action, className = 'small') {
             const button = document.createElement('button');
+            button.className = className;
             button.textContent = text;
             button.onclick = () => run(action);
             parent.append(button, ' ');
@@ -184,12 +151,17 @@
             title.textContent = `${row.server}: ${describe(row)}`;
             const state = document.createElement('p');
             state.textContent = row.approved
-                ? `Changed, seen on ${row.pending.time}. The approved version is still accepted if the server offers it.`
-                : `New, seen on ${row.pending.time}`;
+                ? `Seen on ${row.pending.time}. The approved version is still accepted if the server offers it.`
+                : `Seen on ${row.pending.time}`;
+            section.className = 'definition';
+            const tag = document.createElement('span');
+            tag.className = 'tag wait';
+            tag.textContent = row.approved ? 'Changed' : 'New';
+            title.append(' ', tag);
             section.append(title, state);
             if (row.suspicious) {
                 const warning = document.createElement('p');
-                warning.className = 'error';
+                warning.className = 'message error';
                 warning.textContent = `Suspicious: ${row.suspicious}`;
                 section.append(warning);
             }
@@ -199,7 +171,7 @@
                     await request('POST', [choose(row)]);
                     await load();
                 });
-                addButton(section, 'Forget', () => forget(row));
+                addButton(section, 'Forget', () => forget(row), 'small danger');
             }
             element('pending').append(section);
         }
@@ -211,6 +183,7 @@
                 line.insertCell().textContent = value;
             }
             const actions = line.insertCell();
+            actions.className = 'actions-cell';
             addButton(actions, 'Show', () => {
                 if (line.nextSibling?.className === 'details') {
                     line.nextSibling.remove();
@@ -224,7 +197,7 @@
                 line.after(details);
             });
             if (canEdit) {
-                addButton(actions, 'Forget', () => forget(row));
+                addButton(actions, 'Forget', () => forget(row), 'small danger');
             }
         }
 
@@ -237,6 +210,8 @@
             pending.forEach(addPending);
             approved.forEach(addApproved);
             element('approved').hidden = !approved.length;
+            element('nothing-approved').hidden = approved.length > 0;
+            element('nothing-pending').hidden = pending.length > 0;
             element('approve-all').hidden = !canEdit || pending.length < 2;
             element('approve-all').onclick = () => run(async () => {
                 if (confirm(`Approve ${pending.length} definitions?`)) {
@@ -244,8 +219,7 @@
                     await load();
                 }
             });
-            showMessage(pending.length ? '' : 'Nothing is waiting for an approval. ' +
-                'The definitions appear when a user, or a client, first lists the tools of a server.');
+            showMessage('');
         }
 
         async function run(action) {

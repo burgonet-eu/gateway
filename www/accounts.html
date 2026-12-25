@@ -1,77 +1,44 @@
 <!DOCTYPE html>
-<html>
+<html lang="en">
 <head>
     <meta charset="UTF-8">
-    <title>MCP accounts</title>
-    <style>
-        body { font-family: Arial, sans-serif; margin: 0; }
-        .navbar {
-            display: flex;
-            align-items: center;
-            padding: 10px 20px;
-            background-color: #f8f9fa;
-            border-bottom: 1px solid #dee2e6;
-        }
-        .navbar img {
-            height: 40px;
-            margin-right: 20px;
-        }
-        .navbar a {
-            text-decoration: none;
-            color: #007bff;
-            font-weight: bold;
-            margin-right: 20px;
-        }
-        .navbar a:hover {
-            text-decoration: underline;
-        }
-        .content {
-            padding: 20px;
-        }
-        table { border-collapse: collapse; margin: 20px 0; font-size: 14px; }
-        th, td { border: 1px solid #ddd; padding: 6px 8px; text-align: left; }
-        th { background-color: #f2f2f2; }
-        button { padding: 5px 15px; }
-        .error { color: red; }
-    </style>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Accounts - Burgonet Gateway</title>
+    <link rel="icon" href="logo.png">
+    <link rel="stylesheet" href="style.css">
     <script src="auth.js"></script>
 </head>
 <body>
-    <div class="navbar">
-        <img src="logo.png" alt="Burgonet Gateway Logo">
-        <a href="index.html">Home</a>
-        <a href="tokens.html">Tokens</a>
-        <a href="groups.html" data-roles="admin auditor">Groups</a>
-        <a href="usage.html">Usage</a>
-        <a href="mcp.html" data-roles="admin auditor">MCP</a>
-        <a href="catalogue.html">Catalogue</a>
-        <a href="accounts.html">Accounts</a>
-        <a href="audit.html" data-roles="admin auditor">Audit</a>
-    </div>
-    <div class="content">
+    <header class="navbar"></header>
+    <main class="content">
         <h1>MCP accounts</h1>
-        <p>Some MCP servers are used with your own account. The gateway acts there with the rights
+        <p class="lead">Some MCP servers are used with your own account. The gateway acts there with the rights
             that you give to it, only for you. It never shows the tokens that it gets.</p>
         <p id="message" role="status"></p>
 
         <h2>My accounts</h2>
-        <table id="own" hidden>
-            <thead>
-                <tr>
-                    <th>Server</th>
-                    <th>State</th>
-                    <th>Provider</th>
-                    <th>Rights</th>
-                    <th>Linked (UTC)</th>
-                    <th></th>
-                </tr>
-            </thead>
-            <tbody></tbody>
-        </table>
+        <p id="no-own" class="empty" hidden>No MCP server needs your own account.</p>
+        <div class="table">
+            <table id="own" hidden>
+                <thead>
+                    <tr>
+                        <th>Server</th>
+                        <th>State</th>
+                        <th>Provider</th>
+                        <th>Rights</th>
+                        <th>Linked (UTC)</th>
+                        <th></th>
+                    </tr>
+                </thead>
+                <tbody></tbody>
+            </table>
+        </div>
 
-        <div data-roles="admin auditor" hidden>
+        <section data-roles="admin auditor" hidden>
             <h2>All the accounts</h2>
-            <table id="all">
+            <p id="no-all" class="empty" hidden>No user has linked an account.</p>
+            <div class="table">
+            <table id="all" hidden>
                 <thead>
                     <tr>
                         <th>User</th>
@@ -85,8 +52,9 @@
                 </thead>
                 <tbody></tbody>
             </table>
-        </div>
-    </div>
+            </div>
+        </section>
+    </main>
     <script>
         // Rights and providers are named by third parties: only insert them with textContent.
         const element = id => document.getElementById(id);
@@ -96,6 +64,7 @@
             missing_scopes: 'linked, the server needs more rights',
             expired: 'has to be linked again'
         };
+        const TAGS = { linked: 'good', missing_scopes: 'wait', expired: 'bad' };
         const RESULTS = {
             linked: ['The account is linked.', false],
             denied: ['The provider says that the access was refused.', true],
@@ -129,8 +98,9 @@
             }
         }
 
-        function addButton(parent, text, action) {
+        function addButton(parent, text, action, className = 'small') {
             const button = document.createElement('button');
+            button.className = className;
             button.textContent = text;
             button.onclick = () => run(action);
             parent.append(button, ' ');
@@ -162,7 +132,13 @@
                 missing ? `${rights} (needs: ${missing})` : rights, row.linked_at ?? '']) {
                 line.insertCell().textContent = value;
             }
-            return line.insertCell();
+            const state = document.createElement('span');
+            state.className = `tag ${TAGS[row.status] ?? ''}`;
+            state.textContent = STATES[row.status];
+            line.cells[values.length + 1].replaceChildren(state);
+            const actions = line.insertCell();
+            actions.className = 'actions-cell';
+            return actions;
         }
 
         async function load() {
@@ -172,6 +148,9 @@
             const all = canSeeAll ? await request('GET', '/mcp/accounts/all') : [];
             element('own').tBodies[0].replaceChildren();
             element('own').hidden = !own.length;
+            element('no-own').hidden = own.length > 0;
+            element('all').hidden = !all.length;
+            element('no-all').hidden = all.length > 0;
             for (const row of own) {
                 const actions = addRow('own', row, []);
                 if (row.status !== 'linked') {
@@ -179,7 +158,7 @@
                 }
                 if (row.status !== 'not_linked') {
                     addButton(actions, 'Unlink', () => unlink('/mcp/accounts',
-                        { server: row.server }, `Unlink your account on ${row.server}?`));
+                        { server: row.server }, `Unlink your account on ${row.server}?`), 'small danger');
                 }
             }
             element('all').tBodies[0].replaceChildren();
@@ -188,10 +167,10 @@
                 if (role === 'admin') {
                     addButton(actions, 'Revoke', () => unlink('/mcp/accounts/all',
                         { server: row.server, user: row.user },
-                        `Revoke the account of ${row.user} on ${row.server}?`));
+                        `Revoke the account of ${row.user} on ${row.server}?`), 'small danger');
                 }
             }
-            showMessage(own.length ? '' : 'No MCP server needs your own account.');
+            showMessage('');
         }
 
         run(async () => {

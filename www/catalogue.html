@@ -1,58 +1,24 @@
 <!DOCTYPE html>
-<html>
+<html lang="en">
 <head>
     <meta charset="UTF-8">
-    <title>MCP catalogue</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Catalogue - Burgonet Gateway</title>
+    <link rel="icon" href="logo.png">
+    <link rel="stylesheet" href="style.css">
     <style>
-        body { font-family: Arial, sans-serif; margin: 0; }
-        .navbar {
-            display: flex;
-            align-items: center;
-            padding: 10px 20px;
-            background-color: #f8f9fa;
-            border-bottom: 1px solid #dee2e6;
-        }
-        .navbar img {
-            height: 40px;
-            margin-right: 20px;
-        }
-        .navbar a {
-            text-decoration: none;
-            color: #007bff;
-            font-weight: bold;
-            margin-right: 20px;
-        }
-        .navbar a:hover {
-            text-decoration: underline;
-        }
-        .content {
-            padding: 20px;
-        }
-        table { border-collapse: collapse; margin: 20px 0; font-size: 14px; }
-        th, td { border: 1px solid #ddd; padding: 6px 8px; text-align: left; }
-        th { background-color: #f2f2f2; }
-        button { padding: 5px 15px; }
-        td { vertical-align: top; }
-        td.text { white-space: pre-wrap; max-width: 800px; }
-        pre { background-color: #f2f2f2; padding: 10px; overflow-x: auto; }
-        .error { color: red; }
+        .server { margin: 28px 0 44px; }
+        .server h3 { margin-bottom: 6px; font-size: 18px; }
+        .server td:first-child { width: 22%; font-family: var(--mono); font-size: 13px; }
+        .server td:nth-child(2) { width: 22%; }
     </style>
     <script src="auth.js"></script>
 </head>
 <body>
-    <div class="navbar">
-        <img src="logo.png" alt="Burgonet Gateway Logo">
-        <a href="index.html">Home</a>
-        <a href="tokens.html">Tokens</a>
-        <a href="groups.html" data-roles="admin auditor">Groups</a>
-        <a href="usage.html">Usage</a>
-        <a href="mcp.html" data-roles="admin auditor">MCP</a>
-        <a href="catalogue.html">Catalogue</a>
-        <a href="accounts.html">Accounts</a>
-        <a href="audit.html" data-roles="admin auditor">Audit</a>
-    </div>
-    <div class="content">
+    <header class="navbar"></header>
+    <main class="content">
         <h1>MCP catalogue</h1>
+        <p class="lead">The tools that your AI assistant can use through the gateway.</p>
         <p id="message" role="status"></p>
 
         <div id="client" hidden>
@@ -71,11 +37,13 @@
             <pre id="json"></pre>
         </div>
 
-        <h2>Servers</h2>
-        <p>Tools are shown here once they have been approved. A server may have stopped offering
-            some of them since.</p>
-        <div id="servers"></div>
-    </div>
+        <div id="list" hidden>
+            <h2>Servers</h2>
+            <p>Tools are shown here once they have been approved. A server may have stopped offering
+                some of them since.</p>
+            <div id="servers"></div>
+        </div>
+    </main>
     <script>
         // Tools are described by third parties: only insert their texts with textContent.
         const element = id => document.getElementById(id);
@@ -114,10 +82,21 @@
             element('json').textContent =
                 JSON.stringify({ mcpServers: { burgonet: server } }, null, 2);
             element('client').hidden = false;
+            for (const text of element('client').querySelectorAll('pre')) {
+                const box = document.createElement('div');
+                box.className = 'copyable';
+                const button = document.createElement('button');
+                button.className = 'small';
+                button.textContent = 'Copy';
+                button.onclick = () => copyText(button, text.textContent);
+                text.replaceWith(box);
+                box.append(text, button);
+            }
         }
 
         function showServer({ name, path, is_in_hub, account, tools }) {
             const section = add(element('servers'), 'section');
+            section.className = 'server';
             add(section, 'h3', name);
             add(section, 'p', is_in_hub
                 ? `Also alone at ${path}, with its prompts and resources if it has some.`
@@ -131,7 +110,9 @@
             } else if (!tools.length) {
                 add(section, 'p', 'No tool is available yet.');
             } else {
-                const table = add(section, 'table');
+                const box = add(section, 'div');
+                box.className = 'table';
+                const table = add(box, 'table');
                 const head = table.createTHead().insertRow();
                 ['Tool', 'Title', 'Description'].forEach(text => add(head, 'th', text));
                 const rows = table.createTBody();
@@ -155,6 +136,7 @@
                 element('message').textContent = 'You have access to no MCP server.';
                 return;
             }
+            element('list').hidden = false;
             showClient(catalogue);
             catalogue.servers.forEach(showServer);
         }

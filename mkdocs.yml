@@ -33,6 +33,7 @@ nav:
 
 theme:
   name: readthedocs
+  logo: images/wordmark.webp
   features:
     - navigation.tabs
     - navigation.indexes
@@ -47,7 +48,7 @@ theme:
     gtag: GTM-TSWFRGBR
 
 extra_css:
-  - css/tables.css
+  - css/burgonet.css
 
 plugins:
   - search

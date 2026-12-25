@@ -3,41 +3,37 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Burgonet Gateway - Log in</title>
-    <link rel="stylesheet" href="style.css" />
+    <title>Log in - Burgonet Gateway</title>
+    <link rel="icon" href="logo.png">
+    <link rel="stylesheet" href="style.css">
     <style>
-        .login { max-width: 320px; margin: 80px auto; text-align: center; }
-        .login img { width: 160px; }
-        .login form, .login p { margin: 20px 0; }
-        .login input, .login button {
-            box-sizing: border-box;
-            width: 100%;
-            margin-top: 10px;
-            padding: 10px;
+        body { display: grid; grid-template-columns: minmax(340px, 5fr) 7fr; min-height: 100vh; }
+        .login { align-self: center; justify-self: center; width: 100%; max-width: 400px; padding: 40px 32px; }
+        .login .brand { margin-bottom: 56px; }
+        .login button { width: 100%; }
+        .login form button { margin-top: 18px; }
+        .login #oidc { margin-bottom: 28px; }
+        .helmet { background: url("helmet.webp") center / min(84%, 620px) no-repeat; }
+        @media (max-width: 760px) {
+            body { grid-template-columns: 1fr; }
+            .helmet { display: none; }
         }
-        .login button {
-            background-color: #007bff;
-            color: white;
-            border: none;
-            border-radius: 5px;
-            cursor: pointer;
-        }
-        .error { color: #b00020; }
     </style>
     <script src="auth.js"></script>
 </head>
 <body>
-    <div class="login">
-        <img src="logo.png" alt="Burgonet Gateway">
+    <main class="login">
+        <div class="brand"><img src="wordmark.webp" alt="Burgonet Gateway" width="159" height="24" style="height: 24px"></div>
         <h1>Log in</h1>
-        <p id="error" class="error" role="alert"></p>
-        <button id="oidc" hidden>Log in with your organisation account</button>
+        <p id="error" class="message error" role="alert"></p>
+        <button id="oidc" class="primary" hidden>Log in with your organisation account</button>
         <form id="secret-form" hidden>
-            <label for="secret">Admin secret</label>
-            <input type="password" id="secret" autocomplete="current-password" required>
-            <button type="submit">Log in</button>
+            <label>Admin secret
+                <input type="password" id="secret" autocomplete="current-password" required></label>
+            <button type="submit">Log in with the secret</button>
         </form>
-    </div>
+    </main>
+    <div class="helmet"></div>
     <script>
         const ERRORS = {
             denied: 'Your account is not allowed to use this service.',

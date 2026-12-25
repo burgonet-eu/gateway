@@ -1,282 +1,286 @@
 <!DOCTYPE html>
-<html>
+<html lang="en">
 <head>
     <meta charset="UTF-8">
-    <title>Usage Dashboard</title>
-    <script src="auth.js"></script>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Usage - Burgonet Gateway</title>
+    <link rel="icon" href="logo.png">
+    <link rel="stylesheet" href="style.css">
     <style>
-        body { font-family: Arial, sans-serif; margin: 0; }
-        .navbar {
-            display: flex;
-            align-items: center;
-            padding: 10px 20px;
-            background-color: #f8f9fa;
-            border-bottom: 1px solid #dee2e6;
-        }
-        .navbar img {
-            height: 40px;
-            margin-right: 20px;
-        }
-        .navbar a {
-            text-decoration: none;
-            color: #007bff;
-            font-weight: bold;
-            margin-right: 20px;
-        }
-        .navbar a:hover {
-            text-decoration: underline;
-        }
-        .content {
-            padding: 20px;
-        }
-        .chart-container {
-            width: 80%;
-            height: 320px;
-            margin: 20px auto;
-        }
-        table {
-            border-collapse: collapse;
-            width: 100%;
-            margin-bottom: 20px;
-        }
-        th, td {
-            border: 1px solid #ddd;
-            padding: 8px;
-            text-align: left;
-        }
-        th {
-            background-color: #f2f2f2;
-        }
-        .period-selector {
-            margin: 20px 0;
-        }
-        .period-selector button {
-            margin-right: 10px;
-            padding: 5px 15px;
-            cursor: pointer;
-        }
+        .periods { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; margin-bottom: 32px; }
+        .periods span { margin-right: 10px; font-size: 13px; font-weight: 700; }
+        .periods button { min-height: 36px; padding: 2px 14px; border-color: transparent; font-weight: 400; }
+        .periods button:hover { border-color: var(--line); }
+        .periods button[aria-pressed="true"] { border-color: var(--ink); font-weight: 700; }
+        .totals { display: flex; flex-wrap: wrap; gap: 12px 48px; margin: 0 0 24px; }
+        .totals dt { color: var(--muted); font-size: 13px; }
+        .totals dd { margin: 0; font-size: 21px; font-weight: 700; font-variant-numeric: tabular-nums; }
+        .totals dd:empty::after { content: "none"; color: var(--muted); font-weight: 400; }
+        .chart { height: 320px; }
     </style>
+    <script src="auth.js"></script>
     <script src="chart.js"></script>
 </head>
 <body>
-    <div class="navbar">
-        <img src="logo.png" alt="Burgonet Gateway Logo">
-        <a href="index.html">Home</a>
-        <a href="tokens.html">Tokens</a>
-        <a href="groups.html" data-roles="admin auditor">Groups</a>
-        <a href="usage.html" style="color: #000;">Usage</a>
-        <a href="mcp.html" data-roles="admin auditor">MCP</a>
-        <a href="catalogue.html">Catalogue</a>
-        <a href="accounts.html">Accounts</a>
-        <a href="audit.html" data-roles="admin auditor">Audit</a>
-    </div>
-    <div class="content">
-        <h1>Usage Dashboard</h1>
-        
-        <div class="period-selector">
-            <button onclick="loadUsage('minutely')">Minutely</button>
-            <button onclick="loadUsage('hourly')">Hourly</button>
-            <button onclick="loadUsage('daily')">Daily</button>
-            <button onclick="loadUsage('weekly')">Weekly</button>
-            <button onclick="loadUsage('monthly')">Monthly</button>
+    <header class="navbar"></header>
+    <main class="content">
+        <h1>Usage</h1>
+        <p id="message" role="alert"></p>
+        <div class="periods" role="group" aria-label="Period">
+            <span>By</span>
+            <button type="button" data-period="minutely">Minute</button>
+            <button type="button" data-period="hourly">Hour</button>
+            <button type="button" data-period="daily">Day</button>
+            <button type="button" data-period="weekly">Week</button>
+            <button type="button" data-period="monthly">Month</button>
         </div>
+        <p id="empty" class="empty" hidden>No model has been used in this period.</p>
 
-        <div class="chart-container">
-            <canvas id="usageChart"></canvas>
+        <div id="usage" hidden>
+            <dl class="totals">
+                <div><dt>Input tokens</dt><dd id="input"></dd></div>
+                <div><dt>Output tokens</dt><dd id="output"></dd></div>
+                <div><dt>Cost</dt><dd id="cost"></dd></div>
+            </dl>
+            <div class="chart"><canvas id="usageChart" role="img" aria-label="Tokens over time, detailed in the table below"></canvas></div>
+
+            <h2>By model</h2>
+            <div class="table">
+                <table id="modelTable">
+                    <thead>
+                        <tr>
+                            <th>Time</th>
+                            <th>User or group</th>
+                            <th>Model</th>
+                            <th class="number">Input tokens</th>
+                            <th class="number">Output tokens</th>
+                            <th class="number">Cost</th>
+                        </tr>
+                    </thead>
+                    <tbody></tbody>
+                </table>
+            </div>
+
+            <h2>By user</h2>
+            <div class="table">
+                <table id="usageTable">
+                    <thead>
+                        <tr>
+                            <th>Time</th>
+                            <th>User</th>
+                            <th class="number">Input tokens</th>
+                            <th class="number">Output tokens</th>
+                        </tr>
+                    </thead>
+                    <tbody></tbody>
+                </table>
+            </div>
         </div>
+    </main>
+    <script>
+        let usageChart;
+        // Two loads can overlap: only the last one is shown.
+        let current = 0;
+        let shown;
+        const element = id => document.getElementById(id);
+        const number = value => value.toLocaleString();
 
-        <table id="usageTable">
-            <thead>
-                <tr>
-                    <th>Timestamp</th>
-                    <th>User</th>
-                    <th>Input Tokens</th>
-                    <th>Output Tokens</th>
-                </tr>
-            </thead>
-            <tbody>
-                <!-- Data will be populated here -->
-            </tbody>
-        </table>
+        function showMessage(text) {
+            element('message').textContent = text;
+            element('message').className = text ? 'error' : '';
+        }
 
-        <h2>By model</h2>
-        <table id="modelTable">
-            <thead>
-                <tr>
-                    <th>Timestamp</th>
-                    <th>User or group</th>
-                    <th>Model</th>
-                    <th>Input Tokens</th>
-                    <th>Output Tokens</th>
-                    <th>Cost</th>
-                </tr>
-            </thead>
-            <tbody></tbody>
-        </table>
+        async function get(path) {
+            const response = await fetch(path);
+            const data = await response.json();
+            if (!response.ok) {
+                throw new Error(data.error);
+            }
+            return data;
+        }
 
-        <script>
-            let usageChart;
-            const chartColors = {
-                input: 'rgba(54, 162, 235, 0.5)',
-                output: 'rgba(255, 99, 132, 0.5)'
-            };
-
-            async function loadUsage(period) {
-                try {
-                    const response = await fetch(`/usage/${period}`);
-                    const data = await response.json();
-                    processUsageData(data);
-                    const models = await fetch(`/usage/${period}/models`);
-                    showModelUsage(await models.json());
-                } catch (error) {
-                    console.error('Error loading usage data:', error);
+        async function loadUsage(period) {
+            const load = ++current;
+            for (const button of document.querySelectorAll('.periods button')) {
+                button.setAttribute('aria-pressed', button.dataset.period === period);
+            }
+            try {
+                const [usage, models] = await Promise.all([
+                    get(`/usage/${period}`), get(`/usage/${period}/models`)]);
+                if (load !== current) {
+                    return;
+                }
+                shown = period;
+                showMessage('');
+                element('empty').hidden = usage.length > 0;
+                element('usage').hidden = !usage.length;
+                processUsageData(usage);
+                showModelUsage(models);
+            } catch (error) {
+                if (load === current) {
+                    showMessage(`The usage can't be shown: ${error.message}`);
                 }
             }
+        }
 
-            function addRow(tbody, values) {
-                const row = tbody.insertRow();
-                for (const value of values) {
-                    row.insertCell().textContent = value;
+        function addRow(tbody, values) {
+            const row = tbody.insertRow();
+            for (const value of values) {
+                const cell = row.insertCell();
+                cell.textContent = typeof value === 'number' ? number(value) : value;
+                if (typeof value === 'number') {
+                    cell.className = 'number';
                 }
             }
+            return row;
+        }
 
-            function showModelUsage(entries) {
-                const tbody = document.querySelector('#modelTable tbody');
-                tbody.replaceChildren();
-                for (const entry of entries) {
-                    addRow(tbody, [
-                        formatTimestamp(entry.time),
-                        entry.kind === 'group' ? `Group ${entry.name}` : entry.name,
-                        entry.model,
-                        entry.input_tokens,
-                        entry.output_tokens,
-                        formatCost(entry)
-                    ]);
+        function showModelUsage(entries) {
+            const tbody = document.querySelector('#modelTable tbody');
+            tbody.replaceChildren();
+            // The usage of the groups is already in the one of their users.
+            const users = entries.filter(entry => entry.kind !== 'group');
+            element('cost').textContent = users.length
+                ? formatCost({ cost: users.reduce((sum, { cost }) => sum + cost, 0), currency: users[0].currency })
+                : '';
+            for (const entry of [...entries].reverse()) {
+                const row = addRow(tbody, [
+                    formatTimestamp(entry.time),
+                    entry.kind === 'group' ? `Group ${entry.name}` : entry.name,
+                    entry.model,
+                    entry.input_tokens,
+                    entry.output_tokens,
+                    formatCost(entry)
+                ]);
+                row.cells[0].className = 'time';
+                row.cells[5].className = 'number';
+            }
+        }
+
+        // The currency is a free label: Intl only accepts ISO codes.
+        function formatCost({ cost, currency }) {
+            const digits = { minimumFractionDigits: 2, maximumFractionDigits: 6 };
+            return `${cost.toLocaleString(undefined, digits)} ${currency}`;
+        }
+
+        function processUsageData(data) {
+            // Group data by timestamp and user
+            const groupedData = Object.create(null);
+            data.forEach(entry => {
+                const [key, value] = Object.entries(entry)[0];
+                // The user may contain colons
+                const [, timestamp, user, type] = key.match(/^\w:(\d+):(.*):(in|out)$/s);
+                
+                if (!groupedData[timestamp]) {
+                    groupedData[timestamp] = Object.create(null);
                 }
-            }
-
-            // The currency is a free label: Intl only accepts ISO codes.
-            function formatCost({ cost, currency }) {
-                const digits = { minimumFractionDigits: 2, maximumFractionDigits: 6 };
-                return `${cost.toLocaleString(undefined, digits)} ${currency}`;
-            }
-
-            function processUsageData(data) {
-                // Group data by timestamp and user
-                const groupedData = Object.create(null);
-                data.forEach(entry => {
-                    const [key, value] = Object.entries(entry)[0];
-                    // The user may contain colons
-                    const [, timestamp, user, type] = key.match(/^\w:(\d+):(.*):(in|out)$/s);
-                    
-                    if (!groupedData[timestamp]) {
-                        groupedData[timestamp] = Object.create(null);
-                    }
-                    if (!groupedData[timestamp][user]) {
-                        groupedData[timestamp][user] = {
-                            input: 0,
-                            output: 0
-                        };
-                    }
-                    
-                    if (type === 'in') {
-                        groupedData[timestamp][user].input = value;
-                    } else if (type === 'out') {
-                        groupedData[timestamp][user].output = value;
-                    }
-                });
-
-                // Prepare data for chart and table
-                const timestamps = Object.keys(groupedData).sort();
-                const users = new Set();
-                const chartData = {
-                    labels: timestamps,
-                    datasets: []
-                };
-
-                const tableBody = document.querySelector('#usageTable tbody');
-                tableBody.innerHTML = '';
-
-                // Process each timestamp
-                timestamps.forEach(timestamp => {
-                    const usersData = groupedData[timestamp];
-                    Object.entries(usersData).forEach(([user, values]) => {
-                        users.add(user);
-                        
-                        // Add row to table
-                        addRow(tableBody, [formatTimestamp(timestamp), user, values.input, values.output]);
-                    });
-                });
-
-                // Calculate totals across all users
-                const totalInput = timestamps.map(t => 
-                    Object.values(groupedData[t]).reduce((sum, user) => sum + (user.input || 0), 0)
-                );
-                const totalOutput = timestamps.map(t => 
-                    Object.values(groupedData[t]).reduce((sum, user) => sum + (user.output || 0), 0)
-                );
-
-                // Add total datasets with solid lines
-                chartData.datasets.push({
-                    label: 'Total Input Tokens',
-                    data: totalInput,
-                    backgroundColor: 'rgba(54, 162, 235, 0.3)',
-                    borderColor: 'rgba(54, 162, 235, 1)',
-                    borderWidth: 2
-                });
-
-                chartData.datasets.push({
-                    label: 'Total Output Tokens',
-                    data: totalOutput,
-                    backgroundColor: 'rgba(255, 99, 132, 0.3)',
-                    borderColor: 'rgba(255, 99, 132, 1)',
-                    borderWidth: 2
-                });
-
-                // Update or create chart
-                if (usageChart) {
-                    usageChart.destroy();
+                if (!groupedData[timestamp][user]) {
+                    groupedData[timestamp][user] = {
+                        input: 0,
+                        output: 0
+                    };
                 }
                 
-                const ctx = document.getElementById('usageChart').getContext('2d');
-                usageChart = new Chart(ctx, {
-                    type: 'bar',
-                    data: chartData,
-                    options: {
-                        scales: {
-                            y: {
-                                beginAtZero: true,
-                                title: {
-                                    display: true,
-                                    text: 'Tokens'
-                                }
-                            },
-                            x: {
-                                title: {
-                                    display: true,
-                                    text: 'Time'
-                                }
-                            }
-                        },
-                        responsive: true,
-                        maintainAspectRatio: false
-                    }
-                });
-            }
-
-            function formatTimestamp(timestamp) {
-                // Format timestamp based on its prefix and length
-                if (timestamp.length === 12) {
-                    return `${timestamp.slice(0,4)}-${timestamp.slice(4,6)}-${timestamp.slice(6,8)} ${timestamp.slice(8,10)}:${timestamp.slice(10,12)}`;
-                } else if (timestamp.length === 10) { // YYYYMMDDHH
-                    return `${timestamp.slice(0,4)}-${timestamp.slice(4,6)}-${timestamp.slice(6,8)} ${timestamp.slice(8,10)}:00`;
+                if (type === 'in') {
+                    groupedData[timestamp][user].input = value;
+                } else if (type === 'out') {
+                    groupedData[timestamp][user].output = value;
                 }
-                return timestamp; // Fallback for other formats
-            }
+            });
 
-            // Load hourly data by default
-            document.addEventListener('DOMContentLoaded', () => loadUsage('hourly'));
-        </script>
-    </div>
+            // Prepare data for chart and table
+            const timestamps = Object.keys(groupedData).sort();
+            const chartData = {
+                labels: timestamps.map(formatTimestamp),
+                datasets: []
+            };
+
+            const tableBody = document.querySelector('#usageTable tbody');
+            tableBody.replaceChildren();
+
+            // The newest first
+            [...timestamps].reverse().forEach(timestamp => {
+                const usersData = groupedData[timestamp];
+                Object.entries(usersData).forEach(([user, values]) => {
+                    const row = addRow(tableBody,
+                        [formatTimestamp(timestamp), user, values.input, values.output]);
+                    row.cells[0].className = 'time';
+                });
+            });
+
+            // Calculate totals across all users
+            const totalInput = timestamps.map(t => 
+                Object.values(groupedData[t]).reduce((sum, user) => sum + (user.input || 0), 0)
+            );
+            const totalOutput = timestamps.map(t => 
+                Object.values(groupedData[t]).reduce((sum, user) => sum + (user.output || 0), 0)
+            );
+
+            const sum = values => number(values.reduce((total, value) => total + value, 0));
+            element('input').textContent = sum(totalInput);
+            element('output').textContent = sum(totalOutput);
+
+            chartData.datasets.push({
+                label: 'Input tokens',
+                data: totalInput,
+                backgroundColor: '#111',
+                maxBarThickness: 36
+            });
+
+            chartData.datasets.push({
+                label: 'Output tokens',
+                data: totalOutput,
+                backgroundColor: '#d2b356',
+                maxBarThickness: 36
+            });
+
+            // Update or create chart
+            if (usageChart) {
+                usageChart.destroy();
+            }
+            
+            Chart.defaults.font.family = getComputedStyle(document.body).fontFamily;
+            Chart.defaults.color = '#666';
+            const ctx = document.getElementById('usageChart').getContext('2d');
+            usageChart = new Chart(ctx, {
+                type: 'bar',
+                data: chartData,
+                options: {
+                    animation: false,
+                    interaction: { mode: 'index', intersect: false },
+                    plugins: { legend: { align: 'end', labels: { boxWidth: 12, boxHeight: 12 } } },
+                    scales: {
+                        y: { beginAtZero: true, border: { display: false }, ticks: { precision: 0 } },
+                        x: { grid: { display: false } }
+                    },
+                    responsive: true,
+                    maintainAspectRatio: false
+                }
+            });
+        }
+
+        function formatTimestamp(timestamp) {
+            // Format timestamp based on its prefix and length
+            if (timestamp.length === 12) {
+                return `${timestamp.slice(0,4)}-${timestamp.slice(4,6)}-${timestamp.slice(6,8)} ${timestamp.slice(8,10)}:${timestamp.slice(10,12)}`;
+            } else if (timestamp.length === 10) { // YYYYMMDDHH
+                return `${timestamp.slice(0,4)}-${timestamp.slice(4,6)}-${timestamp.slice(6,8)} ${timestamp.slice(8,10)}:00`;
+            }
+            if (timestamp.length === 8) {
+                return `${timestamp.slice(0,4)}-${timestamp.slice(4,6)}-${timestamp.slice(6,8)}`;
+            } else if (shown === 'monthly' && timestamp.length === 6) {
+                return `${timestamp.slice(0,4)}-${timestamp.slice(4,6)}`;
+            }
+            if (shown === 'weekly' && timestamp.length === 6) {
+                return `${timestamp.slice(0,4)}, week ${timestamp.slice(4)}`;
+            }
+            return timestamp; // Fallback for other formats
+        }
+
+        for (const button of document.querySelectorAll('.periods button')) {
+            button.onclick = () => loadUsage(button.dataset.period);
+        }
+        loadUsage('hourly');
+    </script>
 </body>
 </html>

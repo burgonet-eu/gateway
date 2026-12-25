@@ -1,100 +1,67 @@
 <!DOCTYPE html>
-<html>
+<html lang="en">
 <head>
     <meta charset="UTF-8">
-    <title>Token Management</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Tokens - Burgonet Gateway</title>
+    <link rel="icon" href="logo.png">
+    <link rel="stylesheet" href="style.css">
     <script src="auth.js"></script>
-    <style>
-        body { font-family: Arial, sans-serif; margin: 0; }
-        .navbar {
-            display: flex;
-            align-items: center;
-            padding: 10px 20px;
-            background-color: #f8f9fa;
-            border-bottom: 1px solid #dee2e6;
-        }
-        .navbar img {
-            height: 40px;
-            margin-right: 20px;
-        }
-        .navbar a {
-            text-decoration: none;
-            color: #007bff;
-            font-weight: bold;
-            margin-right: 20px;
-        }
-        .navbar a:hover {
-            text-decoration: underline;
-        }
-        .content {
-            padding: 20px;
-        }
-        table { border-collapse: collapse; margin-bottom: 20px; }
-        th, td { border: 1px solid #ddd; padding: 8px; text-align: left; }
-        th { background-color: #f2f2f2; }
-        .form-group { margin-bottom: 15px; }
-        .form-group label { display: block; margin-bottom: 5px; }
-        .form-group input { width: 320px; padding: 5px; }
-        button { padding: 5px 15px; margin-right: 10px; }
-        .error { color: red; margin-top: 10px; }
-    </style>
 </head>
 <body>
-    <div class="navbar">
-        <img src="logo.png" alt="Burgonet Gateway Logo">
-        <a href="index.html">Home</a>
-        <a href="tokens.html">Tokens</a>
-        <a href="groups.html" data-roles="admin auditor">Groups</a>
-        <a href="usage.html">Usage</a>
-        <a href="mcp.html" data-roles="admin auditor">MCP</a>
-        <a href="catalogue.html">Catalogue</a>
-        <a href="accounts.html">Accounts</a>
-        <a href="audit.html" data-roles="admin auditor">Audit</a>
-    </div>
-    <div class="content">
-        <h1>Token Management</h1>
+    <header class="navbar"></header>
+    <main class="content">
+        <h1>Tokens</h1>
+        <p class="lead">Applications send a token with each request, so that the gateway knows who asks.</p>
+        <p id="message" role="alert"></p>
 
-        <h2>Current Tokens</h2>
-        <table id="tokens-table">
-            <thead>
-                <tr>
-                    <th>Token</th>
-                    <th>User</th>
-                    <th>Created</th>
-                    <th>Expires</th>
-                    <th>Actions</th>
-                </tr>
-            </thead>
-            <tbody></tbody>
-        </table>
+        <section id="created" class="panel" hidden role="status">
+            <h2>Token created for <span id="created-user"></span></h2>
+            <p>Copy it now: only its hash is stored, it can't be shown again.</p>
+            <div class="copyable">
+                <pre id="created-token"></pre>
+                <button type="button" class="small" id="copy">Copy</button>
+            </div>
+        </section>
 
-        <div data-roles="admin user">
-        <h2>Add New Token</h2>
-        <p>Copy the token before adding it: only its hash is stored, it can't be displayed again.</p>
-        <div class="form-group">
-            <label for="token">Token:</label>
-            <input type="text" id="token" placeholder="At least 32 characters" autocomplete="off">
-            <button id="generate">Generate</button>
+        <h2>Current tokens</h2>
+        <div class="table">
+            <table id="tokens-table" hidden>
+                <thead>
+                    <tr>
+                        <th>Token</th>
+                        <th>User</th>
+                        <th>Created</th>
+                        <th>Expires</th>
+                        <th></th>
+                    </tr>
+                </thead>
+                <tbody></tbody>
+            </table>
         </div>
-        <div class="form-group">
-            <label for="user">User:</label>
-            <input type="text" id="user" placeholder="Enter user">
-        </div>
-        <div class="form-group">
-            <label for="expires">Expires (optional):</label>
-            <input type="datetime-local" id="expires">
-        </div>
-        <button id="add">Add Token</button>
-        </div>
-        <div id="error-message" class="error"></div>
-    </div>
+        <p id="empty" class="empty" hidden>There is no token yet.</p>
 
+        <form id="new-token" class="panel" data-roles="admin user">
+            <h2>Create a token</h2>
+            <div class="fields">
+                <label>User <input type="text" id="user" placeholder="alice" autocomplete="off" required></label>
+                <label>Expires <small>(optional)</small> <input type="datetime-local" id="expires"></label>
+            </div>
+            <div class="with-button" style="margin-top: 18px">
+                <label>Token <small>(at least 32 characters)</small>
+                    <input type="text" id="token" autocomplete="off" spellcheck="false" required></label>
+                <button type="button" id="generate">Generate another</button>
+            </div>
+            <div class="actions"><button class="primary" id="add">Create token</button></div>
+        </form>
+    </main>
     <script>
         const field = id => document.getElementById(id);
         let role;
 
         function showError(message) {
-            field('error-message').textContent = message;
+            field('message').textContent = message;
+            field('message').className = message ? 'error' : '';
         }
 
         async function request(method, body) {
@@ -128,6 +95,8 @@
         function showTokens(tokens) {
             const tbody = document.querySelector('#tokens-table tbody');
             tbody.replaceChildren();
+            field('tokens-table').hidden = !tokens.length;
+            field('empty').hidden = tokens.length > 0;
             for (const token of tokens) {
                 const expired = token.expires_at && new Date(token.expires_at) <= new Date();
                 const row = tbody.insertRow();
@@ -135,27 +104,44 @@
                     `${token.prefix}…`,
                     token.user,
                     formatDate(token.created_at, 'Unknown'),
-                    formatDate(token.expires_at, 'Never') + (expired ? ' (expired)' : '')
+                    formatDate(token.expires_at, 'Never')
                 ]) {
                     row.insertCell().textContent = text;
                 }
+                if (expired) {
+                    const tag = document.createElement('span');
+                    tag.className = 'tag bad';
+                    tag.textContent = 'Expired';
+                    row.cells[3].append(' ', tag);
+                }
                 const button = document.createElement('button');
                 button.textContent = 'Delete';
+                button.className = 'small danger';
                 button.onclick = () => {
                     if (confirm(`Delete token ${token.prefix}… of ${token.user}?`)) {
                         run(() => request('DELETE', { ids: [token.id] }));
                     }
                 };
-                row.insertCell().append(role === 'auditor' ? '' : button);
+                const actions = row.insertCell();
+                actions.className = 'actions-cell';
+                actions.append(role === 'auditor' ? '' : button);
             }
         }
 
-        field('generate').onclick = () => {
+        function generate() {
             const bytes = crypto.getRandomValues(new Uint8Array(32));
             field('token').value = Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
+        }
+
+        field('generate').onclick = generate;
+        field('copy').onclick = () => copyText(field('copy'), field('created-token').textContent);
+
+        field('new-token').onsubmit = event => {
+            event.preventDefault();
+            run(create);
         };
 
-        field('add').onclick = () => run(async () => {
+        async function create() {
             const token = field('token').value;
             const user = field('user').value.trim();
             const expires = field('expires').value;
@@ -166,10 +152,17 @@
                 tokens: { [token]: user },
                 expires_at: expires ? new Date(expires).toISOString() : null
             });
-            for (const id of role === 'user' ? ['token', 'expires'] : ['token', 'user', 'expires']) {
-                field(id).value = '';
+            field('created-user').textContent = user;
+            field('created-token').textContent = token;
+            field('created').hidden = false;
+            field('expires').value = '';
+            if (role !== 'user') {
+                field('user').value = '';
             }
-        });
+            generate();
+        }
+
+        generate();
 
         run(async () => {
             const state = await window.auth;

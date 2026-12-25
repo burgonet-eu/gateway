@@ -3,38 +3,45 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Chat Interface</title>
+    <title>Chat - Burgonet Gateway</title>
+    <link rel="icon" href="logo.png">
     <link rel="stylesheet" href="style.css">
+    <link rel="stylesheet" href="chat.css">
 </head>
 <body class="chat">
-    <div class="navbar">
-        <img src="logo.png" alt="Burgonet Gateway Logo">
-
-        <h5>Gateway URL:</h5>
-        <input type="text" id="server-url" value="http://127.0.0.1:6191" placeholder="Server URL">
-        <h5>Token:</h5>
-        <input type="text" id="token" class="token-input" placeholder="API Token">
-        <button id="save-button">Save</button>
-
-    </div>
-    <div id="sidebar">
-        <h2>Conversations</h2>
-        <button id="new-chat-button" style="margin-bottom: 20px;">New Chat</button>
-        <div id="conversations-list">
-            <!-- Conversation items will be added here -->
+    <header class="navbar">
+        <button type="button" class="small" id="sidebar-button">Conversations</button>
+        <span class="brand"><img src="wordmark.webp" alt="Burgonet" width="119" height="18"></span>
+        <details id="connection">
+            <summary>Connection</summary>
+            <form id="connection-form">
+                <p>Ask your administrator for a token, or create it in the page Tokens of the gateway.</p>
+                <p id="connection-state" class="error" role="alert"></p>
+                <label>Address of the gateway <input type="url" id="server-url" required></label>
+                <label>Token <input type="password" id="token" autocomplete="off" required></label>
+                <button class="primary">Save and connect</button>
+            </form>
+        </details>
+    </header>
+    <aside id="sidebar">
+        <button type="button" id="new-chat-button">New conversation</button>
+        <div id="conversations-list"></div>
+    </aside>
+    <main id="chat-container">
+        <div id="welcome">
+            <img src="helmet.webp" alt="" width="800" height="881">
+            <h1>Ask a question</h1>
+            <p class="lead">Your messages go through the gateway of your organization. The conversations are
+                only kept in this browser.</p>
         </div>
-    </div>
-    <div id="chat-container">
-        <!-- Chat messages will be appended here -->
-    </div>
-    
-    <div id="input-container">
-        <form id="input-form">
-            <select id="model-select"></select>
-            <textarea id="message-input" placeholder="Type your message..." required></textarea>
-            <button type="submit" id="send-button">Send</button>
-        </form>
-    </div>
+    </main>
+    <form id="input-form">
+        <textarea id="message-input" rows="1" aria-label="Message" placeholder="Write your message" required></textarea>
+        <div class="send">
+            <select id="model-select" aria-label="Model"></select>
+            <button class="primary" id="send-button">Send</button>
+        </div>
+    </form>
 
     <script type="module">
         const chatContainer = document.getElementById('chat-container');
@@ -44,44 +51,54 @@
         const sendButton = document.getElementById('send-button');
         const serverUrl = document.getElementById('server-url');
         const token = document.getElementById('token');
+        const welcome = document.getElementById('welcome');
+        const connection = document.getElementById('connection');
+        const connectionState = document.getElementById('connection-state');
+        // Of the answer that is being received
+        let request = null;
 
         // Returns the element of the text, to complete it while it is received.
-        function addMessage(role, content) {
+        function addMessage(role, content, model) {
             const messageDiv = document.createElement('div');
             messageDiv.className = `message ${role}`;
 
-            const image = role === 'user' ? 'user.png' : 'bot.png';
-            const avatar = document.createElement('div');
-            avatar.className = 'avatar';
-            avatar.style.backgroundImage = `url(${image})`;
-            const avatarImage = document.createElement('img');
-            avatarImage.src = image;
-            avatarImage.alt = `${role} avatar`;
-            avatarImage.className = 'avatar-img';
-            avatar.append(avatarImage);
+            const author = document.createElement('div');
+            author.className = 'author';
+            author.textContent = role === 'user' ? 'You' : model || 'Assistant';
 
             const contentDiv = document.createElement('div');
-            contentDiv.className = 'content';
+            contentDiv.className = 'body';
             contentDiv.textContent = content;
 
-            messageDiv.append(avatar, contentDiv);
+            messageDiv.append(author, contentDiv);
+            welcome.hidden = true;
             chatContainer.append(messageDiv);
             chatContainer.scrollTop = chatContainer.scrollHeight;
             return contentDiv;
         }
 
-        // Newest first: {id, timestamp, messages: [{role, content}]}
+        // Newest first: {id, timestamp, messages: [{role, content, model}]}
         let conversations = JSON.parse(localStorage.getItem('allConversations') || '[]')
             .sort((a, b) => b.id - a.id);
         let current = null;
 
         function newConversation() {
+            // In the list once it has an answer
             current = { id: Date.now(), timestamp: new Date().toLocaleString(), messages: [] };
-            conversations.unshift(current);
         }
 
         function saveConversations() {
             localStorage.setItem('allConversations', JSON.stringify(conversations));
+            renderConversations();
+        }
+
+        function showConversation(conversation) {
+            request?.abort();
+            current = conversation;
+            chatContainer.querySelectorAll('.message').forEach(message => message.remove());
+            welcome.hidden = false;
+            current?.messages.forEach(({ role, content, model }) => addMessage(role, content, model));
+            document.body.classList.remove('with-sidebar');
             renderConversations();
         }
 
@@ -94,16 +111,30 @@
                 preview.className = 'preview';
                 preview.textContent = conversation.messages[0]?.content || 'New conversation';
 
+                const open = document.createElement('button');
+                open.className = 'open';
+                open.append(preview, timestamp);
+                open.addEventListener('click', () => showConversation(conversation));
+                const remove = document.createElement('button');
+                remove.className = 'remove';
+                remove.textContent = '×';
+                remove.title = 'Delete this conversation';
+                remove.setAttribute('aria-label', remove.title);
+                remove.addEventListener('click', () => {
+                    if (!confirm('Delete this conversation?')) {
+                        return;
+                    }
+                    conversations = conversations.filter(other => other !== conversation);
+                    if (conversation === current) {
+                        showConversation(null);
+                    }
+                    saveConversations();
+                });
+
                 const item = document.createElement('div');
                 item.className = 'conversation-item';
                 item.classList.toggle('active', conversation === current);
-                item.append(timestamp, preview);
-                item.addEventListener('click', () => {
-                    current = conversation;
-                    chatContainer.replaceChildren();
-                    current.messages.forEach(message => addMessage(message.role, message.content));
-                    renderConversations();
-                });
+                item.append(open, remove);
                 return item;
             });
             document.getElementById('conversations-list').replaceChildren(...items);
@@ -133,16 +164,22 @@
                 if (data.some(({ id }) => id === selected)) {
                     modelSelect.value = selected;
                 }
+                connectionState.textContent = data.length ? '' : 'This token gives access to no model.';
+                connection.open = !data.length;
             } catch (error) {
                 console.error('Error fetching models:', error);
-                modelSelect.replaceChildren(new Option(`No models: ${error.message}`, ''));
+                modelSelect.replaceChildren(new Option('No model', ''));
+                connectionState.textContent = token.value
+                    ? `The gateway can't be used: ${error.message}` : '';
+                connection.open = true;
             }
         }
 
         // Yields the pieces of the answer as they are generated.
-        async function* streamAnswer(model, messages) {
+        async function* streamAnswer(model, messages, signal) {
             const response = await callGateway('/v1/chat/completions', {
                 method: 'POST',
+                signal,
                 body: JSON.stringify({ model, messages, stream: true })
             });
             const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
@@ -174,39 +211,66 @@
                 newConversation();
             }
             const conversation = current;
+            const model = modelSelect.value;
             const history = [...conversation.messages, { role: 'user', content: message }];
             addMessage('user', message);
-            const answer = addMessage('assistant', '…');
+            const answer = addMessage('assistant', '…', model);
             messageInput.value = '';
-            sendButton.disabled = true;
+            messageInput.style.height = '';
+            const controller = request = new AbortController();
+            sendButton.textContent = 'Stop';
+            // A failed exchange is not kept: it would be sent again with the next message.
+            const keep = () => {
+                conversation.messages = [...history, { role: 'assistant', content: text, model }];
+                if (!conversations.includes(conversation)) {
+                    conversations.unshift(conversation);
+                }
+                saveConversations();
+            };
             let text = '';
             try {
-                for await (const piece of streamAnswer(modelSelect.value, history)) {
+                for await (const piece of streamAnswer(model,
+                    history.map(({ role, content }) => ({ role, content })), controller.signal)) {
                     text += piece;
                     answer.textContent = text || '…';
                     chatContainer.scrollTop = chatContainer.scrollHeight;
                 }
-                // A failed exchange is not kept: it would be sent again with the next message.
-                conversation.messages = [...history, { role: 'assistant', content: text }];
-                saveConversations();
+                keep();
             } catch (error) {
-                console.error('Error:', error);
-                answer.textContent = `${text}\n⚠️ ${error.message}`.trim();
+                if (controller.signal.aborted) {
+                    answer.textContent = text || 'Stopped';
+                    if (text) {
+                        keep();
+                    }
+                } else {
+                    console.error('Error:', error);
+                    const reason = document.createElement('p');
+                    reason.className = 'failure';
+                    reason.textContent = error.message;
+                    answer.replaceChildren(text, reason);
+                }
             } finally {
-                sendButton.disabled = false;
+                if (request === controller) {
+                    request = null;
+                    sendButton.textContent = 'Send';
+                }
             }
         }
 
         function submit() {
             const message = messageInput.value.trim();
-            if (message && !sendButton.disabled) {
+            if (message && !request) {
                 sendMessage(message);
             }
         }
 
         inputForm.addEventListener('submit', event => {
             event.preventDefault();
-            submit();
+            if (request) {
+                request.abort();
+            } else {
+                submit();
+            }
         });
 
         // Auto-resize textarea and handle Enter key
@@ -223,19 +287,23 @@
         });
 
         document.getElementById('new-chat-button').addEventListener('click', () => {
-            chatContainer.replaceChildren();
-            newConversation();
-            saveConversations();
+            showConversation(null);
             messageInput.focus();
         });
 
-        document.getElementById('save-button').addEventListener('click', () => {
+        document.getElementById('sidebar-button').addEventListener('click', () => {
+            document.body.classList.toggle('with-sidebar');
+        });
+
+        document.getElementById('connection-form').addEventListener('submit', event => {
+            event.preventDefault();
             localStorage.setItem('gatewayUrl', serverUrl.value);
             localStorage.setItem('apiToken', token.value);
             fetchModels();
         });
 
-        serverUrl.value = localStorage.getItem('gatewayUrl') || serverUrl.value;
+        // By default, the gateway is on the same machine as this page.
+        serverUrl.value = localStorage.getItem('gatewayUrl') || `http://${location.hostname}:6191`;
         token.value = localStorage.getItem('apiToken') || token.value;
         renderConversations();
         fetchModels();

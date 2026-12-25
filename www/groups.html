@@ -1,95 +1,54 @@
 <!DOCTYPE html>
-<html>
+<html lang="en">
 <head>
     <meta charset="UTF-8">
-    <title>Group Management</title>
-    <style>
-        body { font-family: Arial, sans-serif; margin: 0; }
-        .navbar {
-            display: flex;
-            align-items: center;
-            padding: 10px 20px;
-            background-color: #f8f9fa;
-            border-bottom: 1px solid #dee2e6;
-        }
-        .navbar img {
-            height: 40px;
-            margin-right: 20px;
-        }
-        .navbar a {
-            text-decoration: none;
-            color: #007bff;
-            font-weight: bold;
-            margin-right: 20px;
-        }
-        .navbar a:hover {
-            text-decoration: underline;
-        }
-        .content {
-            padding: 20px;
-        }
-        table { border-collapse: collapse; margin-bottom: 20px; }
-        th, td { border: 1px solid #ddd; padding: 8px; text-align: left; }
-        th { background-color: #f2f2f2; }
-        .form-group { margin-bottom: 15px; }
-        .form-group label { display: block; margin-bottom: 5px; }
-        .form-group input { width: 320px; padding: 5px; }
-        button { padding: 5px 15px; margin-right: 10px; }
-        .error { color: red; margin-top: 10px; }
-    </style>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Groups - Burgonet Gateway</title>
+    <link rel="icon" href="logo.png">
+    <link rel="stylesheet" href="style.css">
     <script src="auth.js"></script>
 </head>
 <body>
-    <div class="navbar">
-        <img src="logo.png" alt="Burgonet Gateway Logo">
-        <a href="index.html">Home</a>
-        <a href="tokens.html">Tokens</a>
-        <a href="groups.html" data-roles="admin auditor">Groups</a>
-        <a href="usage.html">Usage</a>
-        <a href="mcp.html" data-roles="admin auditor">MCP</a>
-        <a href="catalogue.html">Catalogue</a>
-        <a href="accounts.html">Accounts</a>
-        <a href="audit.html" data-roles="admin auditor">Audit</a>
-    </div>
-    <div class="content">
-        <h1>Group Management</h1>
-        <p>
-            Groups are used by <code>disabled_groups</code> and by the quotas of the configuration.
-        </p>
+    <header class="navbar"></header>
+    <main class="content">
+        <h1>Groups</h1>
+        <p class="lead">Groups give or refuse access to models and MCP servers, and share quotas and budgets.
+            What each group can do is in the configuration of the gateway.</p>
+        <p id="message" role="alert"></p>
 
-        <table id="groups-table">
-            <thead>
-                <tr>
-                    <th>User</th>
-                    <th>Groups</th>
-                    <th>From the identity provider</th>
-                    <th>Actions</th>
-                </tr>
-            </thead>
-            <tbody></tbody>
-        </table>
+        <div class="table">
+            <table id="groups-table" hidden>
+                <thead>
+                    <tr>
+                        <th>User</th>
+                        <th>Groups</th>
+                        <th>From the identity provider</th>
+                        <th></th>
+                    </tr>
+                </thead>
+                <tbody></tbody>
+            </table>
+        </div>
+        <p id="empty" class="empty" hidden>No user is in a group yet.</p>
 
-        <div data-roles="admin">
-        <h2>Set the Groups of a User</h2>
-        <div class="form-group">
-            <label for="user">User:</label>
-            <input type="text" id="user" placeholder="Enter user">
-        </div>
-        <div class="form-group">
-            <label for="groups">Groups:</label>
-            <input type="text" id="groups" placeholder="it, hr">
-        </div>
-        <button id="save">Save</button>
-        </div>
-        <div id="error-message" class="error"></div>
-    </div>
-
+        <form id="set-groups" class="panel" data-roles="admin" hidden>
+            <h2>Set the groups of a user</h2>
+            <p>They replace the previous ones, except those from the identity provider.</p>
+            <div class="fields">
+                <label>User <input type="text" id="user" placeholder="alice" autocomplete="off" required></label>
+                <label>Groups <small>(separated by commas)</small>
+                    <input type="text" id="groups" placeholder="it, hr" autocomplete="off" required></label>
+            </div>
+            <div class="actions"><button class="primary" id="save">Save groups</button></div>
+        </form>
+    </main>
     <script>
         const field = id => document.getElementById(id);
         let canEdit;
 
         function showError(message) {
-            field('error-message').textContent = message;
+            field('message').textContent = message;
+            field('message').className = message ? 'error' : '';
         }
 
         async function request(method, body) {
@@ -116,8 +75,9 @@
             }
         }
 
-        function addButton(cell, text, onclick) {
+        function addButton(cell, text, onclick, className = 'small') {
             const button = document.createElement('button');
+            button.className = className;
             button.textContent = text;
             button.onclick = onclick;
             cell.append(button);
@@ -126,31 +86,40 @@
         function showGroups(users) {
             const tbody = document.querySelector('#groups-table tbody');
             tbody.replaceChildren();
+            field('groups-table').hidden = !users.length;
+            field('empty').hidden = users.length > 0;
             for (const { user, groups, identity_provider_groups: others = [] } of users) {
                 const row = tbody.insertRow();
                 row.insertCell().textContent = user;
                 row.insertCell().textContent = groups.join(', ');
                 row.insertCell().textContent = others.join(', ');
                 const actions = row.insertCell();
+                actions.className = 'actions-cell';
                 if (!canEdit) {
                     continue;
                 }
                 addButton(actions, 'Edit', () => {
                     field('user').value = user;
                     field('groups').value = groups.join(', ');
+                    field('groups').focus();
                 });
                 if (!groups.length) {
                     continue;
                 }
-                addButton(actions, 'Delete', () => {
+                addButton(actions, 'Remove', () => {
                     if (confirm(`Remove ${user} from all groups?`)) {
                         run(() => request('DELETE', { users: [user] }));
                     }
-                });
+                }, 'small danger');
             }
         }
 
-        field('save').onclick = () => run(async () => {
+        field('set-groups').onsubmit = event => {
+            event.preventDefault();
+            run(save);
+        };
+
+        async function save() {
             const user = field('user').value.trim();
             const groups = field('groups').value.split(',').map(g => g.trim()).filter(g => g);
             if (!user || !groups.length) {
@@ -158,7 +127,7 @@
             }
             await request('POST', { groups: { [user]: groups } });
             field('user').value = field('groups').value = '';
-        });
+        }
 
         run(async () => {
             canEdit = (await window.auth).role === 'admin';
