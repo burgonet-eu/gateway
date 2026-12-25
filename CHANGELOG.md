@@ -5,7 +5,7 @@
 ✨ New Features
 - Extensions can replace the storage of the gateway: `storage` in the configuration. Several instances can then share the same data, and the Helm chart has `replicas`. A paid extension does it with PostgreSQL. See [docs/high-availability.md](docs/high-availability.md)
 - Extensions can sign the exports of the audit, and ask a directory for the groups that are not in the tokens (`groups_lookup`). See [docs/extensions.md](docs/extensions.md)
-- New style of the web pages and of the documentation, the one of the site. The pages can be used on a phone and with the keyboard
+- New style of the web pages and of the documentation, the one of the site. Its font, Open Sans, is included, and not loaded from another site. The pages can be used on a phone and with the keyboard
 - The home page lists what each role can do, with the number of MCP definitions that wait for an approval
 - A new token is generated in advance, and shown once with a button to copy it
 - Usage: totals of the period, and the newest first

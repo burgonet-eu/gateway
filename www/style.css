@@ -1,5 +1,13 @@
 /* Style of the web pages, the one of https://burgonet-eu.github.io: black on white, gold marks,
    heavy titles. Gold is too light for a text on white: it is only used for marks and fills. */
+/* Not loaded from another site. License: open-sans-license.txt */
+@font-face {
+    font-family: "Open Sans";
+    font-weight: 300 800;
+    font-display: swap;
+    src: url("open-sans.woff2") format("woff2");
+}
+
 :root {
     --ink: #111;
     --muted: #666;
