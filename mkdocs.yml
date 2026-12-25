@@ -34,6 +34,7 @@ nav:
 theme:
   name: readthedocs
   logo: images/wordmark.webp
+  highlightjs: false  # from extra_javascript, not from another site
   features:
     - navigation.tabs
     - navigation.indexes
@@ -46,7 +47,12 @@ theme:
       accent: blue
 
 extra_css:
+  - css/highlight.min.css
   - css/burgonet.css
+
+extra_javascript:
+  - js/highlight.min.js
+  - js/highlight.js
 
 plugins:
   - search
