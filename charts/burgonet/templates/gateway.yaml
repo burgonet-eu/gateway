@@ -165,15 +165,15 @@ spec:
         - name: tmp
           emptyDir: {}
       {{- if gt $replicas 1 }}
+      # `matchLabelKeys`: without the instances that an update is replacing.
       topologySpreadConstraints:
-        {{- range list "kubernetes.io/hostname" "topology.kubernetes.io/zone" }}
         - maxSkew: 1
-          topologyKey: {{ . }}
+          topologyKey: kubernetes.io/hostname
           whenUnsatisfiable: ScheduleAnyway
+          matchLabelKeys: [pod-template-hash]
           labelSelector:
             matchLabels:
               {{- include "burgonet.selector" $component | nindent 14 }}
-        {{- end }}
       {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:
@@ -183,9 +183,21 @@ spec:
       tolerations:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- with .Values.affinity }}
+      {{- if .Values.affinity }}
       affinity:
-        {{- toYaml . | nindent 8 }}
+        {{- toYaml .Values.affinity | nindent 8 }}
+      {{- else if gt $replicas 1 }}
+      # Not a second constraint above: all would be ignored in a cluster without zones.
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: topology.kubernetes.io/zone
+                matchLabelKeys: [pod-template-hash]
+                labelSelector:
+                  matchLabels:
+                    {{- include "burgonet.selector" $component | nindent 20 }}
       {{- end }}
   {{- if not $isShared }}
   # Kept when the release is uninstalled

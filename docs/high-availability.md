@@ -18,7 +18,8 @@ Each instance writes its own hash chain in the audit, and `/audit/verify` checks
 | Failure | Effect |
 |---|---|
 | An instance stops at once | The others go on. The answers that it was sending are cut, and its last audit records, less than a second, can be lost |
-| Update | None with the Helm chart: the new instances are ready before the old ones stop |
+| A node of Kubernetes no longer answers | The instances of the other nodes go on. The requests sent to the lost one wait for nothing until Kubernetes notices it, about 45 seconds by default: give a timeout and a retry to your clients |
+| Update | None with the Helm chart: the new instances are ready before the old ones stop. Only a connection kept open by a client can be closed when it uses it again: most HTTP libraries then retry |
 | PostgreSQL doesn't answer | The tokens already checked are accepted for 30 seconds, then the requests are refused until it answers again. The usage and the audit are kept in memory, then written |
 | PostgreSQL fails over to another server | The same, until this one accepts writes. Several servers can be given in `url` |
 
