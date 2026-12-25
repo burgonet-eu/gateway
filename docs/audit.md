@@ -1,3 +1,8 @@
+---
+title: "Audit log of LLM requests"
+description: "Search, export and verify the records of all the LLM and MCP requests, set their retention, and send them to a SIEM."
+---
+
 # Audit
 
 The gateway stores one record per request, which can be searched and exported by admins and auditors in the *Audit* page of the web UI, or with the [API](#api).

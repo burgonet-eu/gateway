@@ -1,6 +1,11 @@
+---
+title: "Open source, self-hosted AI gateway: documentation"
+description: "Documentation of Burgonet, an open source AI gateway in Rust: one API for all LLM providers, with quotas, budgets, PII protection, MCP, SSO and audit."
+---
+
 <div class="hero">
   <div>
-    <h1>Burgonet Gateway</h1>
+    <h1>Burgonet AI Gateway</h1>
     <p>One entry point for the AI models and tools of your organization, with the security, the quotas and the audit that they lack.</p>
     <a class="button primary" href="getting-started/">Get started</a>
     <a class="button" href="https://github.com/burgonet-eu/gateway">Source code</a>
@@ -67,6 +72,7 @@ The gateway is open source and complete. For what belongs to a cloud or needs se
 
 ## Quick Links
 
+- [What is an AI gateway?](ai-gateway.md)
 - [Getting Started](getting-started.md): with Docker or a binary
 - [Configuration](configuration.md): models, quotas, budgets and fallback
 - [PII Protection](pii-protection.md): block or anonymize the personal data

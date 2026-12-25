@@ -1,3 +1,7 @@
+---
+title: "LLM monitoring with Prometheus and OpenTelemetry"
+description: "Monitor LLM usage with the Burgonet AI gateway: Prometheus metrics for tokens, costs and errors, OpenTelemetry traces and logs."
+---
 
 # Monitoring & Metrics
 

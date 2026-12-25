@@ -7,6 +7,7 @@ on:
       - docs/**
       - conf.yml # included in docs/configuration.md
       - mkdocs.yml
+      - overrides/**
       - .github/workflows/docs.yml
   pull_request:
     paths: *paths

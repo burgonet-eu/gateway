@@ -1,3 +1,8 @@
+---
+title: "SSO and OpenID Connect for an AI gateway"
+description: "Authenticate the users and applications of the AI gateway with OpenID Connect: Entra ID, Keycloak, groups, roles, access tokens and trusted headers."
+---
+
 # Authentication
 
 Two services authenticate their users separately:

@@ -1,3 +1,7 @@
+---
+title: "Architecture of the AI gateway"
+description: "How the Burgonet AI gateway works: ports, path of a request from the token to the audit, and organization of the Rust source code."
+---
 
 # Technical Architecture
 

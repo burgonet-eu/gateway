@@ -1,3 +1,8 @@
+---
+title: "MCP gateway: rights, approval and audit of tools"
+description: "Give AI assistants access to MCP servers through one gateway: login with your identity provider, rights per tool, approval of changes, and audit."
+---
+
 # MCP servers
 
 The gateway gives access to remote servers of the [Model Context Protocol](https://modelcontextprotocol.io): AI assistants use their tools with the token, groups and audit of the gateway, and never see the credentials of the servers. Users can also link [their own accounts](#personal-accounts).

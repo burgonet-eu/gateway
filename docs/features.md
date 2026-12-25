@@ -1,3 +1,10 @@
+---
+title: "Logs and blocked requests"
+description: "Examples of the text logs of the Burgonet AI gateway: audit of the requests, and what is written when a request is refused."
+---
+
+# Features
+
 ## Audit log
 
 

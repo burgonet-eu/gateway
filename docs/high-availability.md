@@ -1,3 +1,8 @@
+---
+title: "High availability of the AI gateway"
+description: "Run several instances of the Burgonet AI gateway with a shared PostgreSQL database: updates, failures, quotas and audit."
+---
+
 # High availability
 
 The gateway keeps its data in files, that a single instance can use. During a restart or a failure, the requests are refused until it has started again.

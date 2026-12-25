@@ -1,3 +1,8 @@
+---
+title: "PII detection and anonymization for LLM requests"
+description: "Detect personal data in LLM requests on your own servers, then block it, replace it by placeholders restored in the response, or use a private model."
+---
+
 # PII protection
 
 The gateway can check the requests for personal data (*personally identifiable information*, PII) before they leave for a provider. For each model, it can:

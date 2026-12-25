@@ -1,3 +1,8 @@
+---
+title: "Self-hosted chat interface for LLMs"
+description: "Web chat included in the Burgonet AI gateway, to use all the LLM models of your organization with its quotas, protections and audit."
+---
+
 # Chat Interface
 
 The Burgonet Gateway provides a web-based chat interface for interacting with supported LLM models.

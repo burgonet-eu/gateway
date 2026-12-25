@@ -1,3 +1,8 @@
+---
+title: "Write an extension in Rust"
+description: "Add credentials, storage or signatures to the Burgonet AI gateway with an extension in Rust, without any change to its source code."
+---
+
 # Extensions
 
 What is specific to a cloud or to a company is not in the gateway, but in extensions: Rust code added when the program is compiled. The gateway knows nothing about them, and they only use what its library exports.

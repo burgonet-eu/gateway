@@ -1,3 +1,8 @@
+---
+title: "AI gateway for Azure, AWS and on-premises"
+description: "Use the Burgonet AI gateway with Azure OpenAI, Entra ID, Microsoft Sentinel, Amazon Bedrock, CloudWatch, or models on your own servers."
+---
+
 # Cloud and Company Integrations
 
 The gateway is one program, that runs in your cloud, on your own servers, or between both. The same users, groups, budgets, audit and protection of personal data then apply to all the models, wherever they are.

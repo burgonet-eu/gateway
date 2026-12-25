@@ -1,5 +1,7 @@
 site_name: Burgonet Gateway Documentation
 site_url: https://burgonet-eu.github.io/gateway/
+site_description: Documentation of Burgonet, an open source and self-hosted AI gateway for LLMs and MCP servers
+site_author: Sébastien Campion, FOSS4EU
 repo_url: https://github.com/burgonet-eu/gateway
 
 # Broken links fail the build in strict mode
@@ -10,6 +12,7 @@ validation:
 
 nav:
   - Home: index.md
+  - What Is an AI Gateway?: ai-gateway.md
   - Getting Started: getting-started.md
   - Kubernetes: kubernetes.md
   - High availability: high-availability.md
@@ -33,6 +36,7 @@ nav:
 
 theme:
   name: readthedocs
+  custom_dir: overrides
   logo: images/wordmark.webp
   highlightjs: false  # from extra_javascript, not from another site
   features:

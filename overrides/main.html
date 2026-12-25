@@ -1,0 +1,27 @@
+{% extends "base.html" %}
+
+{# `title` and `description` at the top of each page, for the search engines and the previews of links #}
+{% set seo_title = page.meta.title if page and page.meta.title else (page.title if page else "Page not found") %}
+{% set seo_description = page.meta.description if page and page.meta.description else config.site_description %}
+
+{%- block site_meta %}
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="description" content="{{ seo_description|e }}" />
+    <meta name="author" content="{{ config.site_author }}" />
+    {%- if page and page.canonical_url %}
+    <link rel="canonical" href="{{ page.canonical_url }}" />
+    <meta property="og:url" content="{{ page.canonical_url }}" />
+    {%- endif %}
+    <meta property="og:type" content="{{ 'website' if page and page.is_homepage else 'article' }}" />
+    <meta property="og:site_name" content="Burgonet AI Gateway" />
+    <meta property="og:title" content="{{ seo_title|e }}" />
+    <meta property="og:description" content="{{ seo_description|e }}" />
+    <meta property="og:image" content="https://burgonet-eu.github.io/images/social.png" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="shortcut icon" href="{{ 'img/favicon.ico'|url }}" />
+{%- endblock %}
+
+{%- block htmltitle %}
+    <title>{{ seo_title|e }} | Burgonet AI Gateway</title>
+{%- endblock %}

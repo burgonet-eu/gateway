@@ -1,3 +1,8 @@
+---
+title: "AI gateway on Kubernetes with Helm"
+description: "Install the Burgonet AI gateway on Kubernetes with its Helm chart: secrets, configuration, storage and detection of personal data."
+---
+
 # Kubernetes
 
 The [Helm](https://helm.sh) chart installs the gateway, whose image contains the detection of personal data. It works with any cluster, in a cloud or in your company.

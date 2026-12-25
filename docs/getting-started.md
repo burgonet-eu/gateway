@@ -1,3 +1,8 @@
+---
+title: "Install a self-hosted AI gateway with Docker"
+description: "Install Burgonet, an open source AI gateway, with Docker or a binary, then create a token and send a first request to an LLM through it."
+---
+
 # Getting Started 
 
 This guide will walk you through the process of setting up and using the Burgonet Gateway.

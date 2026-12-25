@@ -1,3 +1,8 @@
+---
+title: "OpenAI-compatible API reference"
+description: "Reference of the unified API of the Burgonet AI gateway, compatible with OpenAI: chat completions, Responses API, embeddings, models and admin API."
+---
+
 # API Reference
 
 ## Unified API

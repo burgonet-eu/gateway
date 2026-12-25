@@ -1,3 +1,7 @@
+---
+title: "AI gateway use cases: access, data leakage, costs"
+description: "Examples of configuration of an AI gateway: access by department, forbidden words, prevention of personal data leakage, and LLM cost control."
+---
 
 # Use Cases
 Explore common scenarios and configurations:

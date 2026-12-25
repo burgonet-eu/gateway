@@ -1,3 +1,8 @@
+---
+title: "LLM quotas, budgets, fallback: configuration"
+description: "Configure the Burgonet AI gateway: LLM providers, unified OpenAI-compatible API, token quotas, budgets, fallback models, Azure OpenAI and Anthropic."
+---
+
 # Configuration example 
 
 The configuration file is a YAML file that contains all the settings for the gateway.

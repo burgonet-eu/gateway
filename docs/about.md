@@ -1,3 +1,8 @@
+---
+title: "AGPL license and commercial offer"
+description: "License of the Burgonet AI gateway, free software under the GNU AGPL, commercial license, extensions and support."
+---
+
 # About Burgonet
 
 ## License
